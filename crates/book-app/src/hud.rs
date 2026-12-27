@@ -127,6 +127,60 @@ impl HudState {
     }
 }
 
+/// Load available system Unicode / Devanagari fallback fonts into `egui` so non-Latin PDF
+/// filenames and table-of-contents entries render cleanly instead of missing-glyph boxes.
+pub fn configure_fonts(ctx: &Context) {
+    let candidates = [
+        (
+            "noto-devanagari",
+            &[
+                "/usr/share/fonts/noto/NotoSansDevanagari-Regular.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+                "/usr/share/fonts/google-noto/NotoSansDevanagari-Regular.ttf",
+            ][..],
+        ),
+        (
+            "noto-sans",
+            &[
+                "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+            ][..],
+        ),
+        (
+            "free-sans",
+            &[
+                "/usr/share/fonts/gnu-free/FreeSans.otf",
+                "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+            ][..],
+        ),
+    ];
+
+    let mut fonts = egui::FontDefinitions::default();
+    let mut loaded = 0usize;
+
+    for (name, paths) in candidates {
+        let Some(bytes) = paths.iter().find_map(|p| std::fs::read(p).ok()) else {
+            continue;
+        };
+        fonts
+            .font_data
+            .insert(name.to_string(), egui::FontData::from_owned(bytes).into());
+        if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            list.push(name.to_string());
+        }
+        if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+            list.push(name.to_string());
+        }
+        loaded += 1;
+    }
+
+    if loaded > 0 {
+        log::info!("registered {loaded} system Unicode/Devanagari fallback font(s) in egui");
+        ctx.set_fonts(fonts);
+    }
+}
+
 /// Apply a minimal dark-glass theme with crisp contrast for drawers and text inputs.
 pub fn configure_theme(ctx: &Context) {
     let mut visuals = egui::Visuals::dark();
@@ -205,9 +259,34 @@ pub fn build_hud(
     annotations: &[AnnotationRecord],
     can_undo: bool,
     can_redo: bool,
+    fore_edge_tooltip: Option<(usize, egui::Pos2)>,
 ) -> Vec<HudAction> {
     let mut actions = Vec::new();
     let ctx = ui.ctx();
+
+    if let Some((target_page, pos)) = fore_edge_tooltip {
+        egui::Area::new(egui::Id::unique("fore_edge_tooltip"))
+            .fixed_pos(egui::pos2(pos.x + 14.0, (pos.y - 26.0).max(8.0)))
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(20, 18, 16, 232))
+                    .stroke(Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(255, 232, 200, 56),
+                    ))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(9, 4))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("Jump to p. {}", target_page + 1))
+                                .font(FontId::proportional(11.5))
+                                .color(Color32::from_rgb(246, 236, 218))
+                                .strong(),
+                        );
+                    });
+            });
+    }
 
     if peeking && let Some(pin_idx) = pinned_page {
         egui::Area::new(egui::Id::unique("peek_badge"))

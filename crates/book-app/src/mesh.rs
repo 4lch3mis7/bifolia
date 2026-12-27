@@ -87,24 +87,83 @@ pub fn build_page_grid(subdivisions: u32) -> (Vec<PageGridVertex>, Vec<u32>) {
     (vertices, indices)
 }
 
-/// Build the desk plane, beveled leather boards (~3.5% overhang) + recessed spine bridge,
-/// tapered left/right page stacks, woven headband/tailband, and curved twisted silk ribbon.
+/// Dynamic page-stack thickness and Archive.org-style horizontal fore-edge fan metrics
+/// scaled by total page count and the current open spread.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StackMetrics {
+    pub book_scale: f32,
+    pub max_total_h: f32,
+    pub max_fan_w: f32,
+    pub left_ratio: f32,
+    pub right_ratio: f32,
+    pub left_h: f32,
+    pub right_h: f32,
+    pub left_fan_w: f32,
+    pub right_fan_w: f32,
+    pub left_pages: f32,
+    pub right_pages: f32,
+    pub cover_pad_x: f32,
+    pub cover_pad_z: f32,
+}
+
+impl StackMetrics {
+    /// Sub-linear book thickness scaling so thin PDFs stay slim while 300+ page books look substantial.
+    pub fn compute(page_w: f32, page_h: f32, total_pages: usize, left_stack_pages: f32) -> Self {
+        let total_f = total_pages.max(1) as f32;
+        let book_scale = (total_f.sqrt() / 18.0).clamp(0.18, 1.0);
+        let max_total_h = 0.165 * book_scale;
+        let max_fan_w = page_w * 0.056 * book_scale;
+
+        let left_pages = left_stack_pages.clamp(0.0, total_f);
+        let right_pages = (total_f - left_pages).max(0.0);
+        let left_ratio = left_pages / total_f;
+        let right_ratio = right_pages / total_f;
+
+        Self {
+            book_scale,
+            max_total_h,
+            max_fan_w,
+            left_ratio,
+            right_ratio,
+            left_h: max_total_h * left_ratio,
+            right_h: max_total_h * right_ratio,
+            left_fan_w: max_fan_w * left_ratio,
+            right_fan_w: max_fan_w * right_ratio,
+            left_pages,
+            right_pages,
+            // Always frame the widest possible fanned stack cleanly inside the leather overhang.
+            cover_pad_x: max_fan_w + page_w * 0.036,
+            cover_pad_z: page_h * 0.035,
+        }
+    }
+
+    /// Fore-edge horizontal outward displacement offset for depth `s ∈ [0.0, 1.0]`
+    /// (`0.0` = active top page edge, `1.0` = bottom sheet on the hardcover).
+    #[inline]
+    pub fn fan_offset(fan_w: f32, s: f32) -> f32 {
+        fan_w * s.clamp(0.0, 1.0).powf(0.86)
+    }
+}
+
+/// Build the desk plane, beveled leather boards framing the max fanned stack + recessed spine
+/// bridge, Archive.org-style fanned left/right page-stack skirts, woven headband/tailband,
+/// and curved twisted silk ribbon.
 pub fn build_book_scene_geometry(
     page_w: f32,
     page_h: f32,
     cover_h: f32,
-    left_stack_h: f32,
-    right_stack_h: f32,
+    arch_h: f32,
+    metrics: StackMetrics,
 ) -> (Vec<SolidVertex>, Vec<u32>) {
-    let mut verts = Vec::with_capacity(1024);
-    let mut idxs = Vec::with_capacity(2048);
+    let mut verts = Vec::with_capacity(2048);
+    let mut idxs = Vec::with_capacity(4096);
 
     // 1. Horizontal walnut desk plane at y = 0.0.
     push_quad_up(&mut verts, &mut idxs, -8.5, 8.5, -6.0, 6.0, 0.0, 0.0);
 
-    // 2. Thick beveled dark charcoal-brown leather boards (~3.5% overhang) + spine bridge.
-    let pad_x = page_w * 0.036;
-    let pad_z = page_h * 0.035;
+    // 2. Thick beveled dark charcoal-brown leather boards framing the widest fanned stack.
+    let pad_x = metrics.cover_pad_x;
+    let pad_z = metrics.cover_pad_z;
     let half_cover_h = page_h * 0.5 + pad_z;
     let spine_half = 0.030;
     let bevel = 0.010;
@@ -146,30 +205,36 @@ pub fn build_book_scene_geometry(
         1.0,
     );
 
-    // 3. Tapered left/right page stack blocks (thick at outer edge, tapering cleanly into spine).
+    // 3. Fanned Archive.org-style left/right page stack skirts seamlessly meeting the resting arch.
     let stack_half_h = page_h * 0.5;
     let stack_inner = 0.020;
-    if left_stack_h > 0.002 {
-        push_tapered_stack(
+    if metrics.left_h > 0.0015 {
+        push_fanned_stack(
             &mut verts,
             &mut idxs,
-            -page_w,
-            -stack_inner,
+            page_w,
+            stack_inner,
             cover_h,
-            left_stack_h,
+            metrics.left_h,
+            metrics.left_fan_w,
+            metrics.left_pages,
+            arch_h,
             -stack_half_h,
             stack_half_h,
             false,
         );
     }
-    if right_stack_h > 0.002 {
-        push_tapered_stack(
+    if metrics.right_h > 0.0015 {
+        push_fanned_stack(
             &mut verts,
             &mut idxs,
-            stack_inner,
             page_w,
+            stack_inner,
             cover_h,
-            right_stack_h,
+            metrics.right_h,
+            metrics.right_fan_w,
+            metrics.right_pages,
+            arch_h,
             -stack_half_h,
             stack_half_h,
             true,
@@ -180,11 +245,25 @@ pub fn build_book_scene_geometry(
     let band_y = cover_h * 0.58 + 0.008;
     let band_radius = 0.011;
     let band_half_w = 0.032;
-    push_spine_band(&mut verts, &mut idxs, -stack_half_h + 0.004, band_y, band_radius, band_half_w);
-    push_spine_band(&mut verts, &mut idxs, stack_half_h - 0.004, band_y, band_radius, band_half_w);
+    push_spine_band(
+        &mut verts,
+        &mut idxs,
+        -stack_half_h + 0.004,
+        band_y,
+        band_radius,
+        band_half_w,
+    );
+    push_spine_band(
+        &mut verts,
+        &mut idxs,
+        stack_half_h - 0.004,
+        band_y,
+        band_radius,
+        band_half_w,
+    );
 
     // 5. Curved, slightly twisted 3D burgundy silk bookmark ribbon with swallowtail tip.
-    let gutter_y = cover_h + (left_stack_h + right_stack_h) * 0.5;
+    let gutter_y = cover_h + (metrics.left_h + metrics.right_h) * 0.5;
     push_bookmark_ribbon(&mut verts, &mut idxs, stack_half_h, gutter_y);
 
     (verts, idxs)
@@ -272,92 +351,206 @@ fn push_beveled_board(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn push_tapered_stack(
+fn push_fanned_stack(
     verts: &mut Vec<SolidVertex>,
     idxs: &mut Vec<u32>,
-    x0: f32,
-    x1: f32,
+    page_w: f32,
+    stack_inner: f32,
     base_y: f32,
     outer_h: f32,
+    fan_w: f32,
+    stack_pages: f32,
+    arch_h: f32,
     z0: f32,
     z1: f32,
     is_right: bool,
 ) {
-    let segs = 12usize;
-    let dx = x1 - x0;
-    let dz = z1 - z0;
-    let inner_h = (outer_h * 0.42).max(0.004);
+    let sign = if is_right { 1.0_f32 } else { -1.0_f32 };
+    let t_segs = 16usize;
+    let s_segs = 8usize;
+    let u_min = (stack_inner / page_w.max(0.1)).clamp(0.0, 0.25);
 
-    let height_at = |t_from_spine: f32| -> f32 {
-        let s = t_from_spine.clamp(0.0, 1.0);
-        // Smooth taper down into the spine so the page block visibly curves into the binding.
-        let arch = s.powf(0.55);
-        base_y + inner_h + (outer_h - inner_h) * arch
+    let top_y_at_u = |u: f32| -> f32 {
+        (base_y + outer_h + crate::raycast::resting_arch(u, arch_h)).max(base_y + 0.002)
+    };
+    let pos_top_bottom = |t: f32, s: f32| -> (f32, f32) {
+        let u = u_min + (1.0 - u_min) * t;
+        let x = sign * (u * page_w + StackMetrics::fan_offset(fan_w, s) * t * t);
+        let y_top = top_y_at_u(u);
+        let y = base_y + (y_top - base_y) * (1.0 - s);
+        (x, y)
     };
 
-    for i in 0..segs {
-        let a = i as f32 / segs as f32;
-        let b = (i + 1) as f32 / segs as f32;
-        let xa = x0 + dx * a;
-        let xb = x0 + dx * b;
-        let ta = if is_right { a } else { 1.0 - a };
-        let tb = if is_right { b } else { 1.0 - b };
-        let ya = height_at(ta);
-        let yb = height_at(tb);
+    // 1. Top (-Z) and bottom (+Z) tapered edge skirts following the exact resting arch
+    //    and flaring cleanly at the outer corner to meet the fanned fore-edge with zero seam.
+    for j in 0..s_segs {
+        let s0 = j as f32 / s_segs as f32;
+        let s1 = (j + 1) as f32 / s_segs as f32;
+        for i in 0..t_segs {
+            let t0 = i as f32 / t_segs as f32;
+            let t1 = (i + 1) as f32 / t_segs as f32;
+            // Order columns left-to-right in world X so CCW winding is always outward.
+            let (ta, tb) = if is_right { (t0, t1) } else { (t1, t0) };
 
-        // Front (+Z) striated edge segment.
-        push_face(
-            verts,
-            idxs,
-            [xa, ya, z1],
-            [xa, base_y, z1],
-            [xb, base_y, z1],
-            [xb, yb, z1],
-            [0.0, 0.0, 1.0],
-            [(xb - xa).abs(), outer_h],
-            2.0,
-        );
-        // Back (-Z) striated edge segment.
-        push_face(
-            verts,
-            idxs,
-            [xb, yb, z0],
-            [xb, base_y, z0],
-            [xa, base_y, z0],
-            [xa, ya, z0],
-            [0.0, 0.0, -1.0],
-            [(xb - xa).abs(), outer_h],
-            2.0,
-        );
+            let (xa0, ya0) = pos_top_bottom(ta, s0);
+            let (xa1, ya1) = pos_top_bottom(ta, s1);
+            let (xb0, yb0) = pos_top_bottom(tb, s0);
+            let (xb1, yb1) = pos_top_bottom(tb, s1);
+
+            // Front (+Z) edge segment.
+            push_raw_quad(
+                verts,
+                idxs,
+                [xa0, ya0, z1],
+                [xa1, ya1, z1],
+                [xb1, yb1, z1],
+                [xb0, yb0, z1],
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 1.0],
+                [s0, stack_pages],
+                [s1, stack_pages],
+                [s1, stack_pages],
+                [s0, stack_pages],
+                2.0,
+            );
+            // Back (-Z) edge segment.
+            push_raw_quad(
+                verts,
+                idxs,
+                [xb0, yb0, z0],
+                [xb1, yb1, z0],
+                [xa1, ya1, z0],
+                [xa0, ya0, z0],
+                [0.0, 0.0, -1.0],
+                [0.0, 0.0, -1.0],
+                [0.0, 0.0, -1.0],
+                [0.0, 0.0, -1.0],
+                [s0, stack_pages],
+                [s1, stack_pages],
+                [s1, stack_pages],
+                [s0, stack_pages],
+                2.0,
+            );
+        }
     }
 
-    // Outer vertical striated edge.
-    let outer_y = base_y + outer_h;
-    if is_right {
-        push_face(
-            verts,
-            idxs,
-            [x1, outer_y, z1],
-            [x1, base_y, z1],
-            [x1, base_y, z0],
-            [x1, outer_y, z0],
-            [1.0, 0.0, 0.0],
-            [dz, outer_h],
-            2.0,
-        );
-    } else {
-        push_face(
-            verts,
-            idxs,
-            [x0, outer_y, z0],
-            [x0, base_y, z0],
-            [x0, base_y, z1],
-            [x0, outer_y, z1],
-            [-1.0, 0.0, 0.0],
-            [dz, outer_h],
-            2.0,
-        );
+    // 2. Curved/beveled Archive.org-style outer fore-edge skirt sloping outward from
+    //    the active top page (±page_w, base_y + outer_h) down to (±(page_w + fan_w), base_y).
+    let fore_point = |s: f32| -> (f32, f32) {
+        let x = sign * (page_w + StackMetrics::fan_offset(fan_w, s));
+        let y = base_y + outer_h * (1.0 - s);
+        (x, y)
+    };
+    let fore_normal = |s: f32| -> [f32; 3] {
+        let eps = 0.02;
+        let sa = (s - eps).max(0.0);
+        let sb = (s + eps).min(1.0);
+        let (xa, ya) = fore_point(sa);
+        let (xb, yb) = fore_point(sb);
+        // Tangent down the slope is (dx, dy); outward normal is rotated 90° upward & outward.
+        let dx = xb - xa;
+        let dy = yb - ya;
+        let (nx, ny) = if is_right { (-dy, dx) } else { (dy, -dx) };
+        let len = (nx * nx + ny * ny).sqrt().max(1e-5);
+        [nx / len, ny / len, 0.0]
+    };
+
+    for j in 0..s_segs {
+        let s0 = j as f32 / s_segs as f32;
+        let s1 = (j + 1) as f32 / s_segs as f32;
+        let (x0, y0) = fore_point(s0);
+        let (x1, y1) = fore_point(s1);
+        let n0 = fore_normal(s0);
+        let n1 = fore_normal(s1);
+
+        if is_right {
+            push_raw_quad(
+                verts,
+                idxs,
+                [x0, y0, z1],
+                [x1, y1, z1],
+                [x1, y1, z0],
+                [x0, y0, z0],
+                n0,
+                n1,
+                n1,
+                n0,
+                [s0, stack_pages],
+                [s1, stack_pages],
+                [s1, stack_pages],
+                [s0, stack_pages],
+                2.0,
+            );
+        } else {
+            push_raw_quad(
+                verts,
+                idxs,
+                [x0, y0, z0],
+                [x1, y1, z0],
+                [x1, y1, z1],
+                [x0, y0, z1],
+                n0,
+                n1,
+                n1,
+                n0,
+                [s0, stack_pages],
+                [s1, stack_pages],
+                [s1, stack_pages],
+                [s0, stack_pages],
+                2.0,
+            );
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_raw_quad(
+    verts: &mut Vec<SolidVertex>,
+    idxs: &mut Vec<u32>,
+    p0: [f32; 3],
+    p1: [f32; 3],
+    p2: [f32; 3],
+    p3: [f32; 3],
+    n0: [f32; 3],
+    n1: [f32; 3],
+    n2: [f32; 3],
+    n3: [f32; 3],
+    uv0: [f32; 2],
+    uv1: [f32; 2],
+    uv2: [f32; 2],
+    uv3: [f32; 2],
+    material_id: f32,
+) {
+    let base = verts.len() as u32;
+    verts.extend_from_slice(&[
+        SolidVertex {
+            position: p0,
+            normal: n0,
+            uv: uv0,
+            material_id,
+        },
+        SolidVertex {
+            position: p1,
+            normal: n1,
+            uv: uv1,
+            material_id,
+        },
+        SolidVertex {
+            position: p2,
+            normal: n2,
+            uv: uv2,
+            material_id,
+        },
+        SolidVertex {
+            position: p3,
+            normal: n3,
+            uv: uv3,
+            material_id,
+        },
+    ]);
+    idxs.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
 }
 
 fn push_spine_band(
@@ -722,4 +915,36 @@ fn push_face(
         },
     ]);
     idxs.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stack_metrics_scales_sublinearly_and_splits_spread() {
+        let thin = StackMetrics::compute(1.25, 1.62, 5, 0.0);
+        let thick = StackMetrics::compute(1.25, 1.62, 360, 0.0);
+        assert!((thin.book_scale - 0.18).abs() < 1e-4);
+        assert!((thick.book_scale - 1.0).abs() < 1e-4);
+        assert!(thick.max_total_h > thin.max_total_h * 4.0);
+        assert!(thick.max_fan_w > thin.max_fan_w * 4.0);
+        assert!(thick.cover_pad_x > thick.max_fan_w);
+
+        // Spread 0 (inside front cover): left stack empty, right stack full.
+        assert_eq!(thick.left_h, 0.0);
+        assert_eq!(thick.left_fan_w, 0.0);
+        assert!((thick.right_ratio - 1.0).abs() < 1e-5);
+
+        // Back cover spread: right stack empty, left stack full.
+        let end = StackMetrics::compute(1.25, 1.62, 360, 360.0);
+        assert_eq!(end.right_h, 0.0);
+        assert_eq!(end.right_fan_w, 0.0);
+        assert!((end.left_ratio - 1.0).abs() < 1e-5);
+
+        // Mid-book split.
+        let mid = StackMetrics::compute(1.25, 1.62, 200, 100.0);
+        assert!((mid.left_h - mid.right_h).abs() < 1e-5);
+        assert!((mid.left_fan_w - mid.right_fan_w).abs() < 1e-5);
+    }
 }

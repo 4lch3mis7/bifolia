@@ -159,13 +159,16 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let l = normalize(scene.light_dir.xyz);
     let v = normalize(scene.camera_pos.xyz - in.world_pos);
 
-    // Sample all textures unconditionally in uniform control flow.
+    // Sample all textures and compute screen-space derivatives in uniform control flow.
     let pcf_shadow = sample_shadow_pcf(in.world_pos, base_n, l);
     // Horizontal grain: U runs left-to-right (world X), V runs top-to-bottom (world Z).
     let desk_uv = in.world_pos.xz * vec2<f32>(0.24, 0.30);
     let walnut_albedo = textureSample(walnut_albedo_tex, walnut_sampler, desk_uv).rgb;
     let walnut_n_raw = textureSample(walnut_normal_tex, walnut_sampler, desk_uv).rgb * 2.0 - 1.0;
     let walnut_rough = textureSample(walnut_roughness_tex, walnut_sampler, desk_uv).r;
+    let sheet_count = clamp(in.uv.y, 4.0, 110.0);
+    let sheet_phase = in.uv.x * sheet_count;
+    let sheet_phase_fw = fwidth(sheet_phase);
 
     var n = base_n;
     var albedo = vec3<f32>(0.5);
@@ -181,7 +184,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         f0 = vec3<f32>(0.028);
 
         // Analytical soft rounded-rect contact shadow grounding the hardcover firmly on the desk.
-        let book_d = sd_rounded_box(in.world_pos.xz - vec2<f32>(0.03, 0.03), vec2<f32>(1.30, 0.87), 0.08);
+        let book_d = sd_rounded_box(in.world_pos.xz - vec2<f32>(0.03, 0.03), vec2<f32>(1.36, 0.87), 0.08);
         let contact_tight = smoothstep(-0.02, 0.14, book_d);
         let contact_wide = smoothstep(-0.05, 0.42, book_d);
         let contact_ao = mix(0.18, 1.0, contact_tight) * mix(0.58, 1.0, contact_wide);
@@ -206,15 +209,28 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         roughness = mix(0.68, 0.54, p0);
         f0 = vec3<f32>(0.036);
     } else if in.material_id < 2.5 {
-        // Layered page-block edges: crisp multi-sheet lines + warm bottom/outer shading.
-        let sheets_hi = sin(in.uv.y * 560.0) * 0.5 + 0.5;
-        let sheets_mid = sin(in.uv.y * 195.0) * 0.5 + 0.5;
-        let bundle = sin(in.uv.y * 68.0) * 0.5 + 0.5;
-        let grain = value_noise(vec2<f32>(in.uv.x * 26.0, in.uv.y * 240.0)) * 0.06;
-        let edge_shade = mix(0.62, 0.96, sheets_hi * 0.52 + sheets_mid * 0.30 + bundle * 0.18) - grain;
-        let bottom_ao = mix(0.68, 1.0, smoothstep(0.0, 0.04, in.uv.y));
-        albedo = vec3<f32>(0.73, 0.59, 0.41) * edge_shade * bottom_ao;
-        roughness = 0.90;
+        // Archive.org-style layered fore-edges: crisp AA per-sheet striations parallel to page edges.
+        // `in.uv.x` is depth s ∈ [0 (active top page), 1 (bottom sheet on hardcover)].
+        let sheet_idx = floor(sheet_phase);
+        let sheet_frac = fract(sheet_phase);
+        let aa_strength = 1.0 - smoothstep(0.35, 1.15, sheet_phase_fw);
+        let groove = (1.0 - smoothstep(0.0, 0.24, sheet_frac)) + smoothstep(0.84, 1.0, sheet_frac);
+        let line_dark = mix(1.0, 1.0 - clamp(groove, 0.0, 1.0) * 0.34, aa_strength);
+
+        // Per-sheet tonal jitter between warm cream (#E2CEAB) and aged tan (#C8AF87) in linear RGB.
+        let jitter = hash21(vec2<f32>(sheet_idx * 1.37, 7.13));
+        let cream_lin = vec3<f32>(0.761, 0.617, 0.407);
+        let tan_lin = vec3<f32>(0.578, 0.430, 0.242);
+        let sheet_tint = mix(tan_lin, cream_lin, 0.32 + jitter * 0.68);
+
+        // Subtle signature-bundle rhythm + lip shadow from active top page + bottom darkening.
+        let bundle = mix(0.92, 1.03, sin(in.uv.x * 26.0) * 0.5 + 0.5);
+        let lip_ao = mix(0.62, 1.0, smoothstep(0.0, 0.14, in.uv.x));
+        let bottom_ao = mix(1.0, 0.66, smoothstep(0.45, 1.0, in.uv.x));
+        let fiber = value_noise(vec2<f32>(in.world_pos.z * 38.0 + in.world_pos.x * 38.0, sheet_idx * 0.7)) * 0.04;
+
+        albedo = (sheet_tint * line_dark * bundle - vec3<f32>(fiber)) * lip_ao * bottom_ao;
+        roughness = 0.88;
         f0 = vec3<f32>(0.025);
     } else if in.material_id < 3.5 {
         // Deep burgundy silk bookmark ribbon with matching spine gutter AO along its upper half.

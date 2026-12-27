@@ -9,7 +9,9 @@ use image::RgbaImage;
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
-use crate::mesh::{PageGridVertex, SolidVertex, build_book_scene_geometry, build_page_grid};
+use crate::mesh::{
+    PageGridVertex, SolidVertex, StackMetrics, build_book_scene_geometry, build_page_grid,
+};
 use crate::overlay::{OverlayVertex, PageOverlayBatch};
 use crate::settings::{CameraState, ReadingSettings};
 use crate::textures::{WALNUT_TEX_SIZE, generate_endpaper_texture, generate_walnut_textures};
@@ -104,7 +106,8 @@ pub struct BookRenderer {
     solid_vertex_buffer: wgpu::Buffer,
     solid_index_buffer: wgpu::Buffer,
     solid_index_count: u32,
-    last_stack_key: (u32, u32, u32, u32),
+    last_stack_key: (u32, u32, u32, u32, u32),
+    last_stack_metrics: StackMetrics,
 
     page_pipeline: wgpu::RenderPipeline,
     page_bgl: wgpu::BindGroupLayout,
@@ -485,8 +488,9 @@ impl BookRenderer {
             cache: None,
         });
 
+        let init_metrics = StackMetrics::compute(1.25, PAGE_HEIGHT, 100, 20.0);
         let (init_solid_verts, init_solid_idxs) =
-            build_book_scene_geometry(1.25, PAGE_HEIGHT, COVER_HEIGHT, 0.04, 0.08);
+            build_book_scene_geometry(1.25, PAGE_HEIGHT, COVER_HEIGHT, SPINE_ARCH, init_metrics);
         let solid_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("solid_vertex_buffer"),
             contents: bytemuck::cast_slice(&init_solid_verts),
@@ -939,7 +943,8 @@ impl BookRenderer {
             solid_vertex_buffer,
             solid_index_buffer,
             solid_index_count,
-            last_stack_key: (0, 0, 0, 0),
+            last_stack_key: (0, 0, 0, 0, 0),
+            last_stack_metrics: init_metrics,
             page_pipeline,
             page_bgl,
             page_sampler,
@@ -1138,6 +1143,16 @@ impl BookRenderer {
         (self.last_view_proj, pw, ph, yl, yr, SPINE_ARCH)
     }
 
+    /// Latest dynamic page-stack thickness and fore-edge fan metrics.
+    pub fn stack_metrics(&self) -> StackMetrics {
+        self.last_stack_metrics
+    }
+
+    /// Cover height (`y` coordinate where bottom page sheet rests on the hardcover board).
+    pub const fn cover_height() -> f32 {
+        COVER_HEIGHT
+    }
+
     /// Compute `(width, height)` for a discrete DPI tier height (`1600`, `2400`, `3400`),
     /// hard-capping BOTH dimensions to `min(3840, device.limits().max_texture_dimension_2d)`.
     pub fn target_page_pixels(&self, page_aspect: f32, tier_height: u32) -> (u32, u32) {
@@ -1162,12 +1177,13 @@ impl BookRenderer {
         }
     }
 
-    fn ensure_scene_geometry(&mut self, page_w: f32, left_h: f32, right_h: f32) {
+    fn ensure_scene_geometry(&mut self, page_w: f32, total_pages: usize, metrics: StackMetrics) {
         let key = (
             (page_w * 1000.0) as u32,
             (PAGE_HEIGHT * 1000.0) as u32,
-            (left_h * 1000.0) as u32,
-            (right_h * 1000.0) as u32,
+            total_pages as u32,
+            (metrics.left_pages * 100.0) as u32,
+            (metrics.max_fan_w * 10000.0) as u32,
         );
         if key == self.last_stack_key {
             return;
@@ -1175,7 +1191,7 @@ impl BookRenderer {
         self.last_stack_key = key;
 
         let (verts, idxs) =
-            build_book_scene_geometry(page_w, PAGE_HEIGHT, COVER_HEIGHT, left_h, right_h);
+            build_book_scene_geometry(page_w, PAGE_HEIGHT, COVER_HEIGHT, SPINE_ARCH, metrics);
         self.solid_vertex_buffer =
             self.device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1233,19 +1249,26 @@ impl BookRenderer {
             .create_view(&wgpu::TextureViewDescriptor::default());
 
         let page_w = (PAGE_HEIGHT * frame.page_aspect.clamp(0.5, 1.4)).clamp(0.85, 1.85);
-        // Ensure even short PDFs have tactile hardcover page-block thickness that shifts smoothly.
-        let max_stack_h = (frame.total_pages as f32 * 0.00075).clamp(0.068, 0.175);
-        let progress = if frame.total_pages > 0 {
-            (frame.left_stack_pages / frame.total_pages as f32).clamp(0.0, 1.0)
+        // Sub-linear book thickness + horizontal fore-edge fan (Archive.org style).
+        // Ensure left == 0 on inside-front-cover spread and right == 0 on back cover when resting.
+        let left_stack_pages = if frame.turning_page.is_none() {
+            if frame.left_page.is_none() {
+                0.0
+            } else if frame.right_page.is_none() {
+                frame.total_pages as f32
+            } else {
+                frame.left_stack_pages
+            }
         } else {
-            0.5
+            frame.left_stack_pages
         };
-        let left_stack_h = max_stack_h * progress;
-        let right_stack_h = max_stack_h * (1.0 - progress);
-        let y_left = COVER_HEIGHT + left_stack_h + 0.003;
-        let y_right = COVER_HEIGHT + right_stack_h + 0.003;
+        let metrics =
+            StackMetrics::compute(page_w, PAGE_HEIGHT, frame.total_pages, left_stack_pages);
+        let y_left = COVER_HEIGHT + metrics.left_h + 0.003;
+        let y_right = COVER_HEIGHT + metrics.right_h + 0.003;
+        self.last_stack_metrics = metrics;
 
-        self.ensure_scene_geometry(page_w, left_stack_h, right_stack_h);
+        self.ensure_scene_geometry(page_w, frame.total_pages, metrics);
 
         // Perspective camera positioned comfortably above the desk with smooth zoom & pan.
         let aspect = self.config.width.max(1) as f32 / self.config.height.max(1) as f32;

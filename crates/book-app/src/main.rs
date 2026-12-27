@@ -18,12 +18,12 @@ use book_core::{
 };
 use gesture::{GestureAction, SwipeDirection, TouchpadGesture};
 use glam::Vec2;
-use hud::{HudAction, HudState, ToolMode, build_hud, configure_theme};
+use hud::{HudAction, HudState, ToolMode, build_hud, configure_fonts, configure_theme};
 use overlay::{
     PageOverlayBatch, hit_test_eraser, push_cursor_ring, push_rect_outline, push_rect_quad,
     push_stroke_ribbon, rgba_u8_to_linear, should_append_stroke_point,
 };
-use raycast::raycast_open_pages;
+use raycast::{ForeEdgeHit, raycast_fore_edge, raycast_open_pages};
 use renderer::{BookFrame, BookRenderer, RenderOutcome};
 use settings::{CameraState, ReadingSettings};
 use std::sync::Arc;
@@ -496,6 +496,7 @@ struct BookApp {
     last_frame_time: Instant,
     modifiers: Modifiers,
     cursor_pos: (f64, f64),
+    fore_edge_hover: Option<ForeEdgeHit>,
     drag_start_x: f64,
     panning: bool,
 }
@@ -516,6 +517,7 @@ impl BookApp {
             settings.invert_touchpad_swipe = val == "1" || val.eq_ignore_ascii_case("true");
         }
         let egui_ctx = egui::Context::default();
+        configure_fonts(&egui_ctx);
         configure_theme(&egui_ctx);
 
         Self {
@@ -535,6 +537,7 @@ impl BookApp {
             last_frame_time: Instant::now(),
             modifiers: Modifiers::default(),
             cursor_pos: (0.0, 0.0),
+            fore_edge_hover: None,
             drag_start_x: 0.0,
             panning: false,
         }
@@ -803,9 +806,10 @@ impl BookApp {
         if let Some(renderer) = self.renderer.as_ref() {
             let (vw, vh) = renderer.size();
             let (_, pw, ph, yl, yr, _) = renderer.raycast_params();
+            let metrics = renderer.stack_metrics();
             self.camera.set_frustum_context(
-                pw * 1.036,
-                ph * 0.535,
+                pw + metrics.cover_pad_x,
+                ph * 0.5 + metrics.cover_pad_z,
                 vw.max(1) as f32 / vh.max(1) as f32,
             );
             let ndc = Vec2::new(
@@ -1204,6 +1208,30 @@ impl BookApp {
         )
     }
 
+    fn raycast_fore_edge_cursor(&self, x: f64, y: f64) -> Option<ForeEdgeHit> {
+        let (renderer, reader) = (self.renderer.as_ref()?, self.reader.as_ref()?);
+        if reader.peeking || reader.turn.is_some() {
+            return None;
+        }
+        let (vw, vh) = renderer.size();
+        let (vp, pw, ph, _, _, _) = renderer.raycast_params();
+        let (left, right) = reader.current_pages();
+        raycast_fore_edge(
+            x as f32,
+            y as f32,
+            vw as f32,
+            vh as f32,
+            vp,
+            pw,
+            ph,
+            BookRenderer::cover_height(),
+            renderer.stack_metrics(),
+            left,
+            right,
+            reader.cache.metadata().page_count,
+        )
+    }
+
     fn erase_at_hit(&mut self, hit: raycast::PageHit) {
         const ERASER_RADIUS: f32 = 0.022;
         let removed = if let Some(reader) = self.reader.as_mut() {
@@ -1296,7 +1324,16 @@ impl BookApp {
                 }
                 return;
             }
-            ToolMode::Read => {}
+            ToolMode::Read => {
+                // Archive.org-style clickable fanned fore-edge page jumping.
+                if let Some(hit) =
+                    self.raycast_fore_edge_cursor(self.cursor_pos.0, self.cursor_pos.1)
+                {
+                    self.fore_edge_hover = None;
+                    self.jump_to_page(hit.target_page);
+                    return;
+                }
+            }
         }
 
         let (Some(renderer), Some(reader)) = (self.renderer.as_ref(), self.reader.as_mut()) else {
@@ -1340,6 +1377,20 @@ impl BookApp {
         self.cursor_pos = (x, y);
 
         let tool = self.hud.tool_mode;
+        let new_fore_hover = if tool == ToolMode::Read
+            && !self.panning
+            && !self.egui_ctx.egui_wants_pointer_input()
+        {
+            self.raycast_fore_edge_cursor(x, y)
+        } else {
+            None
+        };
+        if new_fore_hover != self.fore_edge_hover {
+            self.fore_edge_hover = new_fore_hover;
+            if let Some(win) = self.window.as_ref() {
+                win.request_redraw();
+            }
+        }
         let new_hit = if tool != ToolMode::Read && !self.panning {
             self.raycast_cursor(x, y)
         } else {
@@ -1936,9 +1987,10 @@ impl ApplicationHandler for BookApp {
                 if let Some(renderer) = self.renderer.as_ref() {
                     let (vw, vh) = renderer.size();
                     let (_, pw, ph, _, _, _) = renderer.raycast_params();
+                    let metrics = renderer.stack_metrics();
                     self.camera.set_frustum_context(
-                        pw * 1.036,
-                        ph * 0.535,
+                        pw + metrics.cover_pad_x,
+                        ph * 0.5 + metrics.cover_pad_z,
                         vw.max(1) as f32 / vh.max(1) as f32,
                     );
                 }
@@ -2011,6 +2063,22 @@ impl ApplicationHandler for BookApp {
                         };
                         let prev_target_zoom = self.camera.target_zoom;
                         let prev_invert = self.settings.invert_touchpad_swipe;
+                        let scale_factor = win.scale_factor() as f32;
+                        let fore_edge_tooltip = if self.hud.tool_mode == ToolMode::Read
+                            && !self.panning
+                        {
+                            self.fore_edge_hover.map(|hit| {
+                                (
+                                    hit.target_page,
+                                    egui::pos2(
+                                        self.cursor_pos.0 as f32 / scale_factor.max(0.5),
+                                        self.cursor_pos.1 as f32 / scale_factor.max(0.5),
+                                    ),
+                                )
+                            })
+                        } else {
+                            None
+                        };
                         let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
                             actions = build_hud(
                                 ui,
@@ -2028,6 +2096,7 @@ impl ApplicationHandler for BookApp {
                                 &annotations,
                                 can_undo,
                                 can_redo,
+                                fore_edge_tooltip,
                             );
                         });
                         if (self.camera.target_zoom - prev_target_zoom).abs() > 0.001 {
