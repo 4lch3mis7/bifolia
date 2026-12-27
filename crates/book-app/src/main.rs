@@ -1516,7 +1516,23 @@ impl ApplicationHandler for BookApp {
                 };
                 if step.abs() > 0.0005 {
                     let factor = (1.0 + step).clamp(0.75, 1.35);
-                    self.camera.adjust_zoom(factor);
+                    if let Some(renderer) = self.renderer.as_ref() {
+                        let (vw, vh) = renderer.size();
+                        let (_, pw, ph, yl, yr, _) = renderer.raycast_params();
+                        self.camera.set_frustum_context(
+                            pw * 1.036,
+                            ph * 0.535,
+                            vw.max(1) as f32 / vh.max(1) as f32,
+                        );
+                        let ndc = Vec2::new(
+                            (self.cursor_pos.0 as f32 / vw.max(1) as f32) * 2.0 - 1.0,
+                            1.0 - (self.cursor_pos.1 as f32 / vh.max(1) as f32) * 2.0,
+                        );
+                        let plane_y = (yl + yr) * 0.5;
+                        self.camera.zoom_toward_world_anchor(factor, ndc, plane_y);
+                    } else {
+                        self.camera.adjust_zoom(factor);
+                    }
                     self.schedule_dpi_debounce();
                     if let Some(win) = self.window.as_ref() {
                         win.request_redraw();
@@ -1778,6 +1794,15 @@ impl ApplicationHandler for BookApp {
                 self.poll_zoom_debounce(now);
                 let _uploaded = self.sync_ready_pages();
                 self.flush_dirty_overlays();
+                if let Some(renderer) = self.renderer.as_ref() {
+                    let (vw, vh) = renderer.size();
+                    let (_, pw, ph, _, _, _) = renderer.raycast_params();
+                    self.camera.set_frustum_context(
+                        pw * 1.036,
+                        ph * 0.535,
+                        vw.max(1) as f32 / vh.max(1) as f32,
+                    );
+                }
                 self.camera.tick(dt);
 
                 let mut committed = false;

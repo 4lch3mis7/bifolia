@@ -146,6 +146,10 @@ pub struct CameraState {
     /// Camera tilt backward from straight overhead in degrees (`0°` = flat top-down, `55°` = angled desk).
     pub tilt_deg: f32,
     pub target_tilt_deg: f32,
+    /// Live open-book half extents in world units `(half_w, half_h)` for frustum-aware clamping.
+    book_half_extents: Vec2,
+    /// Live viewport aspect ratio (`width / height`).
+    viewport_aspect: f32,
 }
 
 impl Default for CameraState {
@@ -157,6 +161,8 @@ impl Default for CameraState {
             target_pan: Vec2::ZERO,
             tilt_deg: Self::DEFAULT_TILT_DEG,
             target_tilt_deg: Self::DEFAULT_TILT_DEG,
+            book_half_extents: Vec2::new(1.30, 0.87),
+            viewport_aspect: 16.0 / 10.0,
         }
     }
 }
@@ -168,23 +174,107 @@ impl CameraState {
     pub const MAX_TILT_DEG: f32 = 55.0;
     pub const DEFAULT_TILT_DEG: f32 = 14.0;
     pub const FOV_DEG: f32 = 30.0;
+    const BASE_DISTANCE: f32 = 4.06;
+    const FRAMING_Z_OFFSET: f32 = 0.095;
+
+    /// Update the live book footprint and viewport aspect so pan bounds stay exact.
+    pub fn set_frustum_context(&mut self, book_half_w: f32, book_half_h: f32, viewport_aspect: f32) {
+        if book_half_w.is_finite() && book_half_h.is_finite() && viewport_aspect.is_finite() {
+            self.book_half_extents = Vec2::new(book_half_w.max(0.5), book_half_h.max(0.5));
+            self.viewport_aspect = viewport_aspect.clamp(0.4, 4.0);
+            self.clamp_pan();
+        }
+    }
 
     pub fn adjust_zoom(&mut self, factor: f32) {
         if !factor.is_finite() || factor <= 0.0 {
             return;
         }
-        let base = if self.target_zoom.is_finite() {
+        let prev = if self.target_zoom.is_finite() {
             self.target_zoom
         } else {
             Self::MIN_ZOOM
         };
-        self.target_zoom = (base * factor).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+        let next = (prev * factor).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+        // When zooming back out toward 1.0, smoothly pull pan back toward center (0, 0).
+        if next < prev && prev > Self::MIN_ZOOM {
+            let t = ((next - Self::MIN_ZOOM) / (prev - Self::MIN_ZOOM)).clamp(0.0, 1.0);
+            self.target_pan *= t;
+        }
+        self.target_zoom = next;
         self.clamp_pan();
+    }
+
+    /// Zoom around an anchor point on the book plane `(world_before, world_after)`
+    /// calculated from the target camera before/after changing zoom.
+    pub fn zoom_toward_world_anchor(&mut self, factor: f32, screen_ndc: Vec2, plane_y: f32) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let prev_zoom = if self.target_zoom.is_finite() {
+            self.target_zoom
+        } else {
+            Self::MIN_ZOOM
+        };
+        let next_zoom = (prev_zoom * factor).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+        if (next_zoom - prev_zoom).abs() < 1e-5 {
+            return;
+        }
+
+        let before = self.raycast_target_plane_y(screen_ndc, plane_y);
+        self.target_zoom = next_zoom;
+        let after = self.raycast_target_plane_y(screen_ndc, plane_y);
+
+        if let (Some(wb), Some(wa)) = (before, after) {
+            let delta = wb - wa;
+            if delta.is_finite() {
+                self.target_pan += delta;
+            }
+        }
+
+        // Smoothly re-center pan as zoom returns toward 1.0.
+        if next_zoom < prev_zoom && prev_zoom > Self::MIN_ZOOM {
+            let ratio = ((next_zoom - Self::MIN_ZOOM) / (prev_zoom - Self::MIN_ZOOM)).clamp(0.0, 1.0);
+            let pull = ratio.powf(0.85);
+            self.target_pan *= pull;
+        }
+
+        self.clamp_pan();
+    }
+
+    /// Raycast an NDC point `(x, y) ∈ [-1, 1]` against horizontal plane `y = plane_y`
+    /// using the **target** camera state (prevents lag/drift during rapid scrolling).
+    fn raycast_target_plane_y(&self, ndc: Vec2, plane_y: f32) -> Option<Vec2> {
+        let (eye, target) = self.view_vectors_for(self.target_zoom, self.target_pan, self.target_tilt_deg);
+        let view = glam::Mat4::look_at_rh(eye, target, Vec3::Y);
+        let proj = glam::Mat4::perspective_rh(
+            Self::FOV_DEG.to_radians(),
+            self.viewport_aspect.max(0.4),
+            0.1,
+            40.0,
+        );
+        let inv = (proj * view).inverse();
+        let unproj = |z: f32| -> Option<Vec3> {
+            let p = inv * glam::Vec4::new(ndc.x, ndc.y, z, 1.0);
+            (p.w.abs() > 1e-6).then(|| p.truncate() / p.w)
+        };
+        let near = unproj(0.0)?;
+        let far = unproj(1.0)?;
+        let dir = (far - near).normalize_or_zero();
+        if dir.y.abs() < 1e-5 {
+            return None;
+        }
+        let t = (plane_y - near.y) / dir.y;
+        (t > 0.0).then(|| {
+            let hit = near + dir * t;
+            Vec2::new(hit.x, hit.z)
+        })
     }
 
     pub fn adjust_tilt(&mut self, delta_deg: f32) {
         self.target_tilt_deg =
             (self.target_tilt_deg + delta_deg).clamp(Self::MIN_TILT_DEG, Self::MAX_TILT_DEG);
+        self.clamp_pan();
     }
 
     pub fn add_pan(&mut self, delta: Vec2) {
@@ -235,29 +325,40 @@ impl CameraState {
             || (self.tilt_deg - before_t).abs() > 0.01
     }
 
-    /// Compute `(camera_pos, look_target)` for the telephoto `30°` FOV with clean desk margin below.
+    /// Compute `(camera_pos, look_target)` for the active interpolated camera state.
     pub fn view_vectors(&self) -> (Vec3, Vec3) {
-        // Shift target slightly forward (+Z) and pull back ~6% so the bottom toolbar & ribbon tail
-        // sit cleanly on dark walnut margin without clipping.
-        let base_target = Vec3::new(0.0, 0.05, 0.095);
-        let safe_zoom = if self.zoom.is_finite() {
-            self.zoom.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM)
+        self.view_vectors_for(self.zoom, self.pan, self.tilt_deg)
+    }
+
+    /// Compute `(camera_pos, look_target)` separating the 100% HUD framing offset
+    /// from the zoom pivot so zooming transitions cleanly to the true book center.
+    fn view_vectors_for(&self, zoom: f32, pan: Vec2, tilt_deg: f32) -> (Vec3, Vec3) {
+        let safe_zoom = if zoom.is_finite() {
+            zoom.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM)
         } else {
             Self::MIN_ZOOM
         };
-        let distance = (4.06 / safe_zoom).max(0.5);
-        let tilt = if self.tilt_deg.is_finite() {
-            self.tilt_deg
+        let tilt = if tilt_deg.is_finite() {
+            tilt_deg
         } else {
             Self::DEFAULT_TILT_DEG
         }
         .clamp(Self::MIN_TILT_DEG, Self::MAX_TILT_DEG)
         .to_radians();
+
+        // Keep the subtle +Z framing offset ONLY at zoom == 1.0, fading smoothly out by 1.35x
+        // so zooming centers symmetrically on the open spread instead of clipping the top edge.
+        let offset_factor = 1.0 - smoothstep_f32(1.0, 1.35, safe_zoom);
+        let persp_midpoint = -0.024 * tilt.sin() * (1.0 - offset_factor);
+        let framing_z = Self::FRAMING_Z_OFFSET * offset_factor + persp_midpoint;
+
+        let base_target = Vec3::new(0.0, 0.05, framing_z);
+        let distance = (Self::BASE_DISTANCE / safe_zoom).max(0.5);
         // Keep a tiny z component at 0° so `look_at_rh` with `Vec3::Y` stays non-singular.
         let z_offset = (distance * tilt.sin()).max(0.02);
         let y_offset = distance * tilt.cos();
-        let pan_x = if self.pan.x.is_finite() { self.pan.x } else { 0.0 };
-        let pan_y = if self.pan.y.is_finite() { self.pan.y } else { 0.0 };
+        let pan_x = if pan.x.is_finite() { pan.x } else { 0.0 };
+        let pan_y = if pan.y.is_finite() { pan.y } else { 0.0 };
         let pan_3d = Vec3::new(pan_x, 0.0, pan_y);
         (
             base_target + pan_3d + Vec3::new(0.0, y_offset, z_offset),
@@ -281,12 +382,56 @@ impl CameraState {
         }
     }
 
+    /// Compute asymmetric HUD-aware pan bounds directly from the live camera frustum.
     fn clamp_pan(&mut self) {
-        let max_pan_x = (self.target_zoom - 0.95).max(0.0) * 0.95;
-        let max_pan_z = (self.target_zoom - 0.95).max(0.0) * 0.72;
+        let z = if self.target_zoom.is_finite() {
+            self.target_zoom.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM)
+        } else {
+            Self::MIN_ZOOM
+        };
+        if z <= Self::MIN_ZOOM + 0.005 {
+            self.target_pan = Vec2::ZERO;
+            return;
+        }
+        let tilt = if self.target_tilt_deg.is_finite() {
+            self.target_tilt_deg
+        } else {
+            Self::DEFAULT_TILT_DEG
+        }
+        .clamp(Self::MIN_TILT_DEG, Self::MAX_TILT_DEG)
+        .to_radians();
+
+        let distance = (Self::BASE_DISTANCE / z).max(0.5);
+        let half_vis_h = distance * (Self::FOV_DEG * 0.5).to_radians().tan();
+        let half_vis_w = half_vis_h * self.viewport_aspect.max(0.4);
+        let half_vis_z = half_vis_h / tilt.cos().max(0.35);
+
+        let book_hw = self.book_half_extents.x;
+        let book_hh = self.book_half_extents.y;
+
+        // Extra top/bottom clearance (~6% of book height) when zoomed in so the very top
+        // and bottom lines can always clear the floating top and bottom HUD bars.
+        let margin_fade = smoothstep_f32(1.0, 1.15, z);
+        let margin_z = book_hh * 0.12 * margin_fade;
+        let margin_x = book_hw * 0.04 * margin_fade;
+
+        let offset_factor = 1.0 - smoothstep_f32(1.0, 1.35, z);
+        let framing_z = Self::FRAMING_Z_OFFSET * offset_factor - 0.024 * tilt.sin() * (1.0 - offset_factor);
+
+        let max_pan_x = (book_hw + margin_x - half_vis_w).max(0.0);
+        // Asymmetric Z bounds relative to framing_z so top and bottom edges both reach HUD clearance.
+        let min_pan_z = (-book_hh - margin_z + half_vis_z - framing_z).min(0.0);
+        let max_pan_z = (book_hh + margin_z - half_vis_z - framing_z).max(0.0);
+
         self.target_pan.x = self.target_pan.x.clamp(-max_pan_x, max_pan_x);
-        self.target_pan.y = self.target_pan.y.clamp(-max_pan_z, max_pan_z);
+        self.target_pan.y = self.target_pan.y.clamp(min_pan_z, max_pan_z);
     }
+}
+
+#[inline]
+fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 #[cfg(test)]
@@ -334,5 +479,17 @@ mod tests {
         assert_eq!(cam.dpi_tier_height(), 2400);
         cam.reset();
         assert!(cam.is_default());
+    }
+
+    #[test]
+    fn framing_offset_fades_out_when_zooming_in() {
+        let mut cam = CameraState::default();
+        let (_, t1) = cam.view_vectors();
+        assert!(t1.z > 0.08); // 100% framing offset intact
+
+        cam.zoom = 1.4;
+        cam.target_zoom = 1.4;
+        let (_, t2) = cam.view_vectors();
+        assert!(t2.z.abs() < 0.02); // faded cleanly to geometric book center
     }
 }
