@@ -31,6 +31,9 @@ pub enum CoreError {
 
     #[error("background page cache worker thread disconnected unexpectedly")]
     CacheChannelClosed,
+
+    #[error("local database error: {0}")]
+    Storage(String),
 }
 
 pub type Result<T> = std::result::Result<T, CoreError>;

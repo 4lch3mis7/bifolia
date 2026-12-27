@@ -95,6 +95,7 @@ pub struct BookRenderer {
     placeholder_view: wgpu::TextureView,
     blank_paper_view: wgpu::TextureView,
     page_textures: HashMap<usize, PageTexture>,
+    egui_renderer: egui_wgpu::Renderer,
 }
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -396,6 +397,17 @@ impl BookRenderer {
         let blank_img = RgbaImage::from_pixel(1, 1, image::Rgba([238, 231, 217, 255]));
         let blank_paper_view = create_page_view(&device, &queue, &blank_img, "blank_paper");
 
+        let egui_renderer = egui_wgpu::Renderer::new(
+            &device,
+            config.format,
+            egui_wgpu::RendererOptions {
+                msaa_samples: 1,
+                depth_stencil_format: None,
+                dithering: true,
+                ..Default::default()
+            },
+        );
+
         Ok(Self {
             surface,
             device,
@@ -421,6 +433,7 @@ impl BookRenderer {
             placeholder_view,
             blank_paper_view,
             page_textures: HashMap::new(),
+            egui_renderer,
         })
     }
 
@@ -528,7 +541,13 @@ impl BookRenderer {
         self.solid_index_count = idxs.len() as u32;
     }
 
-    pub fn render(&mut self, frame: &BookFrame) -> RenderOutcome {
+    pub fn render(
+        &mut self,
+        frame: &BookFrame,
+        egui_jobs: &[egui::ClippedPrimitive],
+        egui_textures: &egui::TexturesDelta,
+        pixels_per_point: f32,
+    ) -> RenderOutcome {
         let frame_tex = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(tex)
             | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
@@ -654,6 +673,24 @@ impl BookRenderer {
                 label: Some("book3d encoder"),
             });
 
+        let screen_descriptor = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [self.config.width.max(1), self.config.height.max(1)],
+            pixels_per_point: pixels_per_point.max(0.5),
+        };
+        for (id, deltas) in &egui_textures.set {
+            for image_delta in deltas {
+                self.egui_renderer
+                    .update_texture(&self.device, &self.queue, *id, image_delta);
+            }
+        }
+        self.egui_renderer.update_buffers(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            egui_jobs,
+            &screen_descriptor,
+        );
+
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("book3d pass"),
@@ -709,6 +746,33 @@ impl BookRenderer {
                 pass.set_bind_group(1, turn_bg, &[]);
                 pass.draw_indexed(0..self.page_grid_index_count, 0, 0..1);
             }
+        }
+
+        // 3. Render `egui` HUD overlay on top of the 3D scene.
+        if !egui_jobs.is_empty() {
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("egui_hud pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            let mut static_pass = pass.forget_lifetime();
+            self.egui_renderer
+                .render(&mut static_pass, egui_jobs, &screen_descriptor);
+        }
+
+        for id in &egui_textures.free {
+            self.egui_renderer.free_texture(id);
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));

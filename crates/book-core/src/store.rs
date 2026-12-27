@@ -1,0 +1,254 @@
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{CoreError, Result};
+
+/// A saved bookmark for a specific PDF page, keyed by the document's SHA-256 fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bookmark {
+    pub id: i64,
+    pub sha256: String,
+    pub page_index: usize,
+    pub label: String,
+    pub note: String,
+    pub created_at: String,
+}
+
+/// Persisted reading state for a single PDF document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReadingProgress {
+    pub spread_index: usize,
+    pub pinned_page: Option<usize>,
+}
+
+/// Local-only SQLite store residing in the XDG data directory.
+///
+/// All records are keyed by the PDF's SHA-256 fingerprint so moving or renaming a file
+/// never loses reading progress, bookmarks, or annotations.
+pub struct ReaderStore {
+    conn: Connection,
+}
+
+impl ReaderStore {
+    /// Open (and initialize if needed) the default database inside the XDG data directory.
+    pub fn open_default() -> Result<Self> {
+        let path = default_db_path();
+        Self::open_at(&path)
+    }
+
+    /// Open (and initialize if needed) the SQLite database at a specific file path.
+    pub fn open_at(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path).map_err(|e| CoreError::Storage(e.to_string()))?;
+        let store = Self { conn };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    /// Open an isolated in-memory database (primarily for tests).
+    #[cfg(test)]
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory().map_err(|e| CoreError::Storage(e.to_string()))?;
+        let store = Self { conn };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    fn init_schema(&self) -> Result<()> {
+        self.conn
+            .execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 CREATE TABLE IF NOT EXISTS reading_progress (
+                     sha256 TEXT PRIMARY KEY,
+                     spread_index INTEGER NOT NULL DEFAULT 0,
+                     pinned_page INTEGER,
+                     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+                 );
+                 CREATE TABLE IF NOT EXISTS bookmarks (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     sha256 TEXT NOT NULL,
+                     page_index INTEGER NOT NULL,
+                     label TEXT NOT NULL DEFAULT '',
+                     note TEXT NOT NULL DEFAULT '',
+                     created_at TEXT NOT NULL DEFAULT (datetime('now'))
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_bookmarks_sha ON bookmarks (sha256, page_index);
+                 CREATE TABLE IF NOT EXISTS annotations (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     sha256 TEXT NOT NULL,
+                     page_index INTEGER NOT NULL,
+                     kind TEXT NOT NULL,
+                     payload_json TEXT NOT NULL,
+                     created_at TEXT NOT NULL DEFAULT (datetime('now'))
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_annotations_sha ON annotations (sha256, page_index);",
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))
+    }
+
+    /// Load reading progress for a document, returning defaults if unseen.
+    pub fn load_progress(&self, sha256: &str) -> Result<ReadingProgress> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT spread_index, pinned_page FROM reading_progress WHERE sha256 = ?1",
+                params![sha256],
+                |r| {
+                    let spread: i64 = r.get(0)?;
+                    let pinned: Option<i64> = r.get(1)?;
+                    Ok(ReadingProgress {
+                        spread_index: spread.max(0) as usize,
+                        pinned_page: pinned.map(|p| p.max(0) as usize),
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(row.unwrap_or_default())
+    }
+
+    /// Save reading progress (`spread_index` and optional `pinned_page`).
+    pub fn save_progress(&self, sha256: &str, progress: ReadingProgress) -> Result<()> {
+        let spread = progress.spread_index as i64;
+        let pinned = progress.pinned_page.map(|p| p as i64);
+        self.conn
+            .execute(
+                "INSERT INTO reading_progress (sha256, spread_index, pinned_page, updated_at)
+                 VALUES (?1, ?2, ?3, datetime('now'))
+                 ON CONFLICT(sha256) DO UPDATE SET
+                     spread_index = excluded.spread_index,
+                     pinned_page = excluded.pinned_page,
+                     updated_at = datetime('now')",
+                params![sha256, spread, pinned],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// List all bookmarks for a document ordered by page index.
+    pub fn list_bookmarks(&self, sha256: &str) -> Result<Vec<Bookmark>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, sha256, page_index, label, note, created_at
+                 FROM bookmarks
+                 WHERE sha256 = ?1
+                 ORDER BY page_index ASC, id ASC",
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![sha256], |r| {
+                let page_index: i64 = r.get(2)?;
+                Ok(Bookmark {
+                    id: r.get(0)?,
+                    sha256: r.get(1)?,
+                    page_index: page_index.max(0) as usize,
+                    label: r.get(3)?,
+                    note: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            })
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let mut bookmarks = Vec::new();
+        for item in rows {
+            bookmarks.push(item.map_err(|e| CoreError::Storage(e.to_string()))?);
+        }
+        Ok(bookmarks)
+    }
+
+    /// Add a bookmark for `page_index` and return the inserted row ID.
+    pub fn add_bookmark(
+        &self,
+        sha256: &str,
+        page_index: usize,
+        label: &str,
+        note: &str,
+    ) -> Result<i64> {
+        self.conn
+            .execute(
+                "INSERT INTO bookmarks (sha256, page_index, label, note)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![sha256, page_index as i64, label, note],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Delete a bookmark by its row ID.
+    pub fn remove_bookmark(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM bookmarks WHERE id = ?1", params![id])
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+}
+
+/// Resolve the XDG-compliant local database path.
+pub fn default_db_path() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("3d_book_reader").join("reader.db");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("3d_book_reader")
+            .join("reader.db");
+    }
+    PathBuf::from("reader.db")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_round_trip_and_isolation() {
+        let store = ReaderStore::open_in_memory().unwrap();
+        assert_eq!(store.load_progress("doc_a").unwrap(), ReadingProgress::default());
+
+        let prog_a = ReadingProgress {
+            spread_index: 7,
+            pinned_page: Some(3),
+        };
+        store.save_progress("doc_a", prog_a).unwrap();
+        assert_eq!(store.load_progress("doc_a").unwrap(), prog_a);
+        assert_eq!(store.load_progress("doc_b").unwrap(), ReadingProgress::default());
+
+        let updated = ReadingProgress {
+            spread_index: 12,
+            pinned_page: None,
+        };
+        store.save_progress("doc_a", updated).unwrap();
+        assert_eq!(store.load_progress("doc_a").unwrap(), updated);
+    }
+
+    #[test]
+    fn bookmarks_add_list_remove() {
+        let store = ReaderStore::open_in_memory().unwrap();
+        let id1 = store.add_bookmark("sha_1", 10, "Chapter 2", "Key diagram").unwrap();
+        let _id2 = store.add_bookmark("sha_1", 2, "Intro", "").unwrap();
+        let _other = store.add_bookmark("sha_2", 5, "Other book", "").unwrap();
+
+        let list = store.list_bookmarks("sha_1").unwrap();
+        assert_eq!(list.len(), 2);
+        // Ordered by page_index ascending.
+        assert_eq!(list[0].page_index, 2);
+        assert_eq!(list[1].page_index, 10);
+        assert_eq!(list[1].note, "Key diagram");
+
+        store.remove_bookmark(id1).unwrap();
+        let list_after = store.list_bookmarks("sha_1").unwrap();
+        assert_eq!(list_after.len(), 1);
+        assert_eq!(list_after[0].page_index, 2);
+    }
+}

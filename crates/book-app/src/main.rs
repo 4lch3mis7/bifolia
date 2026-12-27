@@ -1,3 +1,4 @@
+mod hud;
 mod mesh;
 mod renderer;
 mod settings;
@@ -7,8 +8,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use book_core::PageCache;
+use book_core::{Bookmark, PageCache, ReaderStore, ReadingProgress};
 use glam::Vec2;
+use hud::{HudAction, HudState, build_hud, configure_theme};
 use renderer::{BookFrame, BookRenderer, RenderOutcome};
 use settings::{CameraState, ReadingSettings};
 use winit::application::ApplicationHandler;
@@ -28,13 +30,9 @@ enum TurnDirection {
 struct TurnState {
     direction: TurnDirection,
     target_spread: usize,
-    /// Current curl progress in `[0.0, 1.0]` (`0.0` = flat right, `1.0` = flat left).
     curl_t: f32,
-    /// Vertical corner drag bias in `[-1.0, 1.0]`.
     drag_bias: f32,
-    /// `true` while the user holds the mouse button dragging a corner.
     dragging: bool,
-    /// Target curl value when animating after release or key press.
     anim_from: f32,
     anim_to: f32,
     anim_started: Instant,
@@ -102,14 +100,12 @@ impl TurnState {
         self.anim_started = Instant::now();
     }
 
-    /// Advance animation; returns `Some(committed)` when finished.
     fn tick(&mut self, now: Instant) -> Option<bool> {
         if self.dragging {
             return None;
         }
         let elapsed = now.duration_since(self.anim_started).as_secs_f32();
         let u = (elapsed / self.anim_duration.max(0.01)).clamp(0.0, 1.0);
-        // Smooth cubic ease-in-out.
         let eased = if u < 0.5 {
             4.0 * u * u * u
         } else {
@@ -131,20 +127,48 @@ impl TurnState {
 struct ReaderState {
     cache: PageCache,
     spread_index: usize,
+    pinned_page: Option<usize>,
+    peeking: bool,
+    bookmarks: Vec<Bookmark>,
     turn: Option<TurnState>,
 }
 
 impl ReaderState {
-    fn new(cache: PageCache) -> Self {
+    fn new(cache: PageCache, progress: ReadingProgress, bookmarks: Vec<Bookmark>) -> Self {
+        let clamped_spread = cache.layout().clamp_spread(progress.spread_index);
+        let pinned_page = progress
+            .pinned_page
+            .filter(|&p| p < cache.metadata().page_count);
         Self {
             cache,
-            spread_index: 0,
+            spread_index: clamped_spread,
+            pinned_page,
+            peeking: false,
+            bookmarks,
             turn: None,
         }
     }
 
+    fn display_spread_index(&self) -> usize {
+        if self.peeking
+            && let Some(pin) = self.pinned_page
+        {
+            self.cache.layout().spread_for_page(pin)
+        } else {
+            self.spread_index
+        }
+    }
+
     fn current_pages(&self) -> (Option<usize>, Option<usize>) {
-        self.cache.layout().pages_for_spread(self.spread_index)
+        self.cache
+            .layout()
+            .pages_for_spread(self.display_spread_index())
+    }
+
+    /// Primary page index for bookmarking/pinning on the current spread.
+    fn primary_page(&self) -> Option<usize> {
+        let (left, right) = self.cache.layout().pages_for_spread(self.spread_index);
+        left.or(right)
     }
 
     fn page_aspect(&self) -> f32 {
@@ -161,7 +185,7 @@ impl ReaderState {
     }
 
     fn start_turn_forward(&mut self) -> bool {
-        if self.turn.is_some() || !self.can_turn_forward() {
+        if self.peeking || self.turn.is_some() || !self.can_turn_forward() {
             return false;
         }
         self.turn = Some(TurnState::start_key_turn(
@@ -172,7 +196,7 @@ impl ReaderState {
     }
 
     fn start_turn_backward(&mut self) -> bool {
-        if self.turn.is_some() || !self.can_turn_backward() {
+        if self.peeking || self.turn.is_some() || !self.can_turn_backward() {
             return false;
         }
         self.turn = Some(TurnState::start_key_turn(
@@ -182,42 +206,61 @@ impl ReaderState {
         true
     }
 
+    fn doc_title(&self) -> &str {
+        let meta = self.cache.metadata();
+        meta.title
+            .as_deref()
+            .or_else(|| meta.path.file_name().and_then(|n| n.to_str()))
+            .unwrap_or("Book")
+    }
+
+    fn page_label(&self) -> String {
+        let meta = self.cache.metadata();
+        let (left, right) = self.current_pages();
+        match (left, right) {
+            (Some(l), Some(r)) => format!("pp. {}-{} / {}", l + 1, r + 1, meta.page_count),
+            (None, Some(r)) => format!("p. {} / {}", r + 1, meta.page_count),
+            (Some(l), None) => format!("p. {} / {}", l + 1, meta.page_count),
+            (None, None) => "empty".to_string(),
+        }
+    }
+
     fn build_frame(&self, settings: ReadingSettings, camera: CameraState) -> BookFrame {
         let layout = self.cache.layout();
-        let (curr_left, curr_right) = layout.pages_for_spread(self.spread_index);
+        let shown_spread = self.display_spread_index();
+        let (curr_left, curr_right) = layout.pages_for_spread(shown_spread);
         let base_left_pages = match curr_left {
             Some(l) => (l + 1) as f32,
             None => 0.0,
         };
 
-        let (left_page, right_page, turning_page, left_stack_pages) = match self.turn {
-            None => (curr_left, curr_right, None, base_left_pages),
-            Some(turn) => {
-                let (target_left, target_right) = layout.pages_for_spread(turn.target_spread);
-                match turn.direction {
-                    TurnDirection::Forward => {
-                        // Left stays current; right reveals next; sheet flips curr_right -> target_left.
-                        let stack = base_left_pages + turn.curl_t * 2.0;
-                        (
-                            curr_left,
-                            target_right,
-                            Some((curr_right, target_left, turn.curl_t, turn.drag_bias)),
-                            stack,
-                        )
-                    }
-                    TurnDirection::Backward => {
-                        // Right stays current; left reveals prev; sheet flips target_right -> curr_left.
-                        let stack = (base_left_pages - (1.0 - turn.curl_t) * 2.0).max(0.0);
-                        (
-                            target_left,
-                            curr_right,
-                            Some((target_right, curr_left, turn.curl_t, turn.drag_bias)),
-                            stack,
-                        )
+        let (left_page, right_page, turning_page, left_stack_pages) =
+            match (self.peeking, self.turn) {
+                (true, _) | (false, None) => (curr_left, curr_right, None, base_left_pages),
+                (false, Some(turn)) => {
+                    let (target_left, target_right) = layout.pages_for_spread(turn.target_spread);
+                    match turn.direction {
+                        TurnDirection::Forward => {
+                            let stack = base_left_pages + turn.curl_t * 2.0;
+                            (
+                                curr_left,
+                                target_right,
+                                Some((curr_right, target_left, turn.curl_t, turn.drag_bias)),
+                                stack,
+                            )
+                        }
+                        TurnDirection::Backward => {
+                            let stack = (base_left_pages - (1.0 - turn.curl_t) * 2.0).max(0.0);
+                            (
+                                target_left,
+                                curr_right,
+                                Some((target_right, curr_left, turn.curl_t, turn.drag_bias)),
+                                stack,
+                            )
+                        }
                     }
                 }
-            }
-        };
+            };
 
         BookFrame {
             page_aspect: self.page_aspect(),
@@ -231,25 +274,11 @@ impl ReaderState {
         }
     }
 
-    fn window_title(&self, settings: ReadingSettings, camera: CameraState) -> String {
-        let meta = self.cache.metadata();
-        let name = meta
-            .title
-            .as_deref()
-            .or_else(|| meta.path.file_name().and_then(|n| n.to_str()))
-            .unwrap_or("Book");
-        let (left, right) = self.current_pages();
-        let page_label = match (left, right) {
-            (Some(l), Some(r)) => format!("pp. {}-{} / {}", l + 1, r + 1, meta.page_count),
-            (None, Some(r)) => format!("p. {} / {}", r + 1, meta.page_count),
-            (Some(l), None) => format!("p. {} / {}", l + 1, meta.page_count),
-            (None, None) => "empty".to_string(),
-        };
+    fn window_title(&self) -> String {
         format!(
-            "{name} — {page_label} · {} · {} · {:.0}%  [←/→ turn · +/-/0 zoom · L lamp · [/] angle · T paper · O open]",
-            settings.lamp_preset.label(),
-            settings.paper_tone.label(),
-            camera.target_zoom * 100.0
+            "{} — {}  [H HUD · ←/→ turn · B bookmark · F/Q pin & peek]",
+            self.doc_title(),
+            self.page_label(),
         )
     }
 }
@@ -258,6 +287,10 @@ struct BookApp {
     initial_pdf: Option<PathBuf>,
     window: Option<Arc<Window>>,
     renderer: Option<BookRenderer>,
+    egui_ctx: egui::Context,
+    egui_state: Option<egui_winit::State>,
+    hud: HudState,
+    store: Option<ReaderStore>,
     reader: Option<ReaderState>,
     settings: ReadingSettings,
     camera: CameraState,
@@ -271,10 +304,24 @@ struct BookApp {
 
 impl BookApp {
     fn new(initial_pdf: Option<PathBuf>) -> Self {
+        let store = match ReaderStore::open_default() {
+            Ok(s) => Some(s),
+            Err(err) => {
+                log::warn!("failed to open local SQLite store: {err}");
+                None
+            }
+        };
+        let egui_ctx = egui::Context::default();
+        configure_theme(&egui_ctx);
+
         Self {
             initial_pdf,
             window: None,
             renderer: None,
+            egui_ctx,
+            egui_state: None,
+            hud: HudState::default(),
+            store,
             reader: None,
             settings: ReadingSettings::default(),
             camera: CameraState::default(),
@@ -290,16 +337,27 @@ impl BookApp {
     fn open_pdf(&mut self, path: PathBuf) {
         match PageCache::open_pdf(path.clone(), 28) {
             Ok(cache) => {
+                let sha = cache.metadata().sha256.clone();
+                let (progress, bookmarks) = if let Some(store) = self.store.as_ref() {
+                    let p = store.load_progress(&sha).unwrap_or_default();
+                    let b = store.list_bookmarks(&sha).unwrap_or_default();
+                    (p, b)
+                } else {
+                    (ReadingProgress::default(), Vec::new())
+                };
                 log::info!(
-                    "opened '{}' ({} pages, sha256={})",
+                    "opened '{}' ({} pages, sha256={}, restored spread={}, bookmarks={})",
                     path.display(),
                     cache.metadata().page_count,
-                    &cache.metadata().sha256[..12.min(cache.metadata().sha256.len())]
+                    &sha[..12.min(sha.len())],
+                    progress.spread_index,
+                    bookmarks.len(),
                 );
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.clear_pages();
                 }
-                self.reader = Some(ReaderState::new(cache));
+                self.reader = Some(ReaderState::new(cache, progress, bookmarks));
+                self.camera.reset();
                 self.request_current_spread();
                 self.update_title();
                 if let Some(win) = self.window.as_ref() {
@@ -308,6 +366,83 @@ impl BookApp {
             }
             Err(err) => {
                 log::error!("failed to open PDF '{}': {err}", path.display());
+            }
+        }
+    }
+
+    fn persist_progress(&self) {
+        let (Some(store), Some(reader)) = (self.store.as_ref(), self.reader.as_ref()) else {
+            return;
+        };
+        let sha = &reader.cache.metadata().sha256;
+        let prog = ReadingProgress {
+            spread_index: reader.spread_index,
+            pinned_page: reader.pinned_page,
+        };
+        if let Err(err) = store.save_progress(sha, prog) {
+            log::warn!("failed to persist reading progress: {err}");
+        }
+    }
+
+    fn reload_bookmarks(&mut self) {
+        let (Some(store), Some(reader)) = (self.store.as_ref(), self.reader.as_mut()) else {
+            return;
+        };
+        let sha = &reader.cache.metadata().sha256;
+        match store.list_bookmarks(sha) {
+            Ok(list) => reader.bookmarks = list,
+            Err(err) => log::warn!("failed to reload bookmarks: {err}"),
+        }
+    }
+
+    fn add_bookmark(&mut self, page_index: usize, label: &str, note: &str) {
+        let sha = match self.reader.as_ref() {
+            Some(r) => r.cache.metadata().sha256.clone(),
+            None => return,
+        };
+        if let Some(store) = self.store.as_ref()
+            && let Err(err) = store.add_bookmark(&sha, page_index, label, note)
+        {
+            log::warn!("failed to save bookmark: {err}");
+        }
+        self.reload_bookmarks();
+    }
+
+    fn remove_bookmark(&mut self, id: i64) {
+        if let Some(store) = self.store.as_ref()
+            && let Err(err) = store.remove_bookmark(id)
+        {
+            log::warn!("failed to remove bookmark: {err}");
+        }
+        self.reload_bookmarks();
+    }
+
+    fn toggle_pin(&mut self) {
+        if let Some(reader) = self.reader.as_mut() {
+            if reader.pinned_page.is_some() {
+                reader.pinned_page = None;
+                reader.peeking = false;
+            } else {
+                reader.pinned_page = reader.primary_page();
+            }
+            self.persist_progress();
+            if let Some(win) = self.window.as_ref() {
+                win.request_redraw();
+            }
+        }
+    }
+
+    fn jump_to_page(&mut self, page_index: usize) {
+        if let Some(reader) = self.reader.as_mut() {
+            let spread = reader.cache.layout().spread_for_page(page_index);
+            reader.turn = None;
+            reader.peeking = false;
+            reader.spread_index = spread;
+            self.request_current_spread();
+            self.persist_progress();
+            self.update_title();
+            if let Some(win) = self.window.as_ref() {
+                win.request_redraw();
             }
         }
     }
@@ -329,9 +464,15 @@ impl BookApp {
         let dpi_scale = self.camera.dpi_bucket();
         self.last_dpi_bucket = dpi_scale;
         let (pw, ph) = renderer.target_page_pixels(reader.page_aspect(), dpi_scale);
-        reader.cache.request_spread(reader.spread_index, pw, ph);
+        reader
+            .cache
+            .request_spread(reader.display_spread_index(), pw, ph);
         if let Some(turn) = reader.turn {
             reader.cache.request_spread(turn.target_spread, pw, ph);
+        }
+        if let Some(pin) = reader.pinned_page {
+            let pin_spread = reader.cache.layout().spread_for_page(pin);
+            reader.cache.request_spread(pin_spread, pw, ph);
         }
     }
 
@@ -362,17 +503,40 @@ impl BookApp {
             return;
         };
         let title = match self.reader.as_ref() {
-            Some(reader) => reader.window_title(self.settings, self.camera),
+            Some(reader) => reader.window_title(),
             None => "3D Book Reader — press O to open a PDF".to_string(),
         };
         win.set_title(&title);
+    }
+
+    fn handle_hud_actions(&mut self, actions: Vec<HudAction>) {
+        for action in actions {
+            match action {
+                HudAction::OpenPdf => self.pick_and_open_pdf(),
+                HudAction::JumpToPage(page) => self.jump_to_page(page),
+                HudAction::AddBookmark {
+                    page_index,
+                    label,
+                    note,
+                } => self.add_bookmark(page_index, &label, &note),
+                HudAction::RemoveBookmark(id) => self.remove_bookmark(id),
+                HudAction::TogglePin => self.toggle_pin(),
+                HudAction::ResetZoom => {
+                    self.camera.reset();
+                    self.maybe_refresh_dpi();
+                }
+                HudAction::ToggleHud => {
+                    self.hud.visible = !self.hud.visible;
+                }
+            }
+        }
     }
 
     fn handle_mouse_down(&mut self) {
         let (Some(renderer), Some(reader)) = (self.renderer.as_ref(), self.reader.as_mut()) else {
             return;
         };
-        if reader.turn.is_some() {
+        if reader.peeking || reader.turn.is_some() {
             return;
         }
         let (vw, vh) = renderer.size();
@@ -483,6 +647,16 @@ impl ApplicationHandler for BookApp {
             }
         };
 
+        let egui_state = egui_winit::State::new(
+            self.egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            window.as_ref(),
+            Some(window.scale_factor() as f32),
+            window.theme(),
+            None,
+        );
+
+        self.egui_state = Some(egui_state);
         self.window = Some(window);
         self.renderer = Some(renderer);
 
@@ -500,6 +674,15 @@ impl ApplicationHandler for BookApp {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        let mut egui_consumed = false;
+        if let (Some(win), Some(egui_state)) = (self.window.as_ref(), self.egui_state.as_mut()) {
+            let response = egui_state.on_window_event(win.as_ref(), &event);
+            egui_consumed = response.consumed;
+            if response.repaint {
+                win.request_redraw();
+            }
+        }
+
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(new_size) => {
@@ -515,9 +698,16 @@ impl ApplicationHandler for BookApp {
                 self.modifiers = mods;
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.handle_mouse_move(position.x, position.y);
+                if !egui_consumed || self.panning {
+                    self.handle_mouse_move(position.x, position.y);
+                } else {
+                    self.cursor_pos = (position.x, position.y);
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
+                if egui_consumed || self.egui_ctx.egui_wants_pointer_input() {
+                    return;
+                }
                 let scroll_y = match delta {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(pos) => (pos.y / 32.0) as f32,
@@ -526,36 +716,70 @@ impl ApplicationHandler for BookApp {
                     let factor = 1.12_f32.powf(scroll_y.clamp(-4.0, 4.0));
                     self.camera.adjust_zoom(factor);
                     self.maybe_refresh_dpi();
-                    self.update_title();
                     if let Some(win) = self.window.as_ref() {
                         win.request_redraw();
                     }
                 }
             }
-            WindowEvent::MouseInput { state, button, .. } => match (button, state) {
-                (MouseButton::Left, ElementState::Pressed) => {
-                    if self.modifiers.state().shift_key() {
-                        self.panning = true;
-                    } else {
-                        self.handle_mouse_down();
-                    }
-                }
-                (MouseButton::Left, ElementState::Released) => {
-                    self.panning = false;
-                    self.handle_mouse_up();
-                }
-                (MouseButton::Right | MouseButton::Middle, ElementState::Pressed) => {
-                    self.panning = true;
-                }
-                (MouseButton::Right | MouseButton::Middle, ElementState::Released) => {
-                    self.panning = false;
-                }
-                _ => {}
-            },
-            WindowEvent::KeyboardInput { event, .. } => {
-                if event.state != ElementState::Pressed {
+            WindowEvent::MouseInput { state, button, .. } => {
+                if state == ElementState::Pressed
+                    && (egui_consumed || self.egui_ctx.egui_wants_pointer_input())
+                {
                     return;
                 }
+                match (button, state) {
+                    (MouseButton::Left, ElementState::Pressed) => {
+                        if self.modifiers.state().shift_key() {
+                            self.panning = true;
+                        } else {
+                            self.handle_mouse_down();
+                        }
+                    }
+                    (MouseButton::Left, ElementState::Released) => {
+                        self.panning = false;
+                        self.handle_mouse_up();
+                    }
+                    (MouseButton::Right | MouseButton::Middle, ElementState::Pressed) => {
+                        self.panning = true;
+                    }
+                    (MouseButton::Right | MouseButton::Middle, ElementState::Released) => {
+                        self.panning = false;
+                    }
+                    _ => {}
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                // Handle hold-Q peek release even if focus changed slightly.
+                if let Key::Character(ref ch) = event.logical_key
+                    && ch.eq_ignore_ascii_case("q")
+                {
+                    if event.state == ElementState::Released {
+                        if let Some(reader) = self.reader.as_mut()
+                            && reader.peeking
+                        {
+                            reader.peeking = false;
+                            if let Some(win) = self.window.as_ref() {
+                                win.request_redraw();
+                            }
+                        }
+                        return;
+                    } else if !self.egui_ctx.egui_wants_keyboard_input()
+                        && let Some(reader) = self.reader.as_mut()
+                        && reader.pinned_page.is_some()
+                    {
+                        reader.peeking = true;
+                        self.request_current_spread();
+                        if let Some(win) = self.window.as_ref() {
+                            win.request_redraw();
+                        }
+                        return;
+                    }
+                }
+
+                if event.state != ElementState::Pressed || self.egui_ctx.egui_wants_keyboard_input() {
+                    return;
+                }
+
                 match event.logical_key {
                     Key::Named(NamedKey::ArrowRight | NamedKey::PageDown | NamedKey::Space) => {
                         if let Some(reader) = self.reader.as_mut()
@@ -577,39 +801,24 @@ impl ApplicationHandler for BookApp {
                             }
                         }
                     }
-                    Key::Named(NamedKey::Home) => {
-                        if let Some(reader) = self.reader.as_mut()
-                            && reader.turn.is_none()
-                            && reader.spread_index != 0
-                        {
-                            reader.spread_index = 0;
-                            self.request_current_spread();
-                            self.update_title();
-                            if let Some(win) = self.window.as_ref() {
-                                win.request_redraw();
-                            }
-                        }
-                    }
+                    Key::Named(NamedKey::Home) => self.jump_to_page(0),
                     Key::Named(NamedKey::End) => {
-                        if let Some(reader) = self.reader.as_mut()
-                            && reader.turn.is_none()
+                        if let Some(last) = self
+                            .reader
+                            .as_ref()
+                            .map(|r| r.cache.metadata().page_count.saturating_sub(1))
                         {
-                            let last = reader.cache.layout().spread_count().saturating_sub(1);
-                            if reader.spread_index != last {
-                                reader.spread_index = last;
-                                self.request_current_spread();
-                                self.update_title();
-                                if let Some(win) = self.window.as_ref() {
-                                    win.request_redraw();
-                                }
-                            }
+                            self.jump_to_page(last);
                         }
                     }
                     Key::Named(NamedKey::Escape) => {
-                        if !self.camera.is_default() {
+                        if self.hud.close_panel() {
+                            if let Some(win) = self.window.as_ref() {
+                                win.request_redraw();
+                            }
+                        } else if !self.camera.is_default() {
                             self.camera.reset();
                             self.maybe_refresh_dpi();
-                            self.update_title();
                             if let Some(win) = self.window.as_ref() {
                                 win.request_redraw();
                             }
@@ -620,7 +829,6 @@ impl ApplicationHandler for BookApp {
                     Key::Character(ref ch) if ch == "+" || ch == "=" => {
                         self.camera.adjust_zoom(1.22);
                         self.maybe_refresh_dpi();
-                        self.update_title();
                         if let Some(win) = self.window.as_ref() {
                             win.request_redraw();
                         }
@@ -628,7 +836,6 @@ impl ApplicationHandler for BookApp {
                     Key::Character(ref ch) if ch == "-" || ch == "_" => {
                         self.camera.adjust_zoom(1.0 / 1.22);
                         self.maybe_refresh_dpi();
-                        self.update_title();
                         if let Some(win) = self.window.as_ref() {
                             win.request_redraw();
                         }
@@ -636,14 +843,12 @@ impl ApplicationHandler for BookApp {
                     Key::Character(ref ch) if ch == "0" => {
                         self.camera.reset();
                         self.maybe_refresh_dpi();
-                        self.update_title();
                         if let Some(win) = self.window.as_ref() {
                             win.request_redraw();
                         }
                     }
                     Key::Character(ref ch) if ch.eq_ignore_ascii_case("l") => {
                         self.settings.lamp_preset = self.settings.lamp_preset.next();
-                        self.update_title();
                         if let Some(win) = self.window.as_ref() {
                             win.request_redraw();
                         }
@@ -662,10 +867,27 @@ impl ApplicationHandler for BookApp {
                     }
                     Key::Character(ref ch) if ch.eq_ignore_ascii_case("t") => {
                         self.settings.paper_tone = self.settings.paper_tone.next();
-                        self.update_title();
                         if let Some(win) = self.window.as_ref() {
                             win.request_redraw();
                         }
+                    }
+                    Key::Character(ref ch) if ch.eq_ignore_ascii_case("h") => {
+                        self.hud.visible = !self.hud.visible;
+                        if let Some(win) = self.window.as_ref() {
+                            win.request_redraw();
+                        }
+                    }
+                    Key::Character(ref ch) if ch.eq_ignore_ascii_case("b") => {
+                        if let Some(page_idx) = self.reader.as_ref().and_then(ReaderState::primary_page)
+                        {
+                            self.add_bookmark(page_idx, "", "");
+                            if let Some(win) = self.window.as_ref() {
+                                win.request_redraw();
+                            }
+                        }
+                    }
+                    Key::Character(ref ch) if ch.eq_ignore_ascii_case("f") => {
+                        self.toggle_pin();
                     }
                     Key::Character(ref ch) if ch.eq_ignore_ascii_case("o") => {
                         self.pick_and_open_pdf();
@@ -695,7 +917,63 @@ impl ApplicationHandler for BookApp {
                 }
                 if committed {
                     self.request_current_spread();
+                    self.persist_progress();
                     self.update_title();
+                }
+
+                // Run `egui` overlay pass.
+                let (egui_jobs, egui_textures, ppp, hud_actions) =
+                    if let (Some(win), Some(egui_state)) =
+                        (self.window.as_ref(), self.egui_state.as_mut())
+                    {
+                        let raw_input = egui_state.take_egui_input(win.as_ref());
+                        let mut actions = Vec::new();
+                        let (doc_title, page_label, current_page, pinned_page, peeking, toc, bookmarks) =
+                            match self.reader.as_ref() {
+                                Some(r) => (
+                                    r.doc_title().to_string(),
+                                    r.page_label(),
+                                    r.primary_page(),
+                                    r.pinned_page,
+                                    r.peeking,
+                                    r.cache.metadata().toc.clone(),
+                                    r.bookmarks.clone(),
+                                ),
+                                None => (
+                                    "No PDF Open".to_string(),
+                                    "—".to_string(),
+                                    None,
+                                    None,
+                                    false,
+                                    Vec::new(),
+                                    Vec::new(),
+                                ),
+                            };
+                        let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
+                            actions = build_hud(
+                                ui,
+                                &mut self.hud,
+                                &mut self.settings,
+                                &self.camera,
+                                &doc_title,
+                                &page_label,
+                                current_page,
+                                pinned_page,
+                                peeking,
+                                &toc,
+                                &bookmarks,
+                            );
+                        });
+                        egui_state.handle_platform_output(win.as_ref(), full_output.platform_output);
+                        let ppp = full_output.pixels_per_point;
+                        let jobs = self.egui_ctx.tessellate(full_output.shapes, ppp);
+                        (jobs, full_output.textures_delta, ppp, actions)
+                    } else {
+                        (Vec::new(), egui::TexturesDelta::default(), 1.0, Vec::new())
+                    };
+
+                if !hud_actions.is_empty() {
+                    self.handle_hud_actions(hud_actions);
                 }
 
                 let settings = self.settings;
@@ -716,7 +994,10 @@ impl ApplicationHandler for BookApp {
                     });
 
                 if let Some(renderer) = self.renderer.as_mut()
-                    && matches!(renderer.render(&frame), RenderOutcome::Reconfigure)
+                    && matches!(
+                        renderer.render(&frame, &egui_jobs, &egui_textures, ppp),
+                        RenderOutcome::Reconfigure
+                    )
                 {
                     let (w, h) = renderer.size();
                     renderer.resize(w, h);

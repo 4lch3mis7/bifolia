@@ -13,3 +13,4 @@ crossbeam-channel.workspace = true
 lru.workspace = true
 sha2.workspace = true
 serde.workspace = true
+rusqlite.workspace = true
