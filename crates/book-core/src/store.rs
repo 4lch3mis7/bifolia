@@ -32,10 +32,72 @@ pub struct ReaderStore {
     conn: Connection,
 }
 
+/// Persisted user preferences stored under `$XDG_CONFIG_HOME/bifolia/config.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub ex_libris_owner: String,
+    pub ex_libris_motto: String,
+    pub ex_libris_show_book_title: bool,
+    pub invert_touchpad_swipe: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            ex_libris_owner: String::new(),
+            ex_libris_motto: String::new(),
+            ex_libris_show_book_title: true,
+            invert_touchpad_swipe: false,
+        }
+    }
+}
+
+impl AppConfig {
+    /// Load user config from `$XDG_CONFIG_HOME/bifolia/config.json`, returning defaults if absent.
+    pub fn load_default() -> Self {
+        let path = default_config_path();
+        Self::load_at(&path)
+    }
+
+    pub fn load_at(path: &Path) -> Self {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        match serde_json::from_str::<Self>(&raw) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                log::warn!("failed to parse '{}': {err}; using defaults", path.display());
+                Self::default()
+            }
+        }
+    }
+
+    /// Persist user config atomically-ish to `$XDG_CONFIG_HOME/bifolia/config.json`.
+    pub fn save_default(&self) -> Result<()> {
+        let path = default_config_path();
+        self.save_at(&path)
+    }
+
+    pub fn save_at(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        std::fs::write(path, json)?;
+        Ok(())
+    }
+}
+
 impl ReaderStore {
-    /// Open (and initialize if needed) the default database inside the XDG data directory.
+    /// Open (and initialize if needed) the default database inside `$XDG_DATA_HOME/bifolia/`.
+    /// Automatically migrates an existing database from the legacy `3d_book_reader` directory
+    /// if the new `bifolia` DB does not exist yet.
     pub fn open_default() -> Result<Self> {
         let path = default_db_path();
+        let legacy = legacy_db_path();
+        migrate_legacy_db_if_needed(&path, &legacy);
         Self::open_at(&path)
     }
 
@@ -306,8 +368,48 @@ impl ReaderStore {
     }
 }
 
-/// Resolve the XDG-compliant local database path.
+/// Resolve the XDG-compliant data directory (`$XDG_DATA_HOME/bifolia`).
+pub fn default_data_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("bifolia");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home).join(".local").join("share").join("bifolia");
+    }
+    PathBuf::from("bifolia")
+}
+
+/// Resolve the XDG-compliant config directory (`$XDG_CONFIG_HOME/bifolia`).
+pub fn default_config_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("bifolia");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home).join(".config").join("bifolia");
+    }
+    PathBuf::from("bifolia")
+}
+
+/// Resolve the XDG-compliant local database path (`$XDG_DATA_HOME/bifolia/reader.db`).
 pub fn default_db_path() -> PathBuf {
+    default_data_dir().join("reader.db")
+}
+
+/// Resolve the XDG-compliant config file path (`$XDG_CONFIG_HOME/bifolia/config.json`).
+pub fn default_config_path() -> PathBuf {
+    default_config_dir().join("config.json")
+}
+
+/// Legacy database path from before the Bifolia rebrand.
+pub fn legacy_db_path() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
         && !xdg.trim().is_empty()
     {
@@ -323,6 +425,43 @@ pub fn default_db_path() -> PathBuf {
             .join("reader.db");
     }
     PathBuf::from("reader.db")
+}
+
+/// Copy the legacy database (and any SQLite WAL/SHM sidecars) if the new DB doesn't exist yet.
+pub fn migrate_legacy_db_if_needed(new_path: &Path, legacy_path: &Path) -> bool {
+    if new_path == legacy_path || new_path.exists() || !legacy_path.is_file() {
+        return false;
+    }
+    if let Some(parent) = new_path.parent()
+        && let Err(err) = std::fs::create_dir_all(parent)
+    {
+        log::warn!("failed to create '{}': {err}", parent.display());
+        return false;
+    }
+    if let Err(err) = std::fs::copy(legacy_path, new_path) {
+        log::warn!(
+            "failed to migrate legacy DB '{}' -> '{}': {err}",
+            legacy_path.display(),
+            new_path.display()
+        );
+        return false;
+    }
+    for suffix in ["-wal", "-shm"] {
+        let mut old_sidecar = legacy_path.as_os_str().to_os_string();
+        old_sidecar.push(suffix);
+        let old_p = PathBuf::from(old_sidecar);
+        if old_p.is_file() {
+            let mut new_sidecar = new_path.as_os_str().to_os_string();
+            new_sidecar.push(suffix);
+            let _ = std::fs::copy(old_p, PathBuf::from(new_sidecar));
+        }
+    }
+    log::info!(
+        "migrated legacy database '{}' -> '{}'",
+        legacy_path.display(),
+        new_path.display()
+    );
+    true
 }
 
 #[cfg(test)]
@@ -368,5 +507,47 @@ mod tests {
         let list_after = store.list_bookmarks("sha_1").unwrap();
         assert_eq!(list_after.len(), 1);
         assert_eq!(list_after[0].page_index, 2);
+    }
+
+    #[test]
+    fn migrate_legacy_db_copies_once_when_new_missing() {
+        let base = std::env::temp_dir().join(format!(
+            "bifolia_migrate_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let old_db = base.join("3d_book_reader").join("reader.db");
+        let new_db = base.join("bifolia").join("reader.db");
+        let old_store = ReaderStore::open_at(&old_db).unwrap();
+        old_store
+            .add_bookmark("sha_mig", 4, "Kept", "Should survive migration")
+            .unwrap();
+        drop(old_store);
+
+        assert!(migrate_legacy_db_if_needed(&new_db, &old_db));
+        let migrated = ReaderStore::open_at(&new_db).unwrap();
+        let bms = migrated.list_bookmarks("sha_mig").unwrap();
+        assert_eq!(bms.len(), 1);
+        assert_eq!(bms[0].label, "Kept");
+
+        // Second call does not overwrite existing DB.
+        assert!(!migrate_legacy_db_if_needed(&new_db, &old_db));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn app_config_round_trip() {
+        let base = std::env::temp_dir().join(format!("bifolia_cfg_test_{}", std::process::id()));
+        let cfg_path = base.join("config.json");
+        let cfg = AppConfig {
+            ex_libris_owner: "प्रशान्त".to_string(),
+            ex_libris_motto: "संगीतं जीवनम्".to_string(),
+            ex_libris_show_book_title: false,
+            invert_touchpad_swipe: true,
+        };
+        cfg.save_at(&cfg_path).unwrap();
+        let loaded = AppConfig::load_at(&cfg_path);
+        assert_eq!(loaded, cfg);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

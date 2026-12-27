@@ -1,4 +1,4 @@
-use book_core::{AnnotationKind, AnnotationRecord, Bookmark, TocEntry};
+use book_core::{AnnotationKind, AnnotationRecord, AppConfig, Bookmark, TocEntry};
 use egui::{Align2, Color32, Context, CornerRadius, FontId, RichText, Stroke, Ui, Vec2};
 
 use crate::settings::{CameraState, LampPreset, PaperTone, ReadingSettings};
@@ -247,6 +247,7 @@ pub fn build_hud(
     ui: &mut Ui,
     hud: &mut HudState,
     settings: &mut ReadingSettings,
+    config: &mut AppConfig,
     camera: &mut CameraState,
     doc_title: &str,
     page_label: &str,
@@ -604,7 +605,7 @@ pub fn build_hud(
                                 &mut actions,
                             );
                         }
-                        HudPanel::Settings => draw_view_panel(ui, camera, settings),
+                        HudPanel::Settings => draw_view_panel(ui, camera, settings, config),
                     }
                 });
             });
@@ -987,6 +988,7 @@ fn draw_view_panel(
     ui: &mut egui::Ui,
     camera: &mut CameraState,
     settings: &mut ReadingSettings,
+    config: &mut AppConfig,
 ) {
     ui.heading("Camera & Shortcuts");
     ui.separator();
@@ -1015,7 +1017,25 @@ fn draw_view_panel(
     )
     .on_hover_text("Flip two-finger horizontal swipe direction for Wayland natural scroll");
 
-    ui.add_space(10.0);
+    ui.add_space(8.0);
+    ui.separator();
+    ui.label(RichText::new("Ex libris Bookplate").strong());
+    let placeholder_col = Color32::from_rgba_unmultiplied(215, 202, 185, 140);
+    ui.add(
+        egui::TextEdit::singleline(&mut config.ex_libris_owner)
+            .background_color(Color32::from_rgba_unmultiplied(36, 32, 29, 242))
+            .text_color(Color32::from_rgb(245, 236, 222))
+            .hint_text(RichText::new("Owner name (optional)").color(placeholder_col)),
+    );
+    ui.add(
+        egui::TextEdit::singleline(&mut config.ex_libris_motto)
+            .background_color(Color32::from_rgba_unmultiplied(36, 32, 29, 242))
+            .text_color(Color32::from_rgb(245, 236, 222))
+            .hint_text(RichText::new("Motto (Latin or देवनागरी)").color(placeholder_col)),
+    );
+    ui.checkbox(&mut config.ex_libris_show_book_title, "Show book title");
+
+    ui.add_space(8.0);
     ui.separator();
     ui.label(RichText::new("Shortcuts").strong());
     ui.small("← / → / Space : Turn page");

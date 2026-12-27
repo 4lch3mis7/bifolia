@@ -184,6 +184,15 @@ pub fn generate_walnut_textures(size: u32) -> WalnutTextures {
     }
 }
 
+/// Dynamic content rendered onto the inside-front-cover *Ex libris* bookplate.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BookplateData<'a> {
+    pub owner: &'a str,
+    pub motto: &'a str,
+    pub book_title: Option<&'a str>,
+    pub show_book_title: bool,
+}
+
 /// Generate a classic **Turkish/Ebru comb-marbled endpaper** texture (`width × height`) in sRGB.
 ///
 /// Uses alternating horizontal pigment bands displaced by multi-frequency sinusoidal
@@ -191,7 +200,7 @@ pub fn generate_walnut_textures(size: u32) -> WalnutTextures {
 pub fn generate_endpaper_texture(
     width: u32,
     height: u32,
-    bookplate_title: Option<&str>,
+    bookplate: Option<&BookplateData<'_>>,
 ) -> RgbaImage {
     let w = width.max(64) as usize;
     let h = height.max(64) as usize;
@@ -259,8 +268,8 @@ pub fn generate_endpaper_texture(
         }
     }
 
-    if let Some(title) = bookplate_title {
-        draw_ex_libris_bookplate(&mut img, title);
+    if let Some(plate) = bookplate {
+        draw_ex_libris_bookplate(&mut img, plate);
     }
 
     img
@@ -281,7 +290,7 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn draw_ex_libris_bookplate(img: &mut RgbaImage, title: &str) {
+fn draw_ex_libris_bookplate(img: &mut RgbaImage, plate: &BookplateData<'_>) {
     let (w, h) = img.dimensions();
     let cx = w as f32 * 0.5;
     let cy = h as f32 * 0.46;
@@ -342,8 +351,8 @@ fn draw_ex_libris_bookplate(img: &mut RgbaImage, title: &str) {
         draw_diamond(img, kx as f32, ky as f32, 6.5, border_dark);
     }
 
-    // Minimalist centered fleuron / diamond ornament + thin divider line.
-    let orn_y = y0 as f32 + card_h * 0.23;
+    // Minimalist top centered diamond ornament + thin divider line.
+    let orn_y = y0 as f32 + card_h * 0.145;
     draw_filled_rect(
         img,
         (cx - card_w * 0.26) as i32,
@@ -360,24 +369,25 @@ fn draw_ex_libris_bookplate(img: &mut RgbaImage, title: &str) {
         (orn_y + 2.0) as i32,
         border_gold,
     );
-    draw_diamond(img, cx, orn_y + 1.0, 9.0, border_dark);
-    draw_diamond(img, cx, orn_y + 1.0, 4.5, border_gold);
+    draw_diamond(img, cx, orn_y + 1.0, 8.0, border_dark);
+    draw_diamond(img, cx, orn_y + 1.0, 4.0, border_gold);
 
-    // Bottom divider rule.
-    let rule_y = (y0 as f32 + card_h * 0.50) as i32;
+    // Fine hairline rule beneath "Ex libris".
+    let rule_y = (y0 as f32 + card_h * 0.385) as i32;
     draw_filled_rect(
         img,
         (cx - card_w * 0.24) as i32,
         rule_y,
         (cx + card_w * 0.24) as i32,
-        rule_y + 2,
+        rule_y + 1,
         border_gold,
     );
 
-    // Minimal symmetric vintage sunburst/fleuron centered below the title.
-    let sun_y = y0 as f32 + card_h * 0.86;
-    let sun_radius = card_h * 0.044;
-    draw_sunburst_ornament(img, cx, sun_y, sun_radius, border_gold, border_dark);
+    // Centered minimal vintage open-bifolium mark above the subtle "BIFOLIA" colophon.
+    let bif_y = y0 as f32 + card_h * 0.79;
+    let bif_w = card_w * 0.14;
+    let bif_h = card_h * 0.048;
+    draw_bifolium_ornament(img, cx, bif_y, bif_w, bif_h, border_gold, border_dark);
 
     // Shaped Unicode bookplate typography via `cosmic-text` (OpenType shaping + system fallback).
     let inner_pad_x = card_w * 0.11;
@@ -385,47 +395,94 @@ fn draw_ex_libris_bookplate(img: &mut RgbaImage, title: &str) {
     let text_max_w = (card_w - inner_pad_x * 2.0).max(40.0);
     let espresso_ink = [0x2B_u8, 0x21, 0x18]; // #2B2118
 
-    let display_title = clean_bookplate_title(title);
     render_bookplate_text(
         img,
-        &display_title,
+        plate,
         text_left,
         text_max_w,
-        orn_y + 16.0,
-        rule_y as f32 - 8.0,
+        orn_y + 12.0,
+        rule_y as f32 - 6.0,
         rule_y as f32 + 12.0,
-        sun_y - sun_radius - 12.0,
+        bif_y - bif_h * 0.85,
+        bif_y + bif_h * 0.82,
+        y1 as f32 - 22.0,
         card_h,
         espresso_ink,
     );
 }
 
-fn draw_sunburst_ornament(
+/// Minimal vintage open-bifolium mark: two gently arched leaves meeting at a central spine diamond.
+fn draw_bifolium_ornament(
     img: &mut RgbaImage,
     cx: f32,
     cy: f32,
-    radius: f32,
+    half_w: f32,
+    height: f32,
     gold: [u8; 3],
     dark: [u8; 3],
 ) {
+    let steps = 40usize;
+    // Left and right page arcs (upper curve + subtle lower edge).
+    for side in [-1.0_f32, 1.0_f32] {
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let x = cx + side * half_w * t;
+            // Gentle catenary arch rising from the spine crease then dipping at the outer tip.
+            let arch = (t * std::f32::consts::PI).sin() * height * 0.58 - t * height * 0.12;
+            let y_top = cy - arch;
+            let y_bot = cy + height * 0.28 - arch * 0.35;
+            draw_dot(img, x, y_top, 1.15, dark);
+            if i % 2 == 0 {
+                draw_dot(img, x, y_bot, 0.75, gold);
+            }
+        }
+        // Outer fore-edge vertical tick closing each leaf.
+        let edge_x = cx + side * half_w;
+        for j in 0..=8 {
+            let s = j as f32 / 8.0;
+            let y_top = cy + height * 0.12;
+            let y_bot = cy + height * 0.32;
+            draw_dot(img, edge_x, y_top + (y_bot - y_top) * s, 0.85, dark);
+        }
+    }
+    // Delicate flanking rules.
+    let rule_span = half_w * 0.72;
+    draw_filled_rect(
+        img,
+        (cx - half_w - 10.0 - rule_span) as i32,
+        (cy + height * 0.14) as i32,
+        (cx - half_w - 10.0) as i32,
+        (cy + height * 0.14 + 1.0) as i32,
+        gold,
+    );
+    draw_filled_rect(
+        img,
+        (cx + half_w + 10.0) as i32,
+        (cy + height * 0.14) as i32,
+        (cx + half_w + 10.0 + rule_span) as i32,
+        (cy + height * 0.14 + 1.0) as i32,
+        gold,
+    );
+    // Central spine fleuron diamond.
+    draw_diamond(img, cx, cy + height * 0.10, 4.0, dark);
+    draw_diamond(img, cx, cy + height * 0.10, 1.9, gold);
+}
+
+fn draw_dot(img: &mut RgbaImage, cx: f32, cy: f32, radius: f32, color: [u8; 3]) {
     let (w, h) = img.dimensions();
-    let rays = 12usize;
-    for i in 0..rays {
-        let angle = (i as f32 / rays as f32) * std::f32::consts::TAU;
-        let ray_len = if i % 2 == 0 { radius } else { radius * 0.62 };
-        let steps = (ray_len * 2.0).ceil().max(4.0) as i32;
-        for s in 1..=steps {
-            let t = s as f32 / steps as f32;
-            let px_x = (cx + angle.cos() * ray_len * t).round() as i32;
-            let px_y = (cy + angle.sin() * ray_len * t).round() as i32;
-            if px_x >= 0 && px_y >= 0 && px_x < w as i32 && px_y < h as i32 {
-                let col = if i % 2 == 0 { dark } else { gold };
-                img.put_pixel(px_x as u32, px_y as u32, image::Rgba([col[0], col[1], col[2], 255]));
+    let x0 = (cx - radius - 1.0).floor().max(0.0) as u32;
+    let x1 = (cx + radius + 1.0).ceil().min((w - 1) as f32) as u32;
+    let y0 = (cy - radius - 1.0).floor().max(0.0) as u32;
+    let y1 = (cy + radius + 1.0).ceil().min((h - 1) as f32) as u32;
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+            if d <= radius + 0.5 {
+                let a = (radius + 0.5 - d).clamp(0.0, 1.0);
+                blend_pixel(img, x, y, color, a);
             }
         }
     }
-    draw_diamond(img, cx, cy, 4.2, dark);
-    draw_diamond(img, cx, cy, 2.0, gold);
 }
 
 fn draw_rect_outline(
@@ -518,13 +575,15 @@ fn contains_devanagari(s: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn render_bookplate_text(
     img: &mut RgbaImage,
-    title: &str,
+    plate: &BookplateData<'_>,
     left_x: f32,
     max_w: f32,
     heading_top_y: f32,
     heading_bottom_y: f32,
-    title_top_y: f32,
-    title_bottom_y: f32,
+    body_top_y: f32,
+    body_bottom_y: f32,
+    colophon_top_y: f32,
+    colophon_bottom_y: f32,
     card_h: f32,
     ink_rgb: [u8; 3],
 ) {
@@ -536,18 +595,23 @@ fn render_bookplate_text(
         swash_cache,
     } = &mut *engine;
 
-    // 1. "Ex libris" heading in italic serif centered above the horizontal rule.
-    let heading_px = (card_h * 0.145).max(16.0);
+    // 1. Top header: "Ex libris" in refined italic serif above the hairline rule.
+    let heading_px = (card_h * 0.135).max(16.0);
     let heading_attrs = Attrs::new()
         .family(Family::Serif)
         .style(Style::Italic)
         .weight(Weight::NORMAL);
-    let mut heading_buf = Buffer::new(font_system, Metrics::new(heading_px, heading_px * 1.15));
     let heading_h = (heading_bottom_y - heading_top_y).max(heading_px);
-    heading_buf.set_wrap(Wrap::WordOrGlyph);
-    heading_buf.set_size(Some(max_w), Some(heading_h));
-    heading_buf.set_text("Ex libris", &heading_attrs, Shaping::Advanced, Some(Align::Center));
-    heading_buf.shape_until_scroll(font_system, false);
+    let heading_buf = shape_fitted_buffer(
+        font_system,
+        "Ex libris",
+        &heading_attrs,
+        max_w,
+        heading_h,
+        heading_px,
+        heading_px * 0.72,
+        1.15,
+    );
     draw_buffer_centered(
         img,
         font_system,
@@ -559,53 +623,176 @@ fn render_bookplate_text(
         ink_rgb,
     );
 
-    // 2. Shaped book title (`Shaping::Advanced`, `Family::Serif` + automatic system fallback).
-    // Auto-scale font size down for long titles so text never clips or overlaps the ornament.
-    let avail_h = (title_bottom_y - title_top_y).max(20.0);
-    let base_px = (card_h * 0.082).max(14.0);
-    let min_px = (card_h * 0.044).max(10.0);
-    let title_attrs = Attrs::new().family(Family::Serif).weight(Weight::NORMAL);
+    // 2. Primary + optional secondary lines inside [body_top_y, body_bottom_y].
+    let owner_clean = plate.owner.trim();
+    let motto_clean = plate.motto.trim();
+    let cleaned_title = plate.book_title.map(clean_bookplate_title);
+    let title_str = cleaned_title.as_deref().unwrap_or("");
 
-    let mut chosen_buf: Option<Buffer> = None;
-    let mut size_px = base_px;
-    while size_px >= min_px - 0.1 {
-        let line_h = size_px * 1.38;
-        let mut buf = Buffer::new(font_system, Metrics::new(size_px, line_h));
-        buf.set_wrap(Wrap::WordOrGlyph);
-        buf.set_size(Some(max_w), None);
-        buf.set_text(title, &title_attrs, Shaping::Advanced, Some(Align::Center));
-        buf.shape_until_scroll(font_system, false);
+    let primary_text = if !owner_clean.is_empty() {
+        owner_clean
+    } else if !title_str.is_empty() {
+        title_str
+    } else {
+        "Personal Library"
+    };
 
-        let run_count = buf.layout_runs().count();
-        let total_h = run_count as f32 * line_h;
-        if total_h <= avail_h || size_px <= min_px + 0.5 {
-            chosen_buf = Some(buf);
-            break;
-        }
-        size_px = (size_px - 2.0).max(min_px);
+    let mut secondary_lines: Vec<(&str, [u8; 3], Style, f32)> = Vec::new();
+    if !owner_clean.is_empty() && plate.show_book_title && !title_str.is_empty() {
+        secondary_lines.push((title_str, [0x4A, 0x38, 0x28], Style::Normal, 0.052));
+    }
+    if !motto_clean.is_empty() {
+        secondary_lines.push((motto_clean, [0x61, 0x4B, 0x36], Style::Italic, 0.044));
     }
 
-    if let Some(title_buf) = chosen_buf {
-        let missing_glyph = draw_buffer_centered(
+    let body_h = (body_bottom_y - body_top_y).max(28.0);
+    let primary_alloc_h = if secondary_lines.is_empty() {
+        body_h
+    } else {
+        body_h * 0.50
+    };
+    let primary_attrs = Attrs::new().family(Family::Serif).weight(Weight::NORMAL);
+    let primary_buf = shape_fitted_buffer(
+        font_system,
+        primary_text,
+        &primary_attrs,
+        max_w,
+        primary_alloc_h,
+        (card_h * 0.084).max(14.0),
+        (card_h * 0.046).max(10.0),
+        1.32,
+    );
+
+    let sec_h_total = body_h - primary_alloc_h;
+    let sec_buffers: Vec<(Buffer, [u8; 3], f32)> = if secondary_lines.is_empty() {
+        Vec::new()
+    } else {
+        let per_h = (sec_h_total / secondary_lines.len() as f32).max(16.0);
+        secondary_lines
+            .iter()
+            .map(|(txt, col, style, rel_px)| {
+                let attrs = Attrs::new()
+                    .family(Family::Serif)
+                    .style(*style)
+                    .weight(Weight::NORMAL);
+                let buf = shape_fitted_buffer(
+                    font_system,
+                    txt,
+                    &attrs,
+                    max_w,
+                    per_h,
+                    (card_h * rel_px).max(10.0),
+                    (card_h * 0.032).max(9.0),
+                    1.28,
+                );
+                (buf, *col, per_h)
+            })
+            .collect()
+    };
+
+    // Measure actual drawn heights to vertically center the combined primary + secondary block.
+    let prim_content_h = buffer_content_height(&primary_buf);
+    let gap = if sec_buffers.is_empty() { 0.0 } else { 8.0 };
+    let sec_content_h: f32 = sec_buffers
+        .iter()
+        .map(|(b, _, _)| buffer_content_height(b) + 4.0)
+        .sum();
+    let total_block_h = prim_content_h + gap + sec_content_h;
+    let mut cursor_y = body_top_y + (body_h - total_block_h).max(0.0) * 0.5;
+
+    let mut saw_missing = false;
+    let mut checked_devanagari = contains_devanagari(primary_text);
+    saw_missing |= draw_buffer_at_top(
+        img,
+        font_system,
+        swash_cache,
+        &primary_buf,
+        left_x,
+        cursor_y,
+        ink_rgb,
+    );
+    cursor_y += prim_content_h + gap;
+
+    for ((buf, col, _), (txt, _, _, _)) in sec_buffers.iter().zip(secondary_lines.iter()) {
+        checked_devanagari |= contains_devanagari(txt);
+        saw_missing |= draw_buffer_at_top(
             img,
             font_system,
             swash_cache,
-            &title_buf,
+            buf,
             left_x,
-            title_top_y,
-            avail_h,
-            ink_rgb,
+            cursor_y,
+            *col,
         );
-        if missing_glyph && contains_devanagari(title) {
-            static WARNED_NO_DEVANAGARI: Once = Once::new();
-            WARNED_NO_DEVANAGARI.call_once(|| {
-                log::warn!(
-                    "no Devanagari font found on system for Ex libris bookplate title '{title}'; \
-                     install Noto Serif Devanagari or Noto Sans Devanagari for shaped rendering"
-                );
-            });
-        }
+        cursor_y += buffer_content_height(buf) + 4.0;
     }
+
+    if saw_missing && checked_devanagari {
+        static WARNED_NO_DEVANAGARI: Once = Once::new();
+        WARNED_NO_DEVANAGARI.call_once(|| {
+            log::warn!(
+                "no Devanagari font found on system for Ex libris bookplate; \
+                 install Noto Serif Devanagari or Noto Sans Devanagari for shaped rendering"
+            );
+        });
+    }
+
+    // 3. Understated "BIFOLIA" colophon micro-label tucked near the bottom card border.
+    let col_h = (colophon_bottom_y - colophon_top_y).max(10.0);
+    let col_px = (card_h * 0.026).max(8.0);
+    let col_attrs = Attrs::new().family(Family::Serif).weight(Weight::NORMAL);
+    let col_buf = shape_fitted_buffer(
+        font_system,
+        "B  I  F  O  L  I  A",
+        &col_attrs,
+        max_w,
+        col_h,
+        col_px,
+        col_px,
+        1.1,
+    );
+    draw_buffer_centered(
+        img,
+        font_system,
+        swash_cache,
+        &col_buf,
+        left_x,
+        colophon_top_y,
+        col_h,
+        [0x6E, 0x56, 0x3E],
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shape_fitted_buffer(
+    font_system: &mut FontSystem,
+    text: &str,
+    attrs: &Attrs<'_>,
+    max_w: f32,
+    max_h: f32,
+    base_px: f32,
+    min_px: f32,
+    line_factor: f32,
+) -> Buffer {
+    let mut size_px = base_px;
+    loop {
+        let line_h = size_px * line_factor;
+        let mut buf = Buffer::new(font_system, Metrics::new(size_px, line_h));
+        buf.set_wrap(Wrap::WordOrGlyph);
+        buf.set_size(Some(max_w), None);
+        buf.set_text(text, attrs, Shaping::Advanced, Some(Align::Center));
+        buf.shape_until_scroll(font_system, false);
+
+        let total_h = buf.layout_runs().count() as f32 * line_h;
+        if total_h <= max_h || size_px <= min_px + 0.5 {
+            return buf;
+        }
+        size_px = (size_px - 1.5).max(min_px);
+    }
+}
+
+fn buffer_content_height(buffer: &Buffer) -> f32 {
+    buffer.layout_runs().count() as f32 * buffer.metrics().line_height
 }
 
 /// Composite a shaped `cosmic_text::Buffer` vertically centered inside `[top_y, top_y + avail_h]`.
@@ -621,13 +808,23 @@ fn draw_buffer_centered(
     avail_h: f32,
     ink_rgb: [u8; 3],
 ) -> bool {
-    let line_h = buffer.metrics().line_height;
-    let run_count = buffer.layout_runs().count();
-    if run_count == 0 {
+    let content_h = buffer_content_height(buffer);
+    if content_h <= 0.0 {
         return false;
     }
-    let content_h = run_count as f32 * line_h;
     let origin_y = top_y + (avail_h - content_h) * 0.5;
+    draw_buffer_at_top(img, font_system, swash_cache, buffer, left_x, origin_y, ink_rgb)
+}
+
+fn draw_buffer_at_top(
+    img: &mut RgbaImage,
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    buffer: &Buffer,
+    left_x: f32,
+    origin_y: f32,
+    ink_rgb: [u8; 3],
+) -> bool {
     let (img_w, img_h) = img.dimensions();
     let mut saw_missing = false;
 
@@ -744,11 +941,17 @@ mod tests {
 
     #[test]
     fn bookplate_renders_devanagari_title_without_panic() {
-        let img = generate_endpaper_texture(512, 680, Some("संगीत-विशारद.pdf"));
+        let plate = BookplateData {
+            owner: "प्रशान्त",
+            motto: "संगीतं जीवनम्",
+            book_title: Some("संगीत-विशारद.pdf"),
+            show_book_title: true,
+        };
+        let img = generate_endpaper_texture(512, 680, Some(&plate));
         assert_eq!(img.dimensions(), (512, 680));
-        // Confirm dark espresso ink pixels were drawn in the lower title region of the card.
+        // Confirm dark espresso ink pixels were drawn in the bookplate body region.
         let mut dark_pixels = 0usize;
-        for y in 320..440 {
+        for y in 270..430 {
             for x in 140..370 {
                 let p = img.get_pixel(x, y);
                 if p[0] < 100 && p[1] < 90 && p[2] < 80 {
@@ -756,7 +959,7 @@ mod tests {
                 }
             }
         }
-        assert!(dark_pixels > 50, "expected shaped title ink pixels, got {dark_pixels}");
+        assert!(dark_pixels > 50, "expected shaped bookplate ink pixels, got {dark_pixels}");
     }
 
     #[test]

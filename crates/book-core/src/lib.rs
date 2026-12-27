@@ -1,4 +1,4 @@
-//! Headless core library for the 3D PDF book reader.
+//! Headless core library for Bifolia (local-first 3D PDF book reader).
 //!
 //! Contains zero GPU or windowing dependencies so document parsing,
 //! caching, and persistence logic stay easy to test.
@@ -24,4 +24,7 @@ pub use document::{
 };
 pub use error::{CoreError, Result};
 pub use pdf::{PdfDocument, compute_file_sha256, load_pdfium};
-pub use store::{Bookmark, ReaderStore, ReadingProgress, default_db_path};
+pub use store::{
+    AppConfig, Bookmark, ReaderStore, ReadingProgress, default_config_dir, default_config_path,
+    default_data_dir, default_db_path, legacy_db_path, migrate_legacy_db_if_needed,
+};

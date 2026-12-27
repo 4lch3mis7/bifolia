@@ -14,7 +14,9 @@ use crate::mesh::{
 };
 use crate::overlay::{OverlayVertex, PageOverlayBatch};
 use crate::settings::{CameraState, ReadingSettings};
-use crate::textures::{WALNUT_TEX_SIZE, generate_endpaper_texture, generate_walnut_textures};
+use crate::textures::{
+    BookplateData, WALNUT_TEX_SIZE, generate_endpaper_texture, generate_walnut_textures,
+};
 
 /// Outcome of attempting to render a frame.
 pub enum RenderOutcome {
@@ -178,7 +180,7 @@ impl BookRenderer {
         );
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("book-app device"),
+            label: Some("bifolia device"),
             ..Default::default()
         }))
         .context("failed to request GPU device")?;
@@ -853,7 +855,13 @@ impl BookRenderer {
         let endpaper_plain_img = generate_endpaper_texture(768, 1024, None);
         let endpaper_plain_view =
             create_page_view(&device, &queue, &endpaper_plain_img, "endpaper_plain");
-        let endpaper_ex_img = generate_endpaper_texture(768, 1024, Some("Personal Library"));
+        let default_plate = BookplateData {
+            owner: "",
+            motto: "",
+            book_title: Some("Personal Library"),
+            show_book_title: true,
+        };
+        let endpaper_ex_img = generate_endpaper_texture(768, 1024, Some(&default_plate));
         let endpaper_ex_libris_view =
             create_page_view(&device, &queue, &endpaper_ex_img, "endpaper_ex_libris");
 
@@ -1098,9 +1106,9 @@ impl BookRenderer {
         }
     }
 
-    /// Regenerate the inside-front-cover `"Ex libris"` bookplate card with the opened PDF's title.
-    pub fn set_book_title(&mut self, title: &str) {
-        let img = generate_endpaper_texture(768, 1024, Some(title));
+    /// Regenerate the inside-front-cover `"Ex libris"` bookplate card with owner, motto, and title.
+    pub fn set_bookplate(&mut self, plate: &BookplateData<'_>) {
+        let img = generate_endpaper_texture(768, 1024, Some(plate));
         self.endpaper_ex_libris_view =
             create_page_view(&self.device, &self.queue, &img, "endpaper_ex_libris");
     }

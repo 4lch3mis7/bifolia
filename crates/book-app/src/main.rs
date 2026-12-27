@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use book_core::{
-    AnnotationAction, AnnotationHistory, AnnotationKind, AnnotationRecord, Bookmark, ExportBundle,
-    NormalizedRect, PageCache, ReaderStore, ReadingProgress,
+    AnnotationAction, AnnotationHistory, AnnotationKind, AnnotationRecord, AppConfig, Bookmark,
+    ExportBundle, NormalizedRect, PageCache, ReaderStore, ReadingProgress, default_config_path,
 };
 use gesture::{GestureAction, SwipeDirection, TouchpadGesture};
 use glam::Vec2;
@@ -471,11 +471,7 @@ impl ReaderState {
     }
 
     fn window_title(&self) -> String {
-        format!(
-            "{} — {}  [H HUD · ←/→ turn · B bookmark · F/Q pin & peek]",
-            self.doc_title(),
-            self.page_label(),
-        )
+        format!("Bifolia — {}", self.doc_title())
     }
 }
 
@@ -487,12 +483,14 @@ struct BookApp {
     egui_state: Option<egui_winit::State>,
     hud: HudState,
     store: Option<ReaderStore>,
+    app_config: AppConfig,
     reader: Option<ReaderState>,
     settings: ReadingSettings,
     camera: CameraState,
     gesture: TouchpadGesture,
     active_dpi_tier: u32,
     zoom_debounce_deadline: Option<Instant>,
+    bookplate_debounce_deadline: Option<Instant>,
     last_frame_time: Instant,
     modifiers: Modifiers,
     cursor_pos: (f64, f64),
@@ -510,12 +508,16 @@ impl BookApp {
                 None
             }
         };
+        let cfg_existed = default_config_path().is_file();
+        let mut app_config = AppConfig::load_default();
         let mut settings = ReadingSettings::default();
-        if let Some(s) = store.as_ref()
+        if !cfg_existed
+            && let Some(s) = store.as_ref()
             && let Ok(Some(val)) = s.get_setting("invert_touchpad_swipe")
         {
-            settings.invert_touchpad_swipe = val == "1" || val.eq_ignore_ascii_case("true");
+            app_config.invert_touchpad_swipe = val == "1" || val.eq_ignore_ascii_case("true");
         }
+        settings.invert_touchpad_swipe = app_config.invert_touchpad_swipe;
         let egui_ctx = egui::Context::default();
         configure_fonts(&egui_ctx);
         configure_theme(&egui_ctx);
@@ -528,12 +530,14 @@ impl BookApp {
             egui_state: None,
             hud: HudState::default(),
             store,
+            app_config,
             reader: None,
             settings,
             camera: CameraState::default(),
             gesture: TouchpadGesture::new(),
             active_dpi_tier: 1600,
             zoom_debounce_deadline: None,
+            bookplate_debounce_deadline: None,
             last_frame_time: Instant::now(),
             modifiers: Modifiers::default(),
             cursor_pos: (0.0, 0.0),
@@ -573,8 +577,15 @@ impl BookApp {
                     .to_string();
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.clear_pages();
-                    renderer.set_book_title(&title_for_bookplate);
+                    let plate = textures::BookplateData {
+                        owner: &self.app_config.ex_libris_owner,
+                        motto: &self.app_config.ex_libris_motto,
+                        book_title: Some(&title_for_bookplate),
+                        show_book_title: self.app_config.ex_libris_show_book_title,
+                    };
+                    renderer.set_bookplate(&plate);
                 }
+                self.bookplate_debounce_deadline = None;
                 self.reader = Some(ReaderState::new(cache, progress, bookmarks, annotations));
                 self.camera.reset();
                 self.request_current_spread();
@@ -1131,9 +1142,35 @@ impl BookApp {
         };
         let title = match self.reader.as_ref() {
             Some(reader) => reader.window_title(),
-            None => "3D Book Reader — press O to open a PDF".to_string(),
+            None => "Bifolia".to_string(),
         };
         win.set_title(&title);
+    }
+
+    fn rebake_bookplate(&mut self) {
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        let current_title = self.reader.as_ref().map(|r| r.doc_title().to_string());
+        let plate = textures::BookplateData {
+            owner: &self.app_config.ex_libris_owner,
+            motto: &self.app_config.ex_libris_motto,
+            book_title: current_title.as_deref(),
+            show_book_title: self.app_config.ex_libris_show_book_title,
+        };
+        renderer.set_bookplate(&plate);
+        if let Some(win) = self.window.as_ref() {
+            win.request_redraw();
+        }
+    }
+
+    fn poll_bookplate_debounce(&mut self, now: Instant) {
+        if let Some(deadline) = self.bookplate_debounce_deadline
+            && now >= deadline
+        {
+            self.bookplate_debounce_deadline = None;
+            self.rebake_bookplate();
+        }
     }
 
     fn handle_hud_actions(&mut self, actions: Vec<HudAction>) {
@@ -1586,9 +1623,17 @@ impl ApplicationHandler for BookApp {
         if self.window.is_some() {
             return;
         }
-        let attrs = Window::default_attributes()
-            .with_title("3D Book Reader")
+        #[allow(unused_mut)]
+        let mut attrs = Window::default_attributes()
+            .with_title("Bifolia")
             .with_inner_size(LogicalSize::new(1280.0, 820.0));
+        #[cfg(target_os = "linux")]
+        {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            use winit::platform::x11::WindowAttributesExtX11;
+            attrs = WindowAttributesExtWayland::with_name(attrs, "bifolia", "bifolia");
+            attrs = WindowAttributesExtX11::with_name(attrs, "bifolia", "bifolia");
+        }
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(err) => {
@@ -1982,6 +2027,7 @@ impl ApplicationHandler for BookApp {
                 self.last_frame_time = now;
 
                 self.poll_zoom_debounce(now);
+                self.poll_bookplate_debounce(now);
                 let _uploaded = self.sync_ready_pages();
                 self.flush_dirty_overlays();
                 if let Some(renderer) = self.renderer.as_ref() {
@@ -2063,6 +2109,9 @@ impl ApplicationHandler for BookApp {
                         };
                         let prev_target_zoom = self.camera.target_zoom;
                         let prev_invert = self.settings.invert_touchpad_swipe;
+                        let prev_owner = self.app_config.ex_libris_owner.clone();
+                        let prev_motto = self.app_config.ex_libris_motto.clone();
+                        let prev_show_title = self.app_config.ex_libris_show_book_title;
                         let scale_factor = win.scale_factor() as f32;
                         let fore_edge_tooltip = if self.hud.tool_mode == ToolMode::Read
                             && !self.panning
@@ -2084,6 +2133,7 @@ impl ApplicationHandler for BookApp {
                                 ui,
                                 &mut self.hud,
                                 &mut self.settings,
+                                &mut self.app_config,
                                 &mut self.camera,
                                 &doc_title,
                                 &page_label,
@@ -2103,15 +2153,30 @@ impl ApplicationHandler for BookApp {
                             self.zoom_debounce_deadline =
                                 Some(Instant::now() + Duration::from_millis(250));
                         }
-                        if self.settings.invert_touchpad_swipe != prev_invert
-                            && let Some(store) = self.store.as_ref()
+                        let plate_changed = self.app_config.ex_libris_owner != prev_owner
+                            || self.app_config.ex_libris_motto != prev_motto
+                            || self.app_config.ex_libris_show_book_title != prev_show_title;
+                        let invert_changed = self.settings.invert_touchpad_swipe != prev_invert;
+                        if invert_changed {
+                            self.app_config.invert_touchpad_swipe =
+                                self.settings.invert_touchpad_swipe;
+                            if let Some(store) = self.store.as_ref() {
+                                let val = if self.settings.invert_touchpad_swipe {
+                                    "1"
+                                } else {
+                                    "0"
+                                };
+                                let _ = store.set_setting("invert_touchpad_swipe", val);
+                            }
+                        }
+                        if (plate_changed || invert_changed)
+                            && let Err(err) = self.app_config.save_default()
                         {
-                            let val = if self.settings.invert_touchpad_swipe {
-                                "1"
-                            } else {
-                                "0"
-                            };
-                            let _ = store.set_setting("invert_touchpad_swipe", val);
+                            log::warn!("failed to save Bifolia config: {err}");
+                        }
+                        if plate_changed {
+                            self.bookplate_debounce_deadline =
+                                Some(Instant::now() + Duration::from_millis(250));
                         }
                         egui_state.handle_platform_output(win.as_ref(), full_output.platform_output);
                         let ppp = full_output.pixels_per_point;
@@ -2161,6 +2226,7 @@ impl ApplicationHandler for BookApp {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         self.poll_zoom_debounce(now);
+        self.poll_bookplate_debounce(now);
 
         let gesture_action = self.gesture.poll_idle(now);
         if gesture_action != GestureAction::None {
@@ -2182,6 +2248,12 @@ impl ApplicationHandler for BookApp {
             .is_some_and(|r| r.cache.has_in_flight());
 
         let mut earliest_deadline = self.zoom_debounce_deadline;
+        if let Some(bd) = self.bookplate_debounce_deadline {
+            earliest_deadline = Some(match earliest_deadline {
+                Some(d) => d.min(bd),
+                None => bd,
+            });
+        }
         if let Some(gd) = self.gesture.next_deadline() {
             earliest_deadline = Some(match earliest_deadline {
                 Some(d) => d.min(gd),

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Bifolia
+GenericName=3D PDF Book Reader
+Comment=Local-first tactile 3D PDF book reader
+Exec=bifolia %f
+Terminal=false
+Categories=Office;Viewer;
+MimeType=application/pdf;
+StartupWMClass=bifolia
+Keywords=pdf;book;reader;ebook;bifolia;
