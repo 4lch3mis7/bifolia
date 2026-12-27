@@ -1,26 +1,30 @@
 mod hud;
 mod mesh;
+mod overlay;
 mod raycast;
 mod renderer;
 mod settings;
 mod textures;
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use book_core::{
-    AnnotationKind, AnnotationRecord, Bookmark, ExportBundle, NormalizedRect, PageCache,
-    ReaderStore, ReadingProgress, composite_annotations,
+    AnnotationAction, AnnotationHistory, AnnotationKind, AnnotationRecord, Bookmark, ExportBundle,
+    NormalizedRect, PageCache, ReaderStore, ReadingProgress,
 };
 use glam::Vec2;
 use hud::{HudAction, HudState, ToolMode, build_hud, configure_theme};
-use image::RgbaImage;
+use overlay::{
+    PageOverlayBatch, hit_test_eraser, push_cursor_ring, push_rect_outline, push_rect_quad,
+    push_stroke_ribbon, rgba_u8_to_linear, should_append_stroke_point,
+};
 use raycast::raycast_open_pages;
 use renderer::{BookFrame, BookRenderer, RenderOutcome};
 use settings::{CameraState, ReadingSettings};
+use std::sync::Arc;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Modifiers, MouseButton, MouseScrollDelta, WindowEvent};
@@ -136,6 +140,22 @@ struct ActiveStroke {
     page_index: usize,
     points: Vec<[f32; 2]>,
     color: [u8; 4],
+    width: f32,
+}
+
+struct ActiveHighlightDrag {
+    page_index: usize,
+    /// Anchor char index if the page has a PDFium text layer, else `None` (scanned fallback).
+    anchor_char: Option<usize>,
+    current_char: Option<usize>,
+    start_uv: [f32; 2],
+    curr_uv: [f32; 2],
+    color: [u8; 4],
+}
+
+struct ActiveEraseDrag {
+    erasing: bool,
+    batch: Vec<AnnotationAction>,
 }
 
 struct ReaderState {
@@ -145,9 +165,12 @@ struct ReaderState {
     peeking: bool,
     bookmarks: Vec<Bookmark>,
     annotations: Vec<AnnotationRecord>,
-    /// Latest un-annotated raster per page index so we can re-composite overlays instantaneously.
-    raw_pages: HashMap<usize, Arc<RgbaImage>>,
+    history: AnnotationHistory,
+    dirty_overlays: HashSet<usize>,
     active_stroke: Option<ActiveStroke>,
+    active_highlight: Option<ActiveHighlightDrag>,
+    active_erase: ActiveEraseDrag,
+    hover_hit: Option<raycast::PageHit>,
     turn: Option<TurnState>,
 }
 
@@ -162,6 +185,7 @@ impl ReaderState {
         let pinned_page = progress
             .pinned_page
             .filter(|&p| p < cache.metadata().page_count);
+        let dirty_overlays: HashSet<usize> = annotations.iter().map(|a| a.page_index).collect();
         Self {
             cache,
             spread_index: clamped_spread,
@@ -169,18 +193,146 @@ impl ReaderState {
             peeking: false,
             bookmarks,
             annotations,
-            raw_pages: HashMap::new(),
+            history: AnnotationHistory::default(),
+            dirty_overlays,
             active_stroke: None,
+            active_highlight: None,
+            active_erase: ActiveEraseDrag {
+                erasing: false,
+                batch: Vec::new(),
+            },
+            hover_hit: None,
             turn: None,
         }
     }
 
-    fn annotations_for_page(&self, page_index: usize) -> Vec<AnnotationRecord> {
-        self.annotations
-            .iter()
-            .filter(|a| a.page_index == page_index)
-            .cloned()
-            .collect()
+    fn mark_overlay_dirty(&mut self, page_index: usize) {
+        self.dirty_overlays.insert(page_index);
+    }
+
+    fn build_overlay_batch(
+        &self,
+        page_index: usize,
+        tool_mode: ToolMode,
+        ink_color: [u8; 4],
+    ) -> PageOverlayBatch {
+        let aspect = self.page_aspect();
+        let mut batch = PageOverlayBatch::default();
+
+        // 1. Persisted annotations on this page.
+        for ann in &self.annotations {
+            if ann.page_index != page_index {
+                continue;
+            }
+            match &ann.kind {
+                AnnotationKind::Highlight { color, .. } => {
+                    let lin = rgba_u8_to_linear(*color);
+                    for r in ann.kind.highlight_rects() {
+                        push_rect_quad(&mut batch.highlight_verts, r, lin);
+                    }
+                }
+                AnnotationKind::Stroke {
+                    points,
+                    color,
+                    width,
+                } => {
+                    let lin = rgba_u8_to_linear(*color);
+                    push_stroke_ribbon(&mut batch.ink_verts, points, lin, *width, aspect);
+                }
+            }
+        }
+
+        // 2. Live freehand pen stroke in progress (GPU-rendered every frame, zero CPU loops).
+        if let Some(active) = self.active_stroke.as_ref()
+            && active.page_index == page_index
+        {
+            let lin = rgba_u8_to_linear(active.color);
+            push_stroke_ribbon(&mut batch.ink_verts, &active.points, lin, active.width, aspect);
+        }
+
+        // 3. Highlight mode hover word preview & active reading-order selection / scanned fallback.
+        if tool_mode == ToolMode::Highlight {
+            if let Some(drag) = self.active_highlight.as_ref()
+                && drag.page_index == page_index
+            {
+                let lin = rgba_u8_to_linear(drag.color);
+                if let (Some(a), Some(b), Some(layer)) = (
+                    drag.anchor_char,
+                    drag.current_char,
+                    self.cache.text_layer(page_index),
+                ) {
+                    let (rects, _) = layer.selection_between(a, b);
+                    for r in rects {
+                        push_rect_quad(&mut batch.highlight_verts, r, lin);
+                    }
+                } else {
+                    // Fallback rectangular highlight strip for scanned/image PDFs.
+                    let rect = NormalizedRect {
+                        x0: drag.start_uv[0].min(drag.curr_uv[0]),
+                        y0: drag.start_uv[1].min(drag.curr_uv[1]),
+                        x1: drag.start_uv[0].max(drag.curr_uv[0]),
+                        y1: drag.start_uv[1].max(drag.curr_uv[1]),
+                    };
+                    push_rect_quad(&mut batch.highlight_verts, rect, lin);
+                }
+            } else if let Some(hit) = self.hover_hit
+                && hit.page_index == page_index
+                && let Some(word) = self
+                    .cache
+                    .text_layer(page_index)
+                    .and_then(|l| l.word_at(hit.u, hit.v))
+            {
+                let mut preview = rgba_u8_to_linear(ink_color);
+                preview[3] = 0.28;
+                push_rect_quad(&mut batch.highlight_verts, word.rect, preview);
+            }
+        }
+
+        // 4. Eraser cursor ring + target outline indicating what will be erased.
+        if tool_mode == ToolMode::Eraser
+            && let Some(hit) = self.hover_hit
+            && hit.page_index == page_index
+        {
+            const ERASER_RADIUS: f32 = 0.022;
+            let ring_col = [0.92, 0.26, 0.22, 0.90];
+            push_cursor_ring(
+                &mut batch.ink_verts,
+                [hit.u, hit.v],
+                ERASER_RADIUS,
+                0.0024,
+                aspect,
+                ring_col,
+            );
+            if let Some(target_id) = hit_test_eraser(
+                &self.annotations,
+                page_index,
+                hit.u,
+                hit.v,
+                ERASER_RADIUS,
+                aspect,
+            ) && let Some(target) = self.annotations.iter().find(|a| a.id == target_id)
+            {
+                let warn = [0.95, 0.28, 0.24, 0.72];
+                match &target.kind {
+                    AnnotationKind::Highlight { .. } => {
+                        for r in target.kind.highlight_rects() {
+                            push_rect_outline(&mut batch.ink_verts, r, 0.003, aspect, warn);
+                        }
+                    }
+                    AnnotationKind::Stroke { points, width, .. } => {
+                        push_stroke_ribbon(
+                            &mut batch.ink_verts,
+                            points,
+                            warn,
+                            *width + 0.004,
+                            aspect,
+                        );
+                    }
+                }
+            }
+        }
+
+        batch
     }
 
     fn display_spread_index(&self) -> usize {
@@ -474,55 +626,182 @@ impl BookApp {
         }
     }
 
-    fn reupload_composited_page(&mut self, page_index: usize) {
-        let (Some(renderer), Some(reader)) = (self.renderer.as_mut(), self.reader.as_ref()) else {
+    fn flush_dirty_overlays(&mut self) {
+        let (Some(renderer), Some(reader)) = (self.renderer.as_mut(), self.reader.as_mut()) else {
             return;
         };
-        let Some(base) = reader.raw_pages.get(&page_index) else {
+        if reader.dirty_overlays.is_empty() {
             return;
-        };
-        let mut anns = reader.annotations_for_page(page_index);
-        if let Some(active) = reader.active_stroke.as_ref()
-            && active.page_index == page_index
-        {
-            anns.push(AnnotationRecord {
-                id: -1,
-                sha256: String::new(),
-                page_index,
-                kind: AnnotationKind::Stroke {
-                    points: active.points.clone(),
-                    color: active.color,
-                    width: 0.0045,
-                },
-                created_at: String::new(),
-            });
         }
-        let composited = composite_annotations(base, &anns);
-        renderer.upload_page(page_index, &composited, true);
+        let dirty: Vec<usize> = reader.dirty_overlays.drain().collect();
+        let tool = self.hud.tool_mode;
+        let ink = self.hud.ink_color();
+        for page_index in dirty {
+            let batch = reader.build_overlay_batch(page_index, tool, ink);
+            renderer.update_page_overlay(page_index, &batch);
+        }
     }
 
-    fn add_annotation(&mut self, page_index: usize, kind: &AnnotationKind) {
-        let sha = match self.reader.as_ref() {
-            Some(r) => r.cache.metadata().sha256.clone(),
-            None => return,
+    fn commit_annotation(&mut self, page_index: usize, kind: AnnotationKind) {
+        let (sha, store_res) = match (self.reader.as_ref(), self.store.as_ref()) {
+            (Some(r), Some(s)) => {
+                let sha = r.cache.metadata().sha256.clone();
+                let res = s.add_annotation(&sha, page_index, &kind);
+                (sha, res)
+            }
+            (Some(r), None) => (r.cache.metadata().sha256.clone(), Ok(self.next_temp_id())),
+            _ => return,
         };
-        if let Some(store) = self.store.as_ref()
-            && let Err(err) = store.add_annotation(&sha, page_index, kind)
-        {
-            log::warn!("failed to save annotation: {err}");
+        let id = match store_res {
+            Ok(id) => id,
+            Err(err) => {
+                log::warn!("failed to save annotation: {err}");
+                return;
+            }
+        };
+        let record = AnnotationRecord {
+            id,
+            sha256: sha,
+            page_index,
+            kind,
+            created_at: String::new(),
+        };
+        if let Some(reader) = self.reader.as_mut() {
+            reader.annotations.push(record.clone());
+            reader.history.push(AnnotationAction::Add(record));
+            reader.mark_overlay_dirty(page_index);
         }
-        self.reload_annotations();
-        self.reupload_composited_page(page_index);
+    }
+
+    fn next_temp_id(&self) -> i64 {
+        self.reader
+            .as_ref()
+            .and_then(|r| r.annotations.iter().map(|a| a.id).max())
+            .unwrap_or(0)
+            + 1
     }
 
     fn remove_annotation(&mut self, id: i64, page_index: usize) {
-        if let Some(store) = self.store.as_ref()
-            && let Err(err) = store.remove_annotation(id)
+        let removed = if let Some(reader) = self.reader.as_mut() {
+            if let Some(pos) = reader.annotations.iter().position(|a| a.id == id) {
+                let rec = reader.annotations.remove(pos);
+                reader.history.push(AnnotationAction::Remove(rec.clone()));
+                reader.mark_overlay_dirty(page_index);
+                Some(rec)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let (Some(store), Some(rec)) = (self.store.as_ref(), removed)
+            && let Err(err) = store.remove_annotation(rec.id)
         {
             log::warn!("failed to remove annotation: {err}");
         }
-        self.reload_annotations();
-        self.reupload_composited_page(page_index);
+    }
+
+    fn apply_action_forward(&mut self, action: &AnnotationAction) {
+        match action {
+            AnnotationAction::Add(rec) => {
+                if let Some(store) = self.store.as_ref() {
+                    let _ = store.insert_annotation_with_id(rec);
+                }
+                if let Some(reader) = self.reader.as_mut() {
+                    if !reader.annotations.iter().any(|a| a.id == rec.id) {
+                        reader.annotations.push(rec.clone());
+                    }
+                    reader.mark_overlay_dirty(rec.page_index);
+                }
+            }
+            AnnotationAction::Remove(rec) => {
+                if let Some(store) = self.store.as_ref() {
+                    let _ = store.remove_annotation(rec.id);
+                }
+                if let Some(reader) = self.reader.as_mut() {
+                    reader.annotations.retain(|a| a.id != rec.id);
+                    reader.mark_overlay_dirty(rec.page_index);
+                }
+            }
+            AnnotationAction::Batch(list) => {
+                for a in list {
+                    self.apply_action_forward(a);
+                }
+            }
+        }
+    }
+
+    fn apply_action_inverse(&mut self, action: &AnnotationAction) {
+        match action {
+            AnnotationAction::Add(rec) => {
+                if let Some(store) = self.store.as_ref() {
+                    let _ = store.remove_annotation(rec.id);
+                }
+                if let Some(reader) = self.reader.as_mut() {
+                    reader.annotations.retain(|a| a.id != rec.id);
+                    reader.mark_overlay_dirty(rec.page_index);
+                }
+            }
+            AnnotationAction::Remove(rec) => {
+                if let Some(store) = self.store.as_ref() {
+                    let _ = store.insert_annotation_with_id(rec);
+                }
+                if let Some(reader) = self.reader.as_mut() {
+                    if !reader.annotations.iter().any(|a| a.id == rec.id) {
+                        reader.annotations.push(rec.clone());
+                    }
+                    reader.mark_overlay_dirty(rec.page_index);
+                }
+            }
+            AnnotationAction::Batch(list) => {
+                for a in list.iter().rev() {
+                    self.apply_action_inverse(a);
+                }
+            }
+        }
+    }
+
+    fn undo_annotation(&mut self) {
+        let action = self.reader.as_mut().and_then(|r| r.history.pop_undo());
+        if let Some(act) = action {
+            self.apply_action_inverse(&act);
+            if let Some(win) = self.window.as_ref() {
+                win.request_redraw();
+            }
+        }
+    }
+
+    fn redo_annotation(&mut self) {
+        let action = self.reader.as_mut().and_then(|r| r.history.pop_redo());
+        if let Some(act) = action {
+            self.apply_action_forward(&act);
+            if let Some(win) = self.window.as_ref() {
+                win.request_redraw();
+            }
+        }
+    }
+
+    fn cancel_active_drag(&mut self) -> bool {
+        let mut canceled = false;
+        if let Some(reader) = self.reader.as_mut() {
+            if let Some(stroke) = reader.active_stroke.take() {
+                reader.mark_overlay_dirty(stroke.page_index);
+                canceled = true;
+            }
+            if let Some(drag) = reader.active_highlight.take() {
+                reader.mark_overlay_dirty(drag.page_index);
+                canceled = true;
+            }
+            if reader.active_erase.erasing {
+                let batch = std::mem::take(&mut reader.active_erase.batch);
+                reader.active_erase.erasing = false;
+                if !batch.is_empty() {
+                    reader.history.push(AnnotationAction::Batch(batch));
+                }
+                canceled = true;
+            }
+        }
+        canceled
     }
 
     fn current_export_bundle(&self) -> Option<ExportBundle> {
@@ -620,7 +899,9 @@ impl BookApp {
         affected_pages.sort_unstable();
         affected_pages.dedup();
         for p in affected_pages {
-            self.reupload_composited_page(p);
+            if let Some(reader) = self.reader.as_mut() {
+                reader.mark_overlay_dirty(p);
+            }
         }
         if let Some(win) = self.window.as_ref() {
             win.request_redraw();
@@ -681,10 +962,10 @@ impl BookApp {
             .request_spread(reader.display_spread_index(), pw, ph);
         let (left, right) = reader.cache.layout().pages_for_spread(reader.display_spread_index());
         if let Some(idx) = left {
-            reader.cache.request_text_boxes(idx);
+            reader.cache.request_text_layer(idx);
         }
         if let Some(idx) = right {
-            reader.cache.request_text_boxes(idx);
+            reader.cache.request_text_layer(idx);
         }
         if let Some(turn) = reader.turn {
             reader.cache.request_spread(turn.target_spread, pw, ph);
@@ -719,15 +1000,9 @@ impl BookApp {
         let (Some(renderer), Some(reader)) = (self.renderer.as_mut(), self.reader.as_mut()) else {
             return false;
         };
-        if let Some((key, img, mips)) = reader.cache.poll_one_ready() {
-            let anns = reader.annotations_for_page(key.index);
-            reader.raw_pages.insert(key.index, Arc::clone(&img));
-            if anns.is_empty() {
-                renderer.upload_page_mips(key.index, &mips, false);
-            } else {
-                let composited = composite_annotations(&img, &anns);
-                renderer.upload_page(key.index, &composited, true);
-            }
+        if let Some((key, _img, mips)) = reader.cache.poll_one_ready() {
+            renderer.upload_page_mips(key.index, &mips, false);
+            reader.mark_overlay_dirty(key.index);
             return true;
         }
         false
@@ -778,6 +1053,8 @@ impl BookApp {
                 HudAction::RemoveAnnotation { id, page_index } => {
                     self.remove_annotation(id, page_index);
                 }
+                HudAction::Undo => self.undo_annotation(),
+                HudAction::Redo => self.redo_annotation(),
                 HudAction::ExportJson => self.export_json(),
                 HudAction::ExportMarkdown => self.export_markdown(),
                 HudAction::ImportJson => self.import_json(),
@@ -796,7 +1073,7 @@ impl BookApp {
     fn raycast_cursor(&self, x: f64, y: f64) -> Option<raycast::PageHit> {
         let (renderer, reader) = (self.renderer.as_ref()?, self.reader.as_ref()?);
         let (vw, vh) = renderer.size();
-        let (vp, pw, ph, yl, yr) = renderer.raycast_params();
+        let (vp, pw, ph, yl, yr, arch_h) = renderer.raycast_params();
         let (left, right) = reader.current_pages();
         raycast_open_pages(
             x as f32,
@@ -808,9 +1085,38 @@ impl BookApp {
             ph,
             yl,
             yr,
+            arch_h,
             left,
             right,
         )
+    }
+
+    fn erase_at_hit(&mut self, hit: raycast::PageHit) {
+        const ERASER_RADIUS: f32 = 0.022;
+        let removed = if let Some(reader) = self.reader.as_mut() {
+            let aspect = reader.page_aspect();
+            if let Some(target_id) = hit_test_eraser(
+                &reader.annotations,
+                hit.page_index,
+                hit.u,
+                hit.v,
+                ERASER_RADIUS,
+                aspect,
+            ) && let Some(pos) = reader.annotations.iter().position(|a| a.id == target_id)
+            {
+                let rec = reader.annotations.remove(pos);
+                reader.active_erase.batch.push(AnnotationAction::Remove(rec.clone()));
+                reader.mark_overlay_dirty(hit.page_index);
+                Some(rec)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let (Some(store), Some(rec)) = (self.store.as_ref(), removed) {
+            let _ = store.remove_annotation(rec.id);
+        }
     }
 
     fn handle_mouse_down(&mut self) {
@@ -824,32 +1130,21 @@ impl BookApp {
             ToolMode::Highlight => {
                 if let Some(hit) = self.raycast_cursor(self.cursor_pos.0, self.cursor_pos.1) {
                     let color = self.hud.ink_color();
-                    let found_box = self.reader.as_ref().and_then(|r| {
-                        r.cache.text_boxes(hit.page_index).and_then(|boxes| {
-                            boxes.iter().find(|tb| {
-                                let r = tb.rect;
-                                hit.u >= r.x0 - 0.01
-                                    && hit.u <= r.x1 + 0.01
-                                    && hit.v >= r.y0 - 0.01
-                                    && hit.v <= r.y1 + 0.01
-                            })
-                        })
-                    });
-                    let (rect, text) = if let Some(tb) = found_box {
-                        (tb.rect, tb.text.clone())
-                    } else {
-                        // Fallback small highlight band centered on click when text boxes aren't present.
-                        (
-                            NormalizedRect {
-                                x0: (hit.u - 0.08).clamp(0.0, 1.0),
-                                y0: (hit.v - 0.015).clamp(0.0, 1.0),
-                                x1: (hit.u + 0.08).clamp(0.0, 1.0),
-                                y1: (hit.v + 0.015).clamp(0.0, 1.0),
-                            },
-                            String::new(),
-                        )
-                    };
-                    self.add_annotation(hit.page_index, &AnnotationKind::Highlight { rect, color, text });
+                    if let Some(reader) = self.reader.as_mut() {
+                        let anchor = reader
+                            .cache
+                            .text_layer(hit.page_index)
+                            .and_then(|l| l.char_index_at(hit.u, hit.v));
+                        reader.active_highlight = Some(ActiveHighlightDrag {
+                            page_index: hit.page_index,
+                            anchor_char: anchor,
+                            current_char: anchor,
+                            start_uv: [hit.u, hit.v],
+                            curr_uv: [hit.u, hit.v],
+                            color,
+                        });
+                        reader.mark_overlay_dirty(hit.page_index);
+                    }
                     if let Some(win) = self.window.as_ref() {
                         win.request_redraw();
                     }
@@ -859,14 +1154,29 @@ impl BookApp {
             ToolMode::Pen => {
                 if let Some(hit) = self.raycast_cursor(self.cursor_pos.0, self.cursor_pos.1) {
                     let color = self.hud.ink_color();
+                    let width = self.hud.pen_width();
                     if let Some(reader) = self.reader.as_mut() {
                         reader.active_stroke = Some(ActiveStroke {
                             page_index: hit.page_index,
                             points: vec![[hit.u, hit.v]],
                             color,
+                            width,
                         });
+                        reader.mark_overlay_dirty(hit.page_index);
                     }
-                    self.reupload_composited_page(hit.page_index);
+                    if let Some(win) = self.window.as_ref() {
+                        win.request_redraw();
+                    }
+                }
+                return;
+            }
+            ToolMode::Eraser => {
+                if let Some(hit) = self.raycast_cursor(self.cursor_pos.0, self.cursor_pos.1) {
+                    if let Some(reader) = self.reader.as_mut() {
+                        reader.active_erase.erasing = true;
+                        reader.active_erase.batch.clear();
+                    }
+                    self.erase_at_hit(hit);
                     if let Some(win) = self.window.as_ref() {
                         win.request_redraw();
                     }
@@ -916,28 +1226,84 @@ impl BookApp {
         let prev = self.cursor_pos;
         self.cursor_pos = (x, y);
 
-        if self.reader.as_ref().is_some_and(|r| r.active_stroke.is_some()) {
-            if let Some(hit) = self.raycast_cursor(x, y) {
-                let mut changed_page = None;
-                if let Some(reader) = self.reader.as_mut()
-                    && let Some(active) = reader.active_stroke.as_mut()
-                    && active.page_index == hit.page_index
-                {
-                    let should_push = active.points.last().is_none_or(|p| {
-                        let dx = p[0] - hit.u;
-                        let dy = p[1] - hit.v;
-                        dx * dx + dy * dy > 0.000016
-                    });
-                    if should_push {
-                        active.points.push([hit.u, hit.v]);
-                        changed_page = Some(hit.page_index);
-                    }
+        let tool = self.hud.tool_mode;
+        let new_hit = if tool != ToolMode::Read && !self.panning {
+            self.raycast_cursor(x, y)
+        } else {
+            None
+        };
+
+        // Update hover preview / eraser ring cleanly without touching CPU page textures or SQLite.
+        if let Some(reader) = self.reader.as_mut() {
+            let prev_hit = reader.hover_hit;
+            reader.hover_hit = new_hit;
+            if prev_hit != new_hit && matches!(tool, ToolMode::Highlight | ToolMode::Eraser) {
+                if let Some(h) = prev_hit {
+                    reader.mark_overlay_dirty(h.page_index);
                 }
-                if let Some(p) = changed_page {
-                    self.reupload_composited_page(p);
+                if let Some(h) = new_hit {
+                    reader.mark_overlay_dirty(h.page_index);
+                }
+                if let Some(win) = self.window.as_ref() {
+                    win.request_redraw();
+                }
+            }
+        }
+
+        // Active Pen stroke (GPU-only during drag, ZERO SQLite writes).
+        if self.reader.as_ref().is_some_and(|r| r.active_stroke.is_some()) {
+            if let Some(hit) = new_hit
+                && let Some(reader) = self.reader.as_mut()
+            {
+                let aspect = reader.page_aspect();
+                if let Some(active) = reader.active_stroke.as_mut()
+                    && active.page_index == hit.page_index
+                    && active
+                        .points
+                        .last()
+                        .is_none_or(|&p| should_append_stroke_point(p, [hit.u, hit.v], aspect))
+                {
+                    active.points.push([hit.u, hit.v]);
+                    let p = active.page_index;
+                    reader.mark_overlay_dirty(p);
                     if let Some(win) = self.window.as_ref() {
                         win.request_redraw();
                     }
+                }
+            }
+            return;
+        }
+
+        // Active Highlight reading-order drag selection (or fallback strip on scanned PDFs).
+        if self.reader.as_ref().is_some_and(|r| r.active_highlight.is_some()) {
+            if let Some(hit) = new_hit
+                && let Some(reader) = self.reader.as_mut()
+                && let Some(mut drag) = reader.active_highlight.take()
+            {
+                if drag.page_index == hit.page_index {
+                    drag.curr_uv = [hit.u, hit.v];
+                    if drag.anchor_char.is_some() {
+                        drag.current_char = reader
+                            .cache
+                            .text_layer(hit.page_index)
+                            .and_then(|l| l.char_index_at(hit.u, hit.v));
+                    }
+                    reader.mark_overlay_dirty(drag.page_index);
+                }
+                reader.active_highlight = Some(drag);
+                if let Some(win) = self.window.as_ref() {
+                    win.request_redraw();
+                }
+            }
+            return;
+        }
+
+        // Active Eraser swipe drag.
+        if self.reader.as_ref().is_some_and(|r| r.active_erase.erasing) {
+            if let Some(hit) = new_hit {
+                self.erase_at_hit(hit);
+                if let Some(win) = self.window.as_ref() {
+                    win.request_redraw();
                 }
             }
             return;
@@ -977,18 +1343,68 @@ impl BookApp {
     }
 
     fn handle_mouse_up(&mut self) {
+        // Commit Pen stroke ONLY on mouse release.
         if let Some(stroke) = self.reader.as_mut().and_then(|r| r.active_stroke.take()) {
             let kind = AnnotationKind::Stroke {
                 points: stroke.points,
                 color: stroke.color,
-                width: 0.0045,
+                width: stroke.width,
             };
-            self.add_annotation(stroke.page_index, &kind);
+            self.commit_annotation(stroke.page_index, kind);
             if let Some(win) = self.window.as_ref() {
                 win.request_redraw();
             }
             return;
         }
+
+        // Commit Highlight selection (reading-order per-line quads or scanned PDF fallback strip).
+        if let Some(drag) = self.reader.as_mut().and_then(|r| r.active_highlight.take()) {
+            let built = if let (Some(a), Some(b), Some(layer)) = (
+                drag.anchor_char,
+                drag.current_char,
+                self.reader
+                    .as_ref()
+                    .and_then(|r| r.cache.text_layer(drag.page_index)),
+            ) {
+                let (rects, text) = layer.selection_between(a, b);
+                AnnotationKind::highlight_multi(rects, drag.color, text)
+            } else {
+                let rect = NormalizedRect {
+                    x0: drag.start_uv[0].min(drag.curr_uv[0]),
+                    y0: drag.start_uv[1].min(drag.curr_uv[1]),
+                    x1: drag.start_uv[0].max(drag.curr_uv[0]),
+                    y1: drag.start_uv[1].max(drag.curr_uv[1]),
+                };
+                (rect.x1 - rect.x0 > 0.004 && rect.y1 - rect.y0 > 0.004)
+                    .then(|| AnnotationKind::highlight_multi(vec![rect], drag.color, String::new()))
+                    .flatten()
+            };
+            if let Some(kind) = built {
+                self.commit_annotation(drag.page_index, kind);
+            } else if let Some(reader) = self.reader.as_mut() {
+                reader.mark_overlay_dirty(drag.page_index);
+            }
+            if let Some(win) = self.window.as_ref() {
+                win.request_redraw();
+            }
+            return;
+        }
+
+        // Commit drag-swipe Eraser batch as a single atomic Undo step.
+        if let Some(reader) = self.reader.as_mut()
+            && reader.active_erase.erasing
+        {
+            reader.active_erase.erasing = false;
+            let batch = std::mem::take(&mut reader.active_erase.batch);
+            if !batch.is_empty() {
+                reader.history.push(AnnotationAction::Batch(batch));
+            }
+            if let Some(win) = self.window.as_ref() {
+                win.request_redraw();
+            }
+            return;
+        }
+
         if let Some(reader) = self.reader.as_mut()
             && let Some(turn) = reader.turn.as_mut()
             && turn.dragging
@@ -1166,7 +1582,36 @@ impl ApplicationHandler for BookApp {
                     return;
                 }
 
+                let ctrl = self.modifiers.state().control_key()
+                    || self.modifiers.state().super_key();
+                let shift = self.modifiers.state().shift_key();
+
+                // Undo / Redo shortcuts (`Ctrl+Z`, `Ctrl+Shift+Z`, `Ctrl+Y`).
+                if ctrl {
+                    match &event.logical_key {
+                        Key::Character(ch) if ch.eq_ignore_ascii_case("z") && shift => {
+                            self.redo_annotation();
+                            return;
+                        }
+                        Key::Character(ch) if ch.eq_ignore_ascii_case("z") => {
+                            self.undo_annotation();
+                            return;
+                        }
+                        Key::Character(ch) if ch.eq_ignore_ascii_case("y") => {
+                            self.redo_annotation();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+
                 match event.logical_key {
+                    Key::Named(NamedKey::F1) => {
+                        self.hud.visible = !self.hud.visible;
+                        if let Some(win) = self.window.as_ref() {
+                            win.request_redraw();
+                        }
+                    }
                     Key::Named(NamedKey::ArrowRight | NamedKey::PageDown | NamedKey::Space) => {
                         if let Some(reader) = self.reader.as_mut()
                             && reader.start_turn_forward()
@@ -1210,7 +1655,16 @@ impl ApplicationHandler for BookApp {
                         }
                     }
                     Key::Named(NamedKey::Escape) => {
-                        if self.hud.close_panel() {
+                        if self.cancel_active_drag() {
+                            if let Some(win) = self.window.as_ref() {
+                                win.request_redraw();
+                            }
+                        } else if self.hud.tool_mode != ToolMode::Read {
+                            self.hud.tool_mode = ToolMode::Read;
+                            if let Some(win) = self.window.as_ref() {
+                                win.request_redraw();
+                            }
+                        } else if self.hud.close_panel() {
                             if let Some(win) = self.window.as_ref() {
                                 win.request_redraw();
                             }
@@ -1269,8 +1723,31 @@ impl ApplicationHandler for BookApp {
                             win.request_redraw();
                         }
                     }
+                    Key::Character(ref ch) if ch.eq_ignore_ascii_case("v") => {
+                        self.hud.tool_mode = ToolMode::Read;
+                        if let Some(reader) = self.reader.as_mut()
+                            && let Some(h) = reader.hover_hit.take()
+                        {
+                            reader.mark_overlay_dirty(h.page_index);
+                        }
+                        if let Some(win) = self.window.as_ref() {
+                            win.request_redraw();
+                        }
+                    }
                     Key::Character(ref ch) if ch.eq_ignore_ascii_case("h") => {
-                        self.hud.visible = !self.hud.visible;
+                        self.hud.tool_mode = ToolMode::Highlight;
+                        if let Some(win) = self.window.as_ref() {
+                            win.request_redraw();
+                        }
+                    }
+                    Key::Character(ref ch) if ch.eq_ignore_ascii_case("p") => {
+                        self.hud.tool_mode = ToolMode::Pen;
+                        if let Some(win) = self.window.as_ref() {
+                            win.request_redraw();
+                        }
+                    }
+                    Key::Character(ref ch) if ch.eq_ignore_ascii_case("e") => {
+                        self.hud.tool_mode = ToolMode::Eraser;
                         if let Some(win) = self.window.as_ref() {
                             win.request_redraw();
                         }
@@ -1300,6 +1777,7 @@ impl ApplicationHandler for BookApp {
 
                 self.poll_zoom_debounce(now);
                 let _uploaded = self.sync_ready_pages();
+                self.flush_dirty_overlays();
                 self.camera.tick(dt);
 
                 let mut committed = false;
@@ -1337,6 +1815,8 @@ impl ApplicationHandler for BookApp {
                             toc,
                             bookmarks,
                             annotations,
+                            can_undo,
+                            can_redo,
                         ) = match self.reader.as_ref() {
                             Some(r) => (
                                 r.doc_title().to_string(),
@@ -1348,6 +1828,8 @@ impl ApplicationHandler for BookApp {
                                 r.cache.metadata().toc.clone(),
                                 r.bookmarks.clone(),
                                 r.annotations.clone(),
+                                r.history.can_undo(),
+                                r.history.can_redo(),
                             ),
                             None => (
                                 "No PDF Open".to_string(),
@@ -1359,6 +1841,8 @@ impl ApplicationHandler for BookApp {
                                 Vec::new(),
                                 Vec::new(),
                                 Vec::new(),
+                                false,
+                                false,
                             ),
                         };
                         let prev_target_zoom = self.camera.target_zoom;
@@ -1377,6 +1861,8 @@ impl ApplicationHandler for BookApp {
                                 &toc,
                                 &bookmarks,
                                 &annotations,
+                                can_undo,
+                                can_redo,
                             );
                         });
                         if (self.camera.target_zoom - prev_target_zoom).abs() > 0.001 {
@@ -1393,6 +1879,7 @@ impl ApplicationHandler for BookApp {
 
                 if !hud_actions.is_empty() {
                     self.handle_hud_actions(hud_actions);
+                    self.flush_dirty_overlays();
                 }
 
                 let settings = self.settings;

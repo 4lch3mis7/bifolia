@@ -10,6 +10,7 @@ pub enum ToolMode {
     Read,
     Highlight,
     Pen,
+    Eraser,
 }
 
 /// Curated annotation ink colors.
@@ -18,6 +19,13 @@ pub const INK_PALETTE: [(&str, [u8; 4]); 4] = [
     ("Mint", [112, 224, 154, 145]),
     ("Sky", [110, 186, 255, 145]),
     ("Coral", [255, 132, 132, 145]),
+];
+
+/// Available pen stroke widths in normalized UV height units.
+pub const PEN_WIDTHS: [(&str, f32); 3] = [
+    ("Fine", 0.0028),
+    ("Med", 0.0048),
+    ("Bold", 0.0080),
 ];
 
 /// Active collapsible drawer in the floating HUD.
@@ -48,6 +56,8 @@ pub enum HudAction {
         id: i64,
         page_index: usize,
     },
+    Undo,
+    Redo,
     ExportJson,
     ExportMarkdown,
     ImportJson,
@@ -62,6 +72,7 @@ pub struct HudState {
     pub active_panel: Option<HudPanel>,
     pub tool_mode: ToolMode,
     pub ink_index: usize,
+    pub pen_width_index: usize,
     pub search_query: String,
     pub new_bookmark_label: String,
     pub new_bookmark_note: String,
@@ -74,6 +85,7 @@ impl Default for HudState {
             active_panel: None,
             tool_mode: ToolMode::Read,
             ink_index: 0,
+            pen_width_index: 1,
             search_query: String::new(),
             new_bookmark_label: String::new(),
             new_bookmark_note: String::new(),
@@ -87,6 +99,13 @@ impl HudState {
             .get(self.ink_index)
             .map(|(_, c)| *c)
             .unwrap_or(INK_PALETTE[0].1)
+    }
+
+    pub fn pen_width(&self) -> f32 {
+        PEN_WIDTHS
+            .get(self.pen_width_index)
+            .map(|(_, w)| *w)
+            .unwrap_or(PEN_WIDTHS[1].1)
     }
 
     pub fn toggle_panel(&mut self, panel: HudPanel) {
@@ -184,6 +203,8 @@ pub fn build_hud(
     toc: &[TocEntry],
     bookmarks: &[Bookmark],
     annotations: &[AnnotationRecord],
+    can_undo: bool,
+    can_redo: bool,
 ) -> Vec<HudAction> {
     let mut actions = Vec::new();
     let ctx = ui.ctx();
@@ -335,70 +356,138 @@ pub fn build_hud(
             });
         });
 
-    // 4. Bottom-center slim page scrubber + compact tool pill (16px breathing room from edge).
+    // 4. Bottom-center slim page scrubber + tools (Hand/Highlight/Pen/Eraser) + Undo/Redo.
     egui::Area::new(egui::Id::unique("hud_bottom_center"))
         .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -16.0))
         .show(ctx, |ui| {
             glass_pill_frame().show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-
-                    if ui.button("‹").on_hover_text("Previous spread (←)").clicked() {
-                        actions.push(HudAction::PrevPage);
+                ui.vertical_centered(|ui| {
+                    // Contextual ink color & pen width strip when Highlight or Pen is active.
+                    if matches!(hud.tool_mode, ToolMode::Highlight | ToolMode::Pen) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            let ink_text = Color32::from_rgb(0x1A, 0x17, 0x14);
+                            for (i, (name, rgba)) in INK_PALETTE.iter().enumerate() {
+                                let swatch = Color32::from_rgb(rgba[0], rgba[1], rgba[2]);
+                                let selected = hud.ink_index == i;
+                                let border = if selected {
+                                    Stroke::new(1.5, Color32::from_rgb(255, 248, 232))
+                                } else {
+                                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 0, 0, 90))
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(*name).color(ink_text).strong().small(),
+                                        )
+                                        .fill(swatch)
+                                        .stroke(border)
+                                        .corner_radius(CornerRadius::same(7)),
+                                    )
+                                    .clicked()
+                                {
+                                    hud.ink_index = i;
+                                }
+                            }
+                            if hud.tool_mode == ToolMode::Pen {
+                                ui.separator();
+                                for (i, (label, _)) in PEN_WIDTHS.iter().enumerate() {
+                                    if ui
+                                        .selectable_label(hud.pen_width_index == i, *label)
+                                        .clicked()
+                                    {
+                                        hud.pen_width_index = i;
+                                    }
+                                }
+                            }
+                        });
+                        ui.add_space(3.0);
                     }
 
-                    if page_count > 1 {
-                        let mut page_num = current_page.unwrap_or(0) + 1;
-                        let slider = egui::Slider::new(&mut page_num, 1..=page_count)
-                            .show_value(false)
-                            .trailing_fill(true);
-                        let resp = ui.add_sized([150.0, 18.0], slider);
-                        if resp.changed() {
-                            actions.push(HudAction::JumpToPage(page_num.saturating_sub(1)));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+
+                        if ui.button("‹").on_hover_text("Previous spread (←)").clicked() {
+                            actions.push(HudAction::PrevPage);
                         }
-                        ui.label(
-                            RichText::new(format!("{page_num}/{page_count}"))
-                                .font(FontId::proportional(11.5))
-                                .color(Color32::from_rgba_unmultiplied(234, 222, 200, 225)),
-                        );
-                    }
 
-                    if ui.button("›").on_hover_text("Next spread (→)").clicked() {
-                        actions.push(HudAction::NextPage);
-                    }
+                        if page_count > 1 {
+                            let mut page_num = current_page.unwrap_or(0) + 1;
+                            let slider = egui::Slider::new(&mut page_num, 1..=page_count)
+                                .show_value(false)
+                                .trailing_fill(true);
+                            let resp = ui.add_sized([120.0, 18.0], slider);
+                            if resp.changed() {
+                                actions.push(HudAction::JumpToPage(page_num.saturating_sub(1)));
+                            }
+                            ui.label(
+                                RichText::new(format!("{page_num}/{page_count}"))
+                                    .font(FontId::proportional(11.5))
+                                    .color(Color32::from_rgba_unmultiplied(234, 222, 200, 225)),
+                            );
+                        }
 
-                    ui.separator();
+                        if ui.button("›").on_hover_text("Next spread (→)").clicked() {
+                            actions.push(HudAction::NextPage);
+                        }
 
-                    if ui
-                        .selectable_label(hud.tool_mode == ToolMode::Read, "Hand")
-                        .on_hover_text("Read & drag page edges to turn")
-                        .clicked()
-                    {
-                        hud.tool_mode = ToolMode::Read;
-                    }
-                    if ui
-                        .selectable_label(hud.tool_mode == ToolMode::Highlight, "Highlight")
-                        .on_hover_text("Click PDF text boxes to highlight")
-                        .clicked()
-                    {
-                        hud.tool_mode = ToolMode::Highlight;
-                    }
-                    if ui
-                        .selectable_label(hud.tool_mode == ToolMode::Pen, "Pen")
-                        .on_hover_text("Draw freehand strokes directly on pages")
-                        .clicked()
-                    {
-                        hud.tool_mode = ToolMode::Pen;
-                    }
+                        ui.separator();
 
-                    ui.separator();
-                    if ui
-                        .button(format!("{:.0}%", camera.target_zoom * 100.0))
-                        .on_hover_text("Reset zoom, pan & tilt (0)")
-                        .clicked()
-                    {
-                        actions.push(HudAction::ResetZoom);
-                    }
+                        if ui
+                            .selectable_label(hud.tool_mode == ToolMode::Read, "Hand")
+                            .on_hover_text("Hand / Read (V) · drag edges to turn pages")
+                            .clicked()
+                        {
+                            hud.tool_mode = ToolMode::Read;
+                        }
+                        if ui
+                            .selectable_label(hud.tool_mode == ToolMode::Highlight, "Highlight")
+                            .on_hover_text("Highlight (H) · drag text in reading order")
+                            .clicked()
+                        {
+                            hud.tool_mode = ToolMode::Highlight;
+                        }
+                        if ui
+                            .selectable_label(hud.tool_mode == ToolMode::Pen, "Pen")
+                            .on_hover_text("Pen (P) · smooth freehand ink")
+                            .clicked()
+                        {
+                            hud.tool_mode = ToolMode::Pen;
+                        }
+                        if ui
+                            .selectable_label(hud.tool_mode == ToolMode::Eraser, "Eraser")
+                            .on_hover_text("Eraser (E) · click or drag-swipe to erase")
+                            .clicked()
+                        {
+                            hud.tool_mode = ToolMode::Eraser;
+                        }
+
+                        ui.separator();
+
+                        if ui
+                            .add_enabled(can_undo, egui::Button::new("Undo"))
+                            .on_hover_text("Undo (Ctrl+Z)")
+                            .clicked()
+                        {
+                            actions.push(HudAction::Undo);
+                        }
+                        if ui
+                            .add_enabled(can_redo, egui::Button::new("Redo"))
+                            .on_hover_text("Redo (Ctrl+Shift+Z / Ctrl+Y)")
+                            .clicked()
+                        {
+                            actions.push(HudAction::Redo);
+                        }
+
+                        ui.separator();
+                        if ui
+                            .button(format!("{:.0}%", camera.target_zoom * 100.0))
+                            .on_hover_text("Reset zoom, pan & tilt (0)")
+                            .clicked()
+                        {
+                            actions.push(HudAction::ResetZoom);
+                        }
+                    });
                 });
             });
         });
@@ -842,12 +931,13 @@ fn draw_view_panel(ui: &mut egui::Ui, camera: &mut CameraState) {
     ui.label(RichText::new("Shortcuts").strong());
     ui.small("← / → / Space : Turn page");
     ui.small("↑ / ↓ : Adjust camera tilt");
-    ui.small("Edge drag (Hand) : Curl page");
-    ui.small("Highlight / Pen : Mark or draw");
+    ui.small("V / H / P / E : Hand, Highlight, Pen, Eraser");
+    ui.small("Ctrl+Z / Ctrl+Shift+Z : Undo / Redo");
+    ui.small("Esc : Hand mode / cancel drag / close");
     ui.small("Wheel / + / - / 0 : Zoom & reset");
     ui.small("Right/Middle drag : Pan");
     ui.small("B : Quick bookmark");
     ui.small("F / hold Q : Pin & peek");
     ui.small("L / [ / ] : Lamp preset & angle");
-    ui.small("T : Paper stock · H : Hide HUD");
+    ui.small("T : Paper stock · F1 : Toggle HUD");
 }

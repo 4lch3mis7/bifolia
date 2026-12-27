@@ -3,10 +3,14 @@ use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use image::RgbaImage;
-use pdfium_render::prelude::{PdfBookmark, PdfDocument as PdfiumDocument, PdfRenderConfig, Pdfium};
+use pdfium_render::prelude::{
+    PdfBookmark, PdfDocument as PdfiumDocument, PdfPageRenderRotation, PdfRenderConfig, Pdfium,
+};
 use sha2::{Digest, Sha256};
 
-use crate::document::{Document, NormalizedRect, PageSize, TextBox, TocEntry};
+use crate::document::{
+    CharBox, Document, NormalizedRect, PageSize, PageTextLayer, TextBox, TocEntry,
+};
 use crate::error::{CoreError, Result};
 
 /// Compute the lowercase hex SHA-256 fingerprint of a local file.
@@ -217,6 +221,60 @@ impl Document for PdfDocument<'_> {
         Ok(boxes)
     }
 
+    fn extract_text_layer(&self, index: usize) -> Result<PageTextLayer> {
+        let count = self.page_count();
+        let page_idx = i32::try_from(index).map_err(|_| CoreError::PageOutOfRange {
+            index,
+            page_count: count,
+        })?;
+        let page = self
+            .doc
+            .pages()
+            .get(page_idx)
+            .map_err(|_| CoreError::PageOutOfRange {
+                index,
+                page_count: count,
+            })?;
+
+        let page_w = page.width().value.max(1.0);
+        let page_h = page.height().value.max(1.0);
+        let rotation = page.rotation().unwrap_or(PdfPageRenderRotation::None);
+        let text = page.text().map_err(|err| CoreError::ExtractText {
+            index,
+            detail: err.to_string(),
+        })?;
+
+        let mut chars = Vec::new();
+        for ch_obj in text.chars().iter() {
+            let Some(ch) = ch_obj.unicode_char() else {
+                continue;
+            };
+            let bounds = ch_obj
+                .loose_bounds()
+                .or_else(|_| ch_obj.tight_bounds());
+            let Ok(b) = bounds else {
+                continue;
+            };
+            // PDFium coordinates have bottom-left origin; flip to top-left then apply page rotation.
+            let x0 = (b.left().value / page_w).clamp(0.0, 1.0);
+            let x1 = (b.right().value / page_w).clamp(0.0, 1.0);
+            let y0 = (1.0 - b.top().value / page_h).clamp(0.0, 1.0);
+            let y1 = (1.0 - b.bottom().value / page_h).clamp(0.0, 1.0);
+            let raw_rect = NormalizedRect {
+                x0: x0.min(x1),
+                y0: y0.min(y1),
+                x1: x0.max(x1),
+                y1: y0.max(y1),
+            };
+            chars.push(CharBox {
+                ch,
+                rect: rotate_rect_for_page(raw_rect, rotation),
+            });
+        }
+
+        Ok(PageTextLayer::from_chars(chars))
+    }
+
     fn toc(&self) -> Vec<TocEntry> {
         self.toc.clone()
     }
@@ -259,6 +317,25 @@ fn bookmark_to_toc(bookmark: &PdfBookmark<'_>) -> TocEntry {
         title,
         page_index,
         children,
+    }
+}
+
+fn rotate_rect_for_page(r: NormalizedRect, rotation: PdfPageRenderRotation) -> NormalizedRect {
+    let rotate_pt = |x: f32, y: f32| -> (f32, f32) {
+        match rotation {
+            PdfPageRenderRotation::None => (x, y),
+            PdfPageRenderRotation::Degrees90 => (1.0 - y, x),
+            PdfPageRenderRotation::Degrees180 => (1.0 - x, 1.0 - y),
+            PdfPageRenderRotation::Degrees270 => (y, 1.0 - x),
+        }
+    };
+    let (ax, ay) = rotate_pt(r.x0, r.y0);
+    let (bx, by) = rotate_pt(r.x1, r.y1);
+    NormalizedRect {
+        x0: ax.min(bx).clamp(0.0, 1.0),
+        y0: ay.min(by).clamp(0.0, 1.0),
+        x1: ax.max(bx).clamp(0.0, 1.0),
+        y1: ay.max(by).clamp(0.0, 1.0),
     }
 }
 

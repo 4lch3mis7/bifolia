@@ -35,6 +35,14 @@ var front_tex: texture_2d<f32>;
 var back_tex: texture_2d<f32>;
 @group(1) @binding(3)
 var page_sampler: sampler;
+@group(1) @binding(4)
+var front_hl_tex: texture_2d<f32>;
+@group(1) @binding(5)
+var back_hl_tex: texture_2d<f32>;
+@group(1) @binding(6)
+var front_ink_tex: texture_2d<f32>;
+@group(1) @binding(7)
+var back_ink_tex: texture_2d<f32>;
 
 struct VertexInput {
     @location(0) uv: vec2<f32>,
@@ -179,14 +187,19 @@ fn fs_main(
     @builtin(front_facing) is_front: bool,
 ) -> @location(0) vec4<f32> {
     // Subtle negative LOD bias (-0.45) + 16x anisotropy keeps small body text razor-sharp at 100% zoom.
-    let front_sample = textureSampleBias(front_tex, page_sampler, in.uv, -0.45).rgb;
     let back_uv = vec2<f32>(1.0 - in.uv.x, in.uv.y);
+    let front_sample = textureSampleBias(front_tex, page_sampler, in.uv, -0.45).rgb;
     let back_sample = textureSampleBias(back_tex, page_sampler, back_uv, -0.45).rgb;
+    let front_hl = textureSample(front_hl_tex, page_sampler, in.uv).rgb;
+    let back_hl = textureSample(back_hl_tex, page_sampler, back_uv).rgb;
+    let front_ink = textureSample(front_ink_tex, page_sampler, in.uv);
+    let back_ink = textureSample(back_ink_tex, page_sampler, back_uv);
 
     // Treat the PDF texture as ink transmittance over physically shaded warm paper stock.
-    // `front_tex` / `back_tex` are sRGB textures, so sampled RGB is already linear.
     let raw_pdf = clamp(select(back_sample, front_sample, is_front), vec3<f32>(0.0), vec3<f32>(1.0));
     let pdf_ink = pow(raw_pdf, vec3<f32>(1.15));
+    let hl_sample = select(back_hl, front_hl, is_front);
+    let ink_sample = select(back_ink, front_ink, is_front);
 
     let geom_n = normalize(in.normal);
     var n = select(-geom_n, geom_n, is_front);
@@ -204,8 +217,10 @@ fn fs_main(
     let edge_v = smoothstep(0.0, 0.025, in.uv.y) * smoothstep(1.0, 0.975, in.uv.y);
     let edge_shade = mix(0.92, 1.0, edge_u * edge_v);
 
-    // Physically multiply ink transmittance over warm base paper albedo.
-    let albedo = page.paper_tint.rgb * paper_fiber_grain * edge_shade * pdf_ink;
+    // Multiply highlights before paper lighting (keeps black PDF text 100% crisp),
+    // then alpha-over opaque freehand pen ink.
+    var albedo = page.paper_tint.rgb * paper_fiber_grain * edge_shade * pdf_ink * hl_sample;
+    albedo = mix(albedo, ink_sample.rgb, ink_sample.a);
 
     // Grounded spine-gutter ambient occlusion combined with curved surface normals.
     let gutter_ao = mix(0.28, 1.0, smoothstep(0.0, 0.20, in.uv.x));

@@ -248,6 +248,27 @@ impl ReaderStore {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// Insert an annotation preserving its exact ID (used by Undo/Redo).
+    pub fn insert_annotation_with_id(&self, record: &AnnotationRecord) -> Result<()> {
+        let payload =
+            serde_json::to_string(&record.kind).map_err(|e| CoreError::Storage(e.to_string()))?;
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO annotations (id, sha256, page_index, kind, payload_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    record.id,
+                    record.sha256,
+                    record.page_index as i64,
+                    record.kind.kind_name(),
+                    payload,
+                    record.created_at
+                ],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
     /// Delete an annotation by its row ID.
     pub fn remove_annotation(&self, id: i64) -> Result<()> {
         self.conn

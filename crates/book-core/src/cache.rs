@@ -8,7 +8,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use image::RgbaImage;
 use lru::LruCache;
 
-use crate::document::{Document, PageSize, SpreadLayout, TextBox, TocEntry};
+use crate::document::{Document, PageSize, PageTextLayer, SpreadLayout, TocEntry};
 use crate::error::{CoreError, Result};
 use crate::pdf::{PdfDocument, load_pdfium};
 
@@ -133,9 +133,9 @@ enum WorkerCommand {
 
 enum WorkerEvent {
     Page(RenderedPage),
-    TextBoxes {
+    TextLayer {
         index: usize,
-        result: Result<Vec<TextBox>>,
+        result: Result<PageTextLayer>,
     },
 }
 
@@ -157,7 +157,7 @@ pub struct PageCache {
     lru: LruCache<PageKey, (Arc<RgbaImage>, MipChain)>,
     in_flight: HashSet<PageKey>,
     ready_queue: VecDeque<(PageKey, Arc<RgbaImage>, MipChain)>,
-    text_boxes: HashMap<usize, Vec<TextBox>>,
+    text_layers: HashMap<usize, PageTextLayer>,
     text_in_flight: HashSet<usize>,
     generation: u64,
     cmd_tx: Sender<WorkerCommand>,
@@ -228,7 +228,7 @@ impl PageCache {
             lru: LruCache::new(cap),
             in_flight: HashSet::new(),
             ready_queue: VecDeque::new(),
-            text_boxes: HashMap::new(),
+            text_layers: HashMap::new(),
             text_in_flight: HashSet::new(),
             generation: 0,
             cmd_tx,
@@ -358,10 +358,10 @@ impl PageCache {
         }
     }
 
-    /// Request PDFium text boxes for `index` on the background thread (idempotent).
-    pub fn request_text_boxes(&mut self, index: usize) {
+    /// Request PDFium reading-order char/word text layer for `index` on the background thread.
+    pub fn request_text_layer(&mut self, index: usize) {
         if index >= self.metadata.page_count
-            || self.text_boxes.contains_key(&index)
+            || self.text_layers.contains_key(&index)
             || self.text_in_flight.contains(&index)
         {
             return;
@@ -371,9 +371,9 @@ impl PageCache {
         }
     }
 
-    /// Return cached text boxes for `index`, if extraction has completed.
-    pub fn text_boxes(&self, index: usize) -> Option<&[TextBox]> {
-        self.text_boxes.get(&index).map(Vec::as_slice)
+    /// Return the cached reading-order text layer for `index`, if extraction completed.
+    pub fn text_layer(&self, index: usize) -> Option<&PageTextLayer> {
+        self.text_layers.get(&index)
     }
 
     /// Non-blockingly drain finished worker events, discarding obsolete generations,
@@ -397,14 +397,14 @@ impl PageCache {
                         }
                     }
                 }
-                WorkerEvent::TextBoxes { index, result } => {
+                WorkerEvent::TextLayer { index, result } => {
                     self.text_in_flight.remove(&index);
                     match result {
-                        Ok(boxes) => {
-                            self.text_boxes.insert(index, boxes);
+                        Ok(layer) => {
+                            self.text_layers.insert(index, layer);
                         }
                         Err(err) => {
-                            log::warn!("failed to extract text boxes for page {index}: {err}");
+                            log::warn!("failed to extract text layer for page {index}: {err}");
                         }
                     }
                 }
@@ -472,9 +472,9 @@ fn worker_loop(doc: &dyn Document, cmd_rx: &Receiver<WorkerCommand>, res_tx: &Se
                 break;
             }
         } else if let Some(index) = pending_texts.pop_front() {
-            let result = doc.extract_text_boxes(index);
+            let result = doc.extract_text_layer(index);
             if res_tx
-                .send(WorkerEvent::TextBoxes { index, result })
+                .send(WorkerEvent::TextLayer { index, result })
                 .is_err()
             {
                 break;
