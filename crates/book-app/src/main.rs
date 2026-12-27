@@ -3,6 +3,7 @@ mod mesh;
 mod raycast;
 mod renderer;
 mod settings;
+mod textures;
 
 use std::collections::HashMap;
 use std::path::PathBuf;

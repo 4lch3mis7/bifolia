@@ -37,14 +37,14 @@ impl LampPreset {
         }
     }
 
-    /// `(light_color, ambient_color)` HDR linear RGB triples calibrated for PBR + ACES.
+    /// `(light_color, ambient_color)` HDR linear RGB triples calibrated for warm paper & ACES.
     pub fn colors(self) -> ([f32; 3], [f32; 3]) {
         match self {
             // ~3200K warm tungsten key + soft cool-blue skylight fill
-            Self::WarmDesk => ([2.75, 2.28, 1.72], [0.38, 0.45, 0.58]),
-            Self::Daylight => ([2.65, 2.62, 2.55], [0.48, 0.54, 0.62]),
-            Self::CoolStudy => ([2.20, 2.46, 2.85], [0.34, 0.42, 0.56]),
-            Self::CandleNight => ([2.55, 1.78, 1.05], [0.22, 0.25, 0.34]),
+            Self::WarmDesk => ([2.85, 2.34, 1.78], [0.24, 0.28, 0.36]),
+            Self::Daylight => ([2.75, 2.70, 2.60], [0.34, 0.38, 0.44]),
+            Self::CoolStudy => ([2.25, 2.52, 2.95], [0.22, 0.28, 0.38]),
+            Self::CandleNight => ([2.65, 1.82, 1.05], [0.14, 0.16, 0.22]),
         }
     }
 }
@@ -86,12 +86,13 @@ impl PaperTone {
         }
     }
 
+    /// Linear-space paper base albedo (NaturalCream matches `#E6D3B3` in linear RGB).
     pub fn tint_rgb(self) -> [f32; 3] {
         match self {
-            Self::CrispWhite => [1.00, 1.00, 1.00],
-            Self::NaturalCream => [0.99, 0.96, 0.90],
-            Self::WarmSepia => [0.95, 0.87, 0.73],
-            Self::SoftMatte => [0.90, 0.91, 0.88],
+            Self::CrispWhite => [0.92, 0.90, 0.86],
+            Self::NaturalCream => [0.797, 0.658, 0.459], // #E6D3B3 linear
+            Self::WarmSepia => [0.74, 0.56, 0.36],
+            Self::SoftMatte => [0.68, 0.67, 0.61],
         }
     }
 }
@@ -164,7 +165,8 @@ impl CameraState {
     pub const MAX_ZOOM: f32 = 3.2;
     pub const MIN_TILT_DEG: f32 = 0.0;
     pub const MAX_TILT_DEG: f32 = 55.0;
-    pub const DEFAULT_TILT_DEG: f32 = 16.0;
+    pub const DEFAULT_TILT_DEG: f32 = 14.0;
+    pub const FOV_DEG: f32 = 30.0;
 
     pub fn adjust_zoom(&mut self, factor: f32) {
         self.target_zoom = (self.target_zoom * factor).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
@@ -224,10 +226,11 @@ impl CameraState {
             || (self.tilt_deg - before_t).abs() > 0.01
     }
 
-    /// Compute `(camera_pos, look_target)` for the current zoom, tilt, and pan.
+    /// Compute `(camera_pos, look_target)` for the telephoto `30°` FOV (~88% viewport height fill).
     pub fn view_vectors(&self) -> (Vec3, Vec3) {
-        let base_target = Vec3::new(0.0, 0.06, 0.02);
-        let distance = 3.18 / self.zoom.max(0.5);
+        let base_target = Vec3::new(0.0, 0.05, 0.02);
+        // At 30° vertical FOV, distance 3.82 frames the ~1.73-tall hardcover spread at ~88% height.
+        let distance = 3.82 / self.zoom.max(0.5);
         let tilt = self
             .tilt_deg
             .clamp(Self::MIN_TILT_DEG, Self::MAX_TILT_DEG)

@@ -1,5 +1,6 @@
-// Cook-Torrance PBR solid scene shader with procedural walnut wood, woven cover,
-// striated page stack edges, silk ribbon, and 3x3 PCF soft shadows.
+// Cook-Torrance PBR solid scene shader with CPU-generated seamless 1024x1024
+// horizontal dark walnut textures, woven cover, striated page edges, silk ribbon,
+// and 3x3 PCF soft shadows.
 
 struct SceneUniform {
     view_proj: mat4x4<f32>,
@@ -17,6 +18,15 @@ var<uniform> scene: SceneUniform;
 var shadow_map: texture_depth_2d;
 @group(0) @binding(2)
 var shadow_sampler: sampler_comparison;
+
+@group(1) @binding(0)
+var walnut_albedo_tex: texture_2d<f32>;
+@group(1) @binding(1)
+var walnut_normal_tex: texture_2d<f32>;
+@group(1) @binding(2)
+var walnut_roughness_tex: texture_2d<f32>;
+@group(1) @binding(3)
+var walnut_sampler: sampler;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -75,44 +85,6 @@ fn fbm(p_in: vec2<f32>) -> f32 {
     return val;
 }
 
-// Walnut wood grain oriented along the X-axis with domain-warped fBM + plank seams.
-fn walnut_sample(xz: vec2<f32>) -> vec3<f32> {
-    let plank_idx = floor(xz.y * 0.72 + 20.0);
-    let plank_hash = hash21(vec2<f32>(plank_idx, 13.7));
-
-    // Domain warp stretched along X for realistic walnut grain bands.
-    let warp_coord = vec2<f32>(xz.x * 0.55 + plank_hash * 11.0, xz.y * 2.8);
-    let warp = fbm(warp_coord) * 2.2 + fbm(warp_coord * 3.1) * 0.45;
-    let rings = sin((xz.y * 7.5 + warp * 3.2 + plank_hash * 6.28)) * 0.5 + 0.5;
-    let fine_pores = value_noise(vec2<f32>(xz.x * 65.0, xz.y * 14.0));
-
-    let height = rings * 0.78 + fine_pores * 0.22;
-    let dark_walnut = vec3<f32>(0.045, 0.025, 0.015);
-    let rich_walnut = vec3<f32>(0.135, 0.078, 0.044);
-    var col = mix(dark_walnut, rich_walnut, pow(height, 1.15));
-
-    // Subtle plank-to-plank tone variation & crisp plank seam grooves.
-    col *= mix(0.86, 1.14, plank_hash);
-    let seam_dist = abs(fract(xz.y * 0.72 + 0.5) - 0.5);
-    let seam = smoothstep(0.0, 0.016, seam_dist);
-    col *= mix(0.45, 1.0, seam);
-
-    // Return (r, g, b) — height & seam encoded separately when needed via walnut_height.
-    return col;
-}
-
-fn walnut_height(xz: vec2<f32>) -> f32 {
-    let plank_idx = floor(xz.y * 0.72 + 20.0);
-    let plank_hash = hash21(vec2<f32>(plank_idx, 13.7));
-    let warp_coord = vec2<f32>(xz.x * 0.55 + plank_hash * 11.0, xz.y * 2.8);
-    let warp = fbm(warp_coord) * 2.2 + fbm(warp_coord * 3.1) * 0.45;
-    let rings = sin((xz.y * 7.5 + warp * 3.2 + plank_hash * 6.28)) * 0.5 + 0.5;
-    let pores = value_noise(vec2<f32>(xz.x * 65.0, xz.y * 14.0));
-    let seam_dist = abs(fract(xz.y * 0.72 + 0.5) - 0.5);
-    let seam = smoothstep(0.0, 0.016, seam_dist);
-    return (rings * 0.65 + pores * 0.35) * seam;
-}
-
 // Cook-Torrance microfacet BRDF terms.
 fn distribution_ggx(ndh: f32, roughness: f32) -> f32 {
     let a = roughness * roughness;
@@ -145,7 +117,12 @@ fn sample_shadow_pcf(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
             let offset = vec2<f32>(f32(x), f32(y)) * texel * 1.45;
-            sum += textureSampleCompare(shadow_map, shadow_sampler, clamp(uv + offset, vec2<f32>(0.0), vec2<f32>(1.0)), depth);
+            sum += textureSampleCompare(
+                shadow_map,
+                shadow_sampler,
+                clamp(uv + offset, vec2<f32>(0.0), vec2<f32>(1.0)),
+                depth,
+            );
         }
     }
     return select(1.0, sum / 9.0, in_bounds);
@@ -157,61 +134,66 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let l = normalize(scene.light_dir.xyz);
     let v = normalize(scene.camera_pos.xyz - in.world_pos);
 
-    // Must sample shadow map in uniform control flow before material branching.
+    // Sample all textures unconditionally in uniform control flow.
     let pcf_shadow = sample_shadow_pcf(in.world_pos, base_n, l);
+    // Horizontal grain: U runs left-to-right (world X), V runs top-to-bottom (world Z).
+    let desk_uv = in.world_pos.xz * vec2<f32>(0.24, 0.30);
+    let walnut_albedo = textureSample(walnut_albedo_tex, walnut_sampler, desk_uv).rgb;
+    let walnut_n_raw = textureSample(walnut_normal_tex, walnut_sampler, desk_uv).rgb * 2.0 - 1.0;
+    let walnut_rough = textureSample(walnut_roughness_tex, walnut_sampler, desk_uv).r;
 
     var n = base_n;
     var albedo = vec3<f32>(0.5);
-    var roughness = 0.5;
-    var f0 = vec3<f32>(0.04);
+    var roughness = 0.65;
+    var f0 = vec3<f32>(0.032);
     var radial_falloff = 1.0;
 
     if in.material_id < 0.5 {
-        // Walnut desk: domain-warped fBM grain + normal bump + spatially varying roughness.
-        albedo = walnut_sample(in.world_pos.xz);
-        let eps = 0.008;
-        let h0 = walnut_height(in.world_pos.xz);
-        let hx = walnut_height(in.world_pos.xz + vec2<f32>(eps, 0.0));
-        let hz = walnut_height(in.world_pos.xz + vec2<f32>(0.0, eps));
-        let bump_strength = 0.025;
-        n = normalize(vec3<f32>((h0 - hx) / eps * bump_strength, 1.0, (h0 - hz) / eps * bump_strength));
-        roughness = mix(0.45, 0.25, h0);
+        // Rich dark espresso-walnut desk with muted roughness (0.55–0.70) and zero harsh glare.
+        albedo = walnut_albedo;
+        n = normalize(vec3<f32>(walnut_n_raw.x * 0.45, 1.0, walnut_n_raw.y * 0.45));
+        roughness = clamp(walnut_rough, 0.55, 0.70);
+        f0 = vec3<f32>(0.028);
 
-        // Soft contact AO around the book footprint + smooth desk lamp radial falloff.
-        let sx = smoothstep(1.22, 1.62, abs(in.world_pos.x));
-        let sz = smoothstep(0.76, 1.12, abs(in.world_pos.z));
-        let contact_ao = mix(0.42, 1.0, max(sx, sz));
+        // Soft contact AO around the book footprint.
+        let sx = smoothstep(1.20, 1.58, abs(in.world_pos.x));
+        let sz = smoothstep(0.78, 1.12, abs(in.world_pos.z));
+        let contact_ao = mix(0.38, 1.0, max(sx, sz));
         albedo *= contact_ao;
 
-        let lamp_xz = scene.lamp_pos.xz * 0.35;
-        let d_lamp = length(in.world_pos.xz - lamp_xz);
-        radial_falloff = 1.0 - smoothstep(1.3, 5.2, d_lamp) * 0.72;
+        // Smooth radial desk-lamp pool centered over the upper-middle of the book,
+        // falling off into deep warm darkness near the viewport corners.
+        let pool_center = vec2<f32>(0.0, -0.22);
+        let d_pool = length((in.world_pos.xz - pool_center) * vec2<f32>(0.88, 1.08));
+        radial_falloff = mix(1.0, 0.14, smoothstep(0.85, 3.35, d_pool));
     } else if in.material_id < 1.5 {
-        // Woven linen/cloth hardcover with fine crosshatch bump.
+        // Woven dark cloth/linen hardcover boards.
         let wx = sin(in.world_pos.x * 260.0);
         let wz = sin(in.world_pos.z * 260.0);
         let weave = wx * wz;
-        let cloth_var = fbm(in.world_pos.xz * 12.0) * 0.04;
-        albedo = vec3<f32>(0.085, 0.058, 0.048) + vec3<f32>(weave * 0.010 + cloth_var);
+        let cloth_var = fbm(in.world_pos.xz * 12.0) * 0.03;
+        albedo = vec3<f32>(0.055, 0.036, 0.028) + vec3<f32>(weave * 0.008 + cloth_var);
         if abs(base_n.y) > 0.7 {
-            n = normalize(base_n + vec3<f32>(wx * 0.05, 0.0, wz * 0.05));
+            n = normalize(base_n + vec3<f32>(wx * 0.045, 0.0, wz * 0.045));
         }
-        roughness = 0.76;
+        roughness = 0.78;
+        f0 = vec3<f32>(0.03);
     } else if in.material_id < 2.5 {
-        // Layered page-block edges: fine striations + warm tonal variation.
+        // Layered page-block edges: warm striations + bottom contact darkening.
         let sheets = sin(in.uv.y * 460.0) * 0.5 + 0.5;
         let bundle = sin(in.uv.y * 92.0) * 0.5 + 0.5;
         let grain = value_noise(vec2<f32>(in.uv.x * 24.0, in.uv.y * 220.0)) * 0.06;
-        let edge_shade = mix(0.70, 0.96, sheets * 0.72 + bundle * 0.28) - grain;
-        let bottom_ao = mix(0.82, 1.0, smoothstep(0.0, 0.04, in.uv.y));
-        albedo = vec3<f32>(0.85, 0.79, 0.69) * edge_shade * bottom_ao;
+        let edge_shade = mix(0.68, 0.96, sheets * 0.72 + bundle * 0.28) - grain;
+        let bottom_ao = mix(0.76, 1.0, smoothstep(0.0, 0.04, in.uv.y));
+        albedo = vec3<f32>(0.72, 0.59, 0.42) * edge_shade * bottom_ao;
         roughness = 0.90;
+        f0 = vec3<f32>(0.025);
     } else {
-        // Burgundy silk bookmark ribbon.
+        // Deep burgundy silk bookmark ribbon.
         let weave = sin(in.uv.x * 75.0) * sin(in.uv.y * 240.0);
-        albedo = vec3<f32>(0.38, 0.055, 0.065) + vec3<f32>(weave * 0.015);
-        roughness = 0.38;
-        f0 = vec3<f32>(0.06);
+        albedo = vec3<f32>(0.34, 0.042, 0.052) + vec3<f32>(weave * 0.012);
+        roughness = 0.42;
+        f0 = vec3<f32>(0.05);
     }
 
     let h = normalize(l + v);
@@ -220,7 +202,6 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let ndh = max(dot(n, h), 0.0);
     let hdv = max(dot(h, v), 0.0);
 
-    // Cook-Torrance specular + Lambertian energy-conserving diffuse.
     let d = distribution_ggx(ndh, roughness);
     let g = geometry_schlick_ggx(ndl, roughness) * geometry_schlick_ggx(ndv, roughness);
     let f = fresnel_schlick(hdv, f0);
@@ -230,11 +211,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     let direct = (diffuse + spec) * scene.light_color.rgb * ndl * pcf_shadow * radial_falloff;
 
-    // Cool hemisphere skylight fill + subtle warm bounce so shadowed zones remain legible.
     let hemi = n.y * 0.5 + 0.5;
-    let sky_cool = scene.ambient_color.rgb * vec3<f32>(0.85, 0.98, 1.20);
-    let ground_warm = scene.ambient_color.rgb * vec3<f32>(1.15, 0.92, 0.78);
-    let ambient = mix(ground_warm, sky_cool, hemi) * albedo * mix(0.45, 1.0, radial_falloff);
+    let sky_cool = scene.ambient_color.rgb * vec3<f32>(0.85, 0.98, 1.18);
+    let ground_warm = scene.ambient_color.rgb * vec3<f32>(1.12, 0.92, 0.78);
+    let ambient = mix(ground_warm, sky_cool, hemi) * albedo * mix(0.28, 1.0, radial_falloff);
 
     return vec4<f32>(ambient + direct, 1.0);
 }

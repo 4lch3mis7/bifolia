@@ -45,7 +45,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Gentle studio vignette framing the desk.
     let centered = in.uv - vec2<f32>(0.5, 0.5);
     let dist = dot(centered, centered);
-    let vignette = 1.0 - smoothstep(0.16, 0.62, dist) * post.params.y;
+    let vignette = 1.0 - smoothstep(0.14, 0.56, dist) * post.params.y;
 
     var mapped = aces_filmic(hdr * vignette);
 

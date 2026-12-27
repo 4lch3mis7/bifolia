@@ -180,7 +180,11 @@ fn fs_main(
     let back_uv = vec2<f32>(1.0 - in.uv.x, in.uv.y);
     let back_sample = textureSample(back_tex, page_sampler, back_uv).rgb;
 
-    var albedo = select(back_sample, front_sample, is_front);
+    // Treat the PDF texture as ink transmittance over physically shaded warm paper stock.
+    // `front_tex` / `back_tex` are sRGB textures, so sampled RGB is already linear.
+    let raw_pdf = clamp(select(back_sample, front_sample, is_front), vec3<f32>(0.0), vec3<f32>(1.0));
+    let pdf_ink = pow(raw_pdf, vec3<f32>(1.15));
+
     let geom_n = normalize(in.normal);
     var n = select(-geom_n, geom_n, is_front);
 
@@ -189,18 +193,19 @@ fn fs_main(
     let f0_n = value_noise(fiber_coord);
     let fx_n = value_noise(fiber_coord + vec2<f32>(1.0, 0.0));
     let fy_n = value_noise(fiber_coord + vec2<f32>(0.0, 1.0));
-    let micro_grain = (f0_n - 0.5) * 0.032;
+    let paper_fiber_grain = 1.0 + (f0_n - 0.5) * 0.036;
     n = normalize(n + vec3<f32>((f0_n - fx_n) * 0.045, 0.0, (f0_n - fy_n) * 0.045));
 
     // Faint warm border darkening so outer edges feel like physical paper stock.
     let edge_u = smoothstep(1.0, 0.96, in.uv.x);
     let edge_v = smoothstep(0.0, 0.025, in.uv.y) * smoothstep(1.0, 0.975, in.uv.y);
-    let edge_shade = mix(0.93, 1.0, edge_u * edge_v);
+    let edge_shade = mix(0.92, 1.0, edge_u * edge_v);
 
-    albedo = albedo * page.paper_tint.rgb * (1.0 + micro_grain) * edge_shade;
+    // Physically multiply ink transmittance over warm base paper albedo.
+    let albedo = page.paper_tint.rgb * paper_fiber_grain * edge_shade * pdf_ink;
 
     // Two-scale analytical spine-gutter ambient occlusion.
-    let crease = mix(0.42, 1.0, smoothstep(0.0, 0.045, in.uv.x));
+    let crease = mix(0.40, 1.0, smoothstep(0.0, 0.045, in.uv.x));
     let broad_gutter = mix(1.0 - page.paper_tint.w, 1.0, smoothstep(0.0, 0.24, in.uv.x));
     let gutter_ao = crease * broad_gutter;
     let lift_factor = sin(clamp(page.curl.x, 0.0, 1.0) * PI) * page.curl.y;
@@ -211,10 +216,10 @@ fn fs_main(
     let h = normalize(l + v);
 
     let pcf_shadow = sample_shadow_pcf(in.world_pos, n, l);
-    // Keep resting shadows softer so text beneath a curling page stays natural, not ink-black.
-    let shadow = mix(0.28, 1.0, pcf_shadow);
+    let shadow = mix(0.24, 1.0, pcf_shadow);
 
-    let roughness = 0.88;
+    // Soft matte paper (roughness = 0.90, metallic = 0.0) so tungsten light warms paper without glare.
+    let roughness = 0.90;
     let ndl = max(dot(n, l), 0.0);
     let ndv = max(dot(n, v), 0.001);
     let ndh = max(dot(n, h), 0.0);
@@ -222,7 +227,7 @@ fn fs_main(
 
     let d = distribution_ggx(ndh, roughness);
     let g = geometry_schlick_ggx(ndl, roughness) * geometry_schlick_ggx(ndv, roughness);
-    let f = fresnel_schlick(hdv, vec3<f32>(0.03));
+    let f = fresnel_schlick(hdv, vec3<f32>(0.022));
     let spec = (d * g * f) / max(4.0 * ndv * ndl, 0.001);
     let kd = vec3<f32>(1.0) - f;
     let diffuse = kd * albedo / PI;
@@ -232,7 +237,7 @@ fn fs_main(
     // Cool hemisphere ambient fill + subtle warm bounce.
     let hemi = n.y * 0.5 + 0.5;
     let sky_cool = scene.ambient_color.rgb * vec3<f32>(0.88, 0.98, 1.18);
-    let ground_warm = scene.ambient_color.rgb * vec3<f32>(1.10, 0.92, 0.80);
+    let ground_warm = scene.ambient_color.rgb * vec3<f32>(1.08, 0.92, 0.80);
     let ambient = mix(ground_warm, sky_cool, hemi) * albedo * ao;
 
     return vec4<f32>(ambient + direct, 1.0);

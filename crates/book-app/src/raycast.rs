@@ -90,10 +90,15 @@ mod tests {
 
     #[test]
     fn raycast_hits_right_and_left_pages() {
-        let eye = Vec3::new(0.0, 2.75, 1.72);
-        let target = Vec3::new(0.0, 0.06, 0.04);
+        let cam = crate::settings::CameraState::default();
+        let (eye, target) = cam.view_vectors();
         let view = Mat4::look_at_rh(eye, target, Vec3::Y);
-        let proj = Mat4::perspective_rh(38.0_f32.to_radians(), 16.0 / 9.0, 0.1, 40.0);
+        let proj = Mat4::perspective_rh(
+            crate::settings::CameraState::FOV_DEG.to_radians(),
+            16.0 / 9.0,
+            0.1,
+            40.0,
+        );
         let vp = proj * view;
 
         // Slightly left of center should hit left page.

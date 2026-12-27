@@ -10,6 +10,7 @@ use winit::window::Window;
 
 use crate::mesh::{PageGridVertex, SolidVertex, build_book_scene_geometry, build_page_grid};
 use crate::settings::{CameraState, ReadingSettings};
+use crate::textures::{WALNUT_TEX_SIZE, generate_walnut_textures};
 
 /// Outcome of attempting to render a frame.
 pub enum RenderOutcome {
@@ -92,6 +93,7 @@ pub struct BookRenderer {
     shadow_page_pipeline: wgpu::RenderPipeline,
 
     solid_pipeline: wgpu::RenderPipeline,
+    walnut_bind_group: wgpu::BindGroup,
     solid_vertex_buffer: wgpu::Buffer,
     solid_index_buffer: wgpu::Buffer,
     solid_index_count: u32,
@@ -317,14 +319,111 @@ impl BookRenderer {
             ],
         });
 
-        // Solid pipeline (desk, hardcover, page stacks).
+        // Solid pipeline (@group(0) scene+shadows, @group(1) CPU-generated 1024x1024 walnut PBR maps).
+        let walnut_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("walnut_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let walnut_maps = generate_walnut_textures(WALNUT_TEX_SIZE);
+        let walnut_albedo_view = create_mipmapped_view(
+            &device,
+            &queue,
+            &walnut_maps.albedo,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            "walnut_albedo",
+        );
+        let walnut_normal_view = create_mipmapped_view(
+            &device,
+            &queue,
+            &walnut_maps.normal,
+            wgpu::TextureFormat::Rgba8Unorm,
+            "walnut_normal",
+        );
+        let walnut_rough_view = create_mipmapped_view(
+            &device,
+            &queue,
+            &walnut_maps.roughness,
+            wgpu::TextureFormat::Rgba8Unorm,
+            "walnut_roughness",
+        );
+        let walnut_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("walnut_sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 16,
+            ..Default::default()
+        });
+        let walnut_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("walnut_bind_group"),
+            layout: &walnut_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&walnut_albedo_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&walnut_normal_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&walnut_rough_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&walnut_sampler),
+                },
+            ],
+        });
+
         let solid_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("book_solid shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/book_solid.wgsl").into()),
         });
         let solid_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("solid pipeline layout"),
-            bind_group_layouts: &[Some(&scene_bgl)],
+            bind_group_layouts: &[Some(&scene_bgl), Some(&walnut_bgl)],
             immediate_size: 0,
         });
         let solid_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -717,6 +816,7 @@ impl BookRenderer {
             shadow_solid_pipeline,
             shadow_page_pipeline,
             solid_pipeline,
+            walnut_bind_group,
             solid_vertex_buffer,
             solid_index_buffer,
             solid_index_count,
@@ -802,24 +902,18 @@ impl BookRenderer {
     }
 
     /// Compute the ideal pixel size for one page in the current viewport and zoom DPI bucket.
+    /// Guarantees at least `1600px` tall on the active spread so small text stays razor-sharp.
     pub fn target_page_pixels(&self, page_aspect: f32, dpi_scale: f32) -> (u32, u32) {
-        let vw = self.config.width.max(1) as f32;
         let vh = self.config.height.max(1) as f32;
-        let max_page_w = (vw * 0.44).max(128.0);
-        let max_page_h = (vh * 0.88).max(128.0);
-        let (pw, ph) = if max_page_w / max_page_h > page_aspect {
-            (max_page_h * page_aspect, max_page_h)
-        } else {
-            (max_page_w, max_page_w / page_aspect)
-        };
+        let base_h = (vh * 1.15).clamp(1600.0, 2048.0);
         let scale = dpi_scale.clamp(1.0, 2.75);
         let max_dim = self.device.limits().max_texture_dimension_2d.min(3584) as f32;
-        let scaled_w = pw * scale;
-        let scaled_h = ph * scale;
-        let fit = (max_dim / scaled_w.max(scaled_h)).min(1.0);
+        let target_h = (base_h * scale).min(max_dim);
+        let target_w = target_h * page_aspect.max(0.4);
+        let fit = (max_dim / target_w.max(target_h)).min(1.0);
         (
-            (scaled_w * fit).round().clamp(128.0, max_dim) as u32,
-            (scaled_h * fit).round().clamp(128.0, max_dim) as u32,
+            (target_w * fit).round().clamp(256.0, max_dim) as u32,
+            (target_h * fit).round().clamp(256.0, max_dim) as u32,
         )
     }
 
@@ -922,7 +1016,7 @@ impl BookRenderer {
         let aspect = self.config.width.max(1) as f32 / self.config.height.max(1) as f32;
         let (camera_pos, target) = frame.camera.view_vectors();
         let view = Mat4::look_at_rh(camera_pos, target, Vec3::Y);
-        let proj = Mat4::perspective_rh(38.0_f32.to_radians(), aspect, 0.1, 40.0);
+        let proj = Mat4::perspective_rh(CameraState::FOV_DEG.to_radians(), aspect, 0.1, 40.0);
         let view_proj = proj * view;
         self.last_view_proj = view_proj;
         self.last_page_dims = (page_w, PAGE_HEIGHT, y_left, y_right);
@@ -1110,6 +1204,7 @@ impl BookRenderer {
             // Solid desk, hardcover boards + spine, stacked page blocks, and bookmark ribbon.
             pass.set_pipeline(&self.solid_pipeline);
             pass.set_bind_group(0, &self.scene_bind_group, &[]);
+            pass.set_bind_group(1, &self.walnut_bind_group, &[]);
             pass.set_vertex_buffer(0, self.solid_vertex_buffer.slice(..));
             pass.set_index_buffer(self.solid_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..self.solid_index_count, 0, 0..1);
@@ -1294,6 +1389,22 @@ fn create_page_view(
     image: &RgbaImage,
     label: &str,
 ) -> wgpu::TextureView {
+    create_mipmapped_view(
+        device,
+        queue,
+        image,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        label,
+    )
+}
+
+fn create_mipmapped_view(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    image: &RgbaImage,
+    format: wgpu::TextureFormat,
+    label: &str,
+) -> wgpu::TextureView {
     let (width, height) = image.dimensions();
     let w = width.max(1);
     let h = height.max(1);
@@ -1314,7 +1425,7 @@ fn create_page_view(
         mip_level_count,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
