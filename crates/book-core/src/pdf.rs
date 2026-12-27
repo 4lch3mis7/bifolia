@@ -35,27 +35,67 @@ pub fn compute_file_sha256(path: &Path) -> Result<String> {
     Ok(hex)
 }
 
-/// Bind to PDFium dynamically using `PDFIUM_LIB_PATH` or standard system library paths.
-pub fn load_pdfium() -> Result<Pdfium> {
-    let mut tried = Vec::new();
+/// Build ordered PDFium library candidate `(label, path)` pairs:
+/// 1. `PDFIUM_LIB_PATH` (if non-empty)
+/// 2. `<exe_dir>/libpdfium.so` (same directory as the running executable)
+/// 3. `<exe_dir>/../lib/bifolia/libpdfium.so` (sibling package lib directory)
+pub fn pdfium_candidate_paths(
+    env_path: Option<&str>,
+    exe_path: Option<&Path>,
+) -> Vec<(String, PathBuf)> {
+    let lib_filename = Pdfium::pdfium_platform_library_name();
+    let mut candidates = Vec::new();
 
-    if let Ok(env_path) = std::env::var("PDFIUM_LIB_PATH")
-        && !env_path.trim().is_empty()
+    if let Some(raw) = env_path
+        && !raw.trim().is_empty()
     {
-        tried.push(format!("PDFIUM_LIB_PATH={env_path}"));
-        let p = Path::new(&env_path);
-        let bindings = if p.is_file() {
-            Pdfium::bind_to_library(p)
+        let p = Path::new(raw);
+        let resolved = if p.is_dir() {
+            Pdfium::pdfium_platform_library_name_at_path(p)
         } else {
-            Pdfium::bind_to_library(Pdfium::pdfium_platform_library_name_at_path(p))
+            p.to_path_buf()
         };
-        match bindings {
+        candidates.push((format!("PDFIUM_LIB_PATH={raw}"), resolved));
+    }
+
+    if let Some(exe_dir) = exe_path.and_then(Path::parent) {
+        let same_dir = exe_dir.join(&lib_filename);
+        candidates.push((same_dir.display().to_string(), same_dir));
+
+        if let Some(prefix_dir) = exe_dir.parent() {
+            let pkg_lib = prefix_dir.join("lib").join("bifolia").join(&lib_filename);
+            candidates.push((pkg_lib.display().to_string(), pkg_lib));
+        }
+    }
+
+    candidates
+}
+
+/// Bind to PDFium dynamically, trying in order:
+/// 1. `PDFIUM_LIB_PATH` environment variable
+/// 2. `<exe_dir>/libpdfium.so`
+/// 3. `<exe_dir>/../lib/bifolia/libpdfium.so`
+/// 4. System default dynamic linker paths (`Pdfium::bind_to_system_library`)
+pub fn load_pdfium() -> Result<Pdfium> {
+    let env_val = std::env::var("PDFIUM_LIB_PATH").ok();
+    let exe_val = std::env::current_exe().ok();
+    let candidates = pdfium_candidate_paths(env_val.as_deref(), exe_val.as_deref());
+    let mut tried = Vec::with_capacity(candidates.len() + 1);
+
+    for (label, path) in candidates {
+        tried.push(label.clone());
+        // Skip nonexistent filesystem paths before calling dlopen so explicit `PDFIUM_LIB_PATH`
+        // overrides or missing install locations log cleanly and fall through fast.
+        if !path.is_file() && !label.starts_with("PDFIUM_LIB_PATH=") {
+            continue;
+        }
+        match Pdfium::bind_to_library(&path) {
             Ok(b) => {
-                log::info!("loaded PDFium from PDFIUM_LIB_PATH={env_path}");
+                log::info!("loaded PDFium from {label}");
                 return Ok(Pdfium::new(b));
             }
             Err(err) => {
-                log::warn!("failed to load PDFIUM_LIB_PATH={env_path}: {err}");
+                log::warn!("failed to load {label}: {err}");
             }
         }
     }
@@ -356,6 +396,21 @@ mod tests {
         assert_eq!(
             hex,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn pdfium_candidate_paths_follow_expected_precedence() {
+        let exe = Path::new("/usr/bin/bifolia");
+        let candidates = pdfium_candidate_paths(Some("/custom/libpdfium.so"), Some(exe));
+        let lib_name = Pdfium::pdfium_platform_library_name();
+
+        assert_eq!(candidates.len(), 3);
+        assert_eq!(candidates[0].1, PathBuf::from("/custom/libpdfium.so"));
+        assert_eq!(candidates[1].1, PathBuf::from("/usr/bin").join(&lib_name));
+        assert_eq!(
+            candidates[2].1,
+            PathBuf::from("/usr/lib/bifolia").join(&lib_name)
         );
     }
 }

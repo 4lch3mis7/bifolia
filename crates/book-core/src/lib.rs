@@ -23,8 +23,9 @@ pub use document::{
     WordBox,
 };
 pub use error::{CoreError, Result};
-pub use pdf::{PdfDocument, compute_file_sha256, load_pdfium};
+pub use pdf::{PdfDocument, compute_file_sha256, load_pdfium, pdfium_candidate_paths};
 pub use store::{
-    AppConfig, Bookmark, ReaderStore, ReadingProgress, default_config_dir, default_config_path,
-    default_data_dir, default_db_path, legacy_db_path, migrate_legacy_db_if_needed,
+    AppConfig, Bookmark, ReaderStore, ReadingProgress, RecentBook, default_config_dir,
+    default_config_path, default_data_dir, default_db_path, legacy_db_path,
+    migrate_legacy_db_if_needed,
 };

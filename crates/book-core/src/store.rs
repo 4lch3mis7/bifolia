@@ -32,6 +32,16 @@ pub struct ReaderStore {
     conn: Connection,
 }
 
+/// Entry in the persisted recent-books launcher list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentBook {
+    pub path: String,
+    pub title: String,
+    pub last_page: usize,
+    pub page_count: usize,
+    pub opened_at: String,
+}
+
 /// Persisted user preferences stored under `$XDG_CONFIG_HOME/bifolia/config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -40,6 +50,7 @@ pub struct AppConfig {
     pub bookplate_subheading: String,
     pub ex_libris_show_book_title: bool,
     pub invert_touchpad_swipe: bool,
+    pub auto_reopen_last_book: bool,
 }
 
 impl Default for AppConfig {
@@ -49,6 +60,7 @@ impl Default for AppConfig {
             bookplate_subheading: "Knowledge is that which liberates.".to_string(),
             ex_libris_show_book_title: true,
             invert_touchpad_swipe: false,
+            auto_reopen_last_book: false,
         }
     }
 }
@@ -155,6 +167,15 @@ impl ReaderStore {
                  CREATE TABLE IF NOT EXISTS app_settings (
                      key TEXT PRIMARY KEY,
                      value TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS recent_books (
+                     path TEXT PRIMARY KEY,
+                     sha256 TEXT NOT NULL DEFAULT '',
+                     title TEXT NOT NULL DEFAULT '',
+                     last_page INTEGER NOT NULL DEFAULT 0,
+                     page_count INTEGER NOT NULL DEFAULT 0,
+                     opened_at TEXT NOT NULL DEFAULT (datetime('now')),
+                     opened_seq INTEGER NOT NULL DEFAULT 0
                  );",
             )
             .map_err(|e| CoreError::Storage(e.to_string()))
@@ -344,6 +365,90 @@ impl ReaderStore {
             .execute("DELETE FROM annotations WHERE id = ?1", params![id])
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         Ok(())
+    }
+
+    /// Record or refresh a PDF in the recent-books list, capping history to 10 entries.
+    pub fn record_recent_book(
+        &self,
+        path: &Path,
+        sha256: &str,
+        title: &str,
+        last_page: usize,
+        page_count: usize,
+    ) -> Result<()> {
+        let path_str = path.to_string_lossy().into_owned();
+        self.conn
+            .execute(
+                "INSERT INTO recent_books (path, sha256, title, last_page, page_count, opened_at, opened_seq)
+                 VALUES (?1, ?2, ?3, ?4, ?5, datetime('now'),
+                         (SELECT COALESCE(MAX(opened_seq), 0) + 1 FROM recent_books))
+                 ON CONFLICT(path) DO UPDATE SET
+                     sha256 = excluded.sha256,
+                     title = excluded.title,
+                     last_page = excluded.last_page,
+                     page_count = excluded.page_count,
+                     opened_at = datetime('now'),
+                     opened_seq = excluded.opened_seq",
+                params![path_str, sha256, title, last_page as i64, page_count as i64],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        self.conn
+            .execute(
+                "DELETE FROM recent_books
+                 WHERE path NOT IN (
+                     SELECT path FROM recent_books ORDER BY opened_seq DESC, rowid DESC LIMIT 10
+                 )",
+                [],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Update the last opened page for an existing recent-books entry.
+    pub fn update_recent_page(&self, path: &Path, last_page: usize) -> Result<()> {
+        let path_str = path.to_string_lossy();
+        self.conn
+            .execute(
+                "UPDATE recent_books
+                 SET last_page = ?2,
+                     opened_at = datetime('now'),
+                     opened_seq = (SELECT COALESCE(MAX(opened_seq), 0) + 1 FROM recent_books)
+                 WHERE path = ?1",
+                params![path_str.as_ref(), last_page as i64],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// List recently opened PDFs ordered most-recent first (up to `limit`).
+    pub fn list_recent_books(&self, limit: usize) -> Result<Vec<RecentBook>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT path, title, last_page, page_count, opened_at
+                 FROM recent_books
+                 ORDER BY opened_seq DESC, rowid DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![limit.max(1) as i64], |r| {
+                let last_page: i64 = r.get(2)?;
+                let page_count: i64 = r.get(3)?;
+                Ok(RecentBook {
+                    path: r.get(0)?,
+                    title: r.get(1)?,
+                    last_page: last_page.max(0) as usize,
+                    page_count: page_count.max(0) as usize,
+                    opened_at: r.get(4)?,
+                })
+            })
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item.map_err(|e| CoreError::Storage(e.to_string()))?);
+        }
+        Ok(out)
     }
 
     /// Read a persisted global app setting value by key.
@@ -556,10 +661,31 @@ mod tests {
             bookplate_subheading: "Knowledge is that which liberates.".to_string(),
             ex_libris_show_book_title: false,
             invert_touchpad_swipe: true,
+            auto_reopen_last_book: true,
         };
         cfg.save_at(&cfg_path).unwrap();
         let loaded = AppConfig::load_at(&cfg_path);
         assert_eq!(loaded, cfg);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recent_books_caps_at_ten_and_updates_page() {
+        let store = ReaderStore::open_in_memory().unwrap();
+        for i in 0..12 {
+            let p = PathBuf::from(format!("/tmp/book_{i}.pdf"));
+            store
+                .record_recent_book(&p, &format!("sha_{i}"), &format!("Book {i}"), i, 100)
+                .unwrap();
+        }
+        let recent = store.list_recent_books(10).unwrap();
+        assert_eq!(recent.len(), 10);
+        assert_eq!(recent[0].title, "Book 11");
+
+        let p10 = PathBuf::from("/tmp/book_10.pdf");
+        store.update_recent_page(&p10, 42).unwrap();
+        let updated = store.list_recent_books(10).unwrap();
+        assert_eq!(updated[0].title, "Book 10");
+        assert_eq!(updated[0].last_page, 42);
     }
 }

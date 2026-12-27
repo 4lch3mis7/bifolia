@@ -1,0 +1,144 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  PDFIUM_TAG: chromium/8206
+
+jobs:
+  release-linux-x86_64:
+    name: Build & Package (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux build & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libgtk-3-dev \
+            libfontconfig1-dev \
+            rpm \
+            curl
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-deb and cargo-generate-rpm
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb,cargo-generate-rpm
+
+      - name: Download PDFium (${{ env.PDFIUM_TAG }})
+        run: |
+          mkdir -p target/pdfium
+          ENCODED_TAG="${PDFIUM_TAG//\//%2F}"
+          curl -fsSL "https://github.com/bblanchon/pdfium-binaries/releases/download/${ENCODED_TAG}/pdfium-linux-x64.tgz" \
+            | tar -xz -C target/pdfium
+          test -f target/pdfium/lib/libpdfium.so
+
+      - name: Build release binary
+        run: cargo build --release -p book-app
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+            TAG="v$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(p["version"] for p in d["packages"] if p["name"]=="book-app"))')"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Package tarball (tar.gz)
+        run: |
+          mkdir -p dist
+          STAGE="dist/bifolia-${{ steps.meta.outputs.tag }}-x86_64-linux"
+          mkdir -p "${STAGE}"
+          install -Dm755 target/release/bifolia "${STAGE}/bifolia"
+          install -Dm644 target/pdfium/lib/libpdfium.so "${STAGE}/libpdfium.so"
+          install -Dm644 assets/bifolia.desktop "${STAGE}/bifolia.desktop"
+          install -Dm644 assets/bifolia-icon.png "${STAGE}/bifolia.png"
+          install -Dm644 LICENSE "${STAGE}/LICENSE"
+          install -Dm644 THIRD_PARTY_LICENSES.md "${STAGE}/THIRD_PARTY_LICENSES.md"
+
+          cat > "${STAGE}/install.sh" << 'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          PREFIX="${1:-$HOME/.local}"
+          SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          install -Dm755 "${SCRIPT_DIR}/bifolia" "${PREFIX}/bin/bifolia"
+          install -Dm644 "${SCRIPT_DIR}/libpdfium.so" "${PREFIX}/lib/bifolia/libpdfium.so"
+          install -Dm644 "${SCRIPT_DIR}/bifolia.desktop" "${PREFIX}/share/applications/bifolia.desktop"
+          install -Dm644 "${SCRIPT_DIR}/bifolia.png" "${PREFIX}/share/icons/hicolor/512x512/apps/bifolia.png"
+          install -Dm644 "${SCRIPT_DIR}/LICENSE" "${PREFIX}/share/licenses/bifolia/LICENSE"
+          install -Dm644 "${SCRIPT_DIR}/THIRD_PARTY_LICENSES.md" "${PREFIX}/share/licenses/bifolia/THIRD_PARTY_LICENSES.md"
+          if command -v update-desktop-database >/dev/null 2>&1; then
+            update-desktop-database "${PREFIX}/share/applications" 2>/dev/null || true
+          fi
+          echo "Installed Bifolia into ${PREFIX}"
+          EOF
+          chmod +x "${STAGE}/install.sh"
+
+          tar -C dist -czf "dist/bifolia-${{ steps.meta.outputs.tag }}-x86_64-linux.tar.gz" "bifolia-${{ steps.meta.outputs.tag }}-x86_64-linux"
+          rm -rf "${STAGE}"
+
+      - name: Package AppImage
+        run: |
+          APPDIR="target/AppDir"
+          rm -rf "${APPDIR}"
+          install -Dm755 target/release/bifolia "${APPDIR}/usr/bin/bifolia"
+          install -Dm644 target/pdfium/lib/libpdfium.so "${APPDIR}/usr/lib/bifolia/libpdfium.so"
+          install -Dm644 assets/bifolia.desktop "${APPDIR}/bifolia.desktop"
+          install -Dm644 assets/bifolia.desktop "${APPDIR}/usr/share/applications/bifolia.desktop"
+          install -Dm644 assets/bifolia-icon.png "${APPDIR}/bifolia.png"
+          install -Dm644 assets/bifolia-icon.png "${APPDIR}/usr/share/icons/hicolor/512x512/apps/bifolia.png"
+
+          cat > "${APPDIR}/AppRun" << 'EOF'
+          #!/usr/bin/env bash
+          HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          exec "${HERE}/usr/bin/bifolia" "$@"
+          EOF
+          chmod +x "${APPDIR}/AppRun"
+
+          curl -fsSL -o target/appimagetool \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x target/appimagetool
+          APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 target/appimagetool \
+            "${APPDIR}" "dist/bifolia-${{ steps.meta.outputs.tag }}-x86_64.AppImage"
+
+      - name: Package .deb and .rpm
+        run: |
+          cargo deb -p book-app --no-build --output dist/
+          cargo generate-rpm --package crates/book-app --output dist/
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          (cd dist && sha256sum ./* > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*

@@ -3,10 +3,45 @@ name = "book-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors = ["Bifolia Contributors"]
+description = "A local-only, privacy-first 3D PDF book reader written in Rust"
+readme = "../../README.md"
+keywords = ["pdf", "ebook", "reader", "3d", "wgpu"]
+categories = ["multimedia::images", "rendering::graphics-api"]
 
 [[bin]]
 name = "bifolia"
 path = "src/main.rs"
+
+[package.metadata.deb]
+name = "bifolia"
+maintainer = "Bifolia Contributors"
+copyright = "2026, Bifolia Contributors"
+license-file = ["../../LICENSE", "0"]
+extended-description = "Bifolia is a local-only, privacy-first 3D PDF book reader with realistic page turns, Archive.org-style fanned fore-edges, GPU annotations, and Unicode/Devanagari bookplates."
+depends = "$auto"
+section = "text"
+priority = "optional"
+assets = [
+    ["../../target/release/bifolia", "usr/bin/", "755"],
+    ["../../target/pdfium/lib/libpdfium.so", "usr/lib/bifolia/", "644"],
+    ["../../assets/bifolia.desktop", "usr/share/applications/", "644"],
+    ["../../assets/bifolia-icon.png", "usr/share/icons/hicolor/512x512/apps/bifolia.png", "644"],
+    ["../../LICENSE", "usr/share/licenses/bifolia/", "644"],
+    ["../../THIRD_PARTY_LICENSES.md", "usr/share/licenses/bifolia/", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "bifolia"
+license = "MIT"
+assets = [
+    { source = "../../target/release/bifolia", dest = "/usr/bin/bifolia", mode = "755" },
+    { source = "../../target/pdfium/lib/libpdfium.so", dest = "/usr/lib/bifolia/libpdfium.so", mode = "644" },
+    { source = "../../assets/bifolia.desktop", dest = "/usr/share/applications/bifolia.desktop", mode = "644" },
+    { source = "../../assets/bifolia-icon.png", dest = "/usr/share/icons/hicolor/512x512/apps/bifolia.png", mode = "644" },
+    { source = "../../LICENSE", dest = "/usr/share/licenses/bifolia/LICENSE", mode = "644" },
+    { source = "../../THIRD_PARTY_LICENSES.md", dest = "/usr/share/licenses/bifolia/THIRD_PARTY_LICENSES.md", mode = "644" },
+]
 
 [dependencies]
 book-core = { path = "../book-core" }

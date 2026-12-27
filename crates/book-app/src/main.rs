@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use book_core::{
     AnnotationAction, AnnotationHistory, AnnotationKind, AnnotationRecord, AppConfig, Bookmark,
-    ExportBundle, NormalizedRect, PageCache, ReaderStore, ReadingProgress, default_config_path,
+    ExportBundle, NormalizedRect, PageCache, ReaderStore, ReadingProgress, RecentBook,
+    default_config_path,
 };
 use gesture::{GestureAction, SwipeDirection, TouchpadGesture};
 use glam::Vec2;
@@ -494,8 +495,84 @@ impl ReaderState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct CliArgs {
+    pdf_path: Option<PathBuf>,
+    initial_page: Option<usize>,
+    show_help: bool,
+    show_version: bool,
+}
+
+fn parse_cli_args<I, S>(args: I) -> Result<CliArgs>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<std::ffi::OsString>,
+{
+    let mut out = CliArgs::default();
+    let mut iter = args.into_iter().map(Into::into).skip(1);
+
+    while let Some(arg) = iter.next() {
+        let s = arg.to_string_lossy();
+        match s.as_ref() {
+            "-h" | "--help" => {
+                out.show_help = true;
+                return Ok(out);
+            }
+            "-V" | "--version" => {
+                out.show_version = true;
+                return Ok(out);
+            }
+            "-p" | "--page" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("missing page number after {s}"))?;
+                out.initial_page = Some(parse_one_based_page(&val.to_string_lossy())?);
+            }
+            _ if s.starts_with("--page=") => {
+                let raw = &s["--page=".len()..];
+                out.initial_page = Some(parse_one_based_page(raw)?);
+            }
+            _ if s.starts_with('-') && s.len() > 1 => {
+                anyhow::bail!("unknown option '{s}' (try --help)");
+            }
+            _ => {
+                if out.pdf_path.is_some() {
+                    anyhow::bail!("unexpected extra positional argument '{s}'");
+                }
+                out.pdf_path = Some(PathBuf::from(arg));
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+fn parse_one_based_page(raw: &str) -> Result<usize> {
+    let page: usize = raw
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid --page number '{raw}'"))?;
+    if page == 0 {
+        anyhow::bail!("--page must be >= 1");
+    }
+    Ok(page - 1)
+}
+
+fn print_help() {
+    println!(
+        "Bifolia {} — Local-first 3D PDF book reader\n\n\
+         USAGE:\n    bifolia [OPTIONS] [PDF_PATH]\n\n\
+         ARGS:\n    [PDF_PATH]          Optional PDF file to open on startup\n\n\
+         OPTIONS:\n    -p, --page <N>      Jump directly to 1-based page N on startup\n    \
+         -V, --version       Print version information and exit\n    \
+         -h, --help          Print this help message and exit",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
 struct BookApp {
     initial_pdf: Option<PathBuf>,
+    initial_page: Option<usize>,
     window: Option<Arc<Window>>,
     renderer: Option<BookRenderer>,
     egui_ctx: egui::Context,
@@ -503,6 +580,8 @@ struct BookApp {
     hud: HudState,
     store: Option<ReaderStore>,
     app_config: AppConfig,
+    recent_books: Vec<RecentBook>,
+    hovered_drop_file: Option<PathBuf>,
     reader: Option<ReaderState>,
     settings: ReadingSettings,
     camera: CameraState,
@@ -519,7 +598,7 @@ struct BookApp {
 }
 
 impl BookApp {
-    fn new(initial_pdf: Option<PathBuf>) -> Self {
+    fn new(initial_pdf: Option<PathBuf>, initial_page: Option<usize>) -> Self {
         let store = match ReaderStore::open_default() {
             Ok(s) => Some(s),
             Err(err) => {
@@ -537,12 +616,17 @@ impl BookApp {
             app_config.invert_touchpad_swipe = val == "1" || val.eq_ignore_ascii_case("true");
         }
         settings.invert_touchpad_swipe = app_config.invert_touchpad_swipe;
+        let recent_books = store
+            .as_ref()
+            .and_then(|s| s.list_recent_books(10).ok())
+            .unwrap_or_default();
         let egui_ctx = egui::Context::default();
         configure_fonts(&egui_ctx);
         configure_theme(&egui_ctx);
 
         Self {
             initial_pdf,
+            initial_page,
             window: None,
             renderer: None,
             egui_ctx,
@@ -550,6 +634,8 @@ impl BookApp {
             hud: HudState::default(),
             store,
             app_config,
+            recent_books,
+            hovered_drop_file: None,
             reader: None,
             settings,
             camera: CameraState::default(),
@@ -566,18 +652,24 @@ impl BookApp {
         }
     }
 
-    fn open_pdf(&mut self, path: PathBuf) {
+    fn open_pdf(&mut self, path: PathBuf, start_page: Option<usize>) {
         match PageCache::open_pdf(path.clone(), 28) {
             Ok(cache) => {
                 let sha = cache.metadata().sha256.clone();
-                let (progress, bookmarks, annotations) = if let Some(store) = self.store.as_ref() {
-                    let p = store.load_progress(&sha).unwrap_or_default();
-                    let b = store.list_bookmarks(&sha).unwrap_or_default();
-                    let a = store.list_annotations(&sha).unwrap_or_default();
-                    (p, b, a)
-                } else {
-                    (ReadingProgress::default(), Vec::new(), Vec::new())
-                };
+                let (mut progress, bookmarks, annotations) =
+                    if let Some(store) = self.store.as_ref() {
+                        let p = store.load_progress(&sha).unwrap_or_default();
+                        let b = store.list_bookmarks(&sha).unwrap_or_default();
+                        let a = store.list_annotations(&sha).unwrap_or_default();
+                        (p, b, a)
+                    } else {
+                        (ReadingProgress::default(), Vec::new(), Vec::new())
+                    };
+                if let Some(target_page) = start_page {
+                    let clamped_page =
+                        target_page.min(cache.metadata().page_count.saturating_sub(1));
+                    progress.spread_index = cache.layout().spread_for_page(clamped_page);
+                }
                 log::info!(
                     "opened '{}' ({} pages, sha256={}, restored spread={}, bookmarks={}, annotations={})",
                     path.display(),
@@ -594,6 +686,21 @@ impl BookApp {
                     .or_else(|| path.file_stem().and_then(|n| n.to_str()))
                     .unwrap_or("Personal Library")
                     .to_string();
+                let mut reader = ReaderState::new(cache, progress, bookmarks, annotations);
+                let last_page = reader.primary_page().unwrap_or(0);
+                let page_count = reader.cache.metadata().page_count;
+                if let Some(store) = self.store.as_ref() {
+                    let _ = store.record_recent_book(
+                        &path,
+                        &sha,
+                        &title_for_bookplate,
+                        last_page,
+                        page_count,
+                    );
+                    if let Ok(list) = store.list_recent_books(10) {
+                        self.recent_books = list;
+                    }
+                }
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.clear_pages();
                     let plate = textures::BookplateData {
@@ -605,9 +712,12 @@ impl BookApp {
                     renderer.set_bookplate(&plate);
                 }
                 self.bookplate_debounce_deadline = None;
-                self.reader = Some(ReaderState::new(cache, progress, bookmarks, annotations));
+                self.hovered_drop_file = None;
+                reader.turn = None;
+                self.reader = Some(reader);
                 self.camera.reset();
                 self.request_current_spread();
+                self.persist_progress();
                 self.update_title();
                 if let Some(win) = self.window.as_ref() {
                     win.request_redraw();
@@ -630,6 +740,9 @@ impl BookApp {
         };
         if let Err(err) = store.save_progress(sha, prog) {
             log::warn!("failed to persist reading progress: {err}");
+        }
+        if let Some(page_idx) = reader.primary_page() {
+            let _ = store.update_recent_page(&reader.cache.metadata().path, page_idx);
         }
     }
 
@@ -1097,7 +1210,7 @@ impl BookApp {
             .add_filter("PDF Documents", &["pdf", "PDF"])
             .pick_file();
         if let Some(path) = picked {
-            self.open_pdf(path);
+            self.open_pdf(path, None);
         }
     }
 
@@ -1205,6 +1318,7 @@ impl BookApp {
         for action in actions {
             match action {
                 HudAction::OpenPdf => self.pick_and_open_pdf(),
+                HudAction::OpenRecent(path) => self.open_pdf(path, None),
                 HudAction::PrevPage => {
                     if let Some(reader) = self.reader.as_mut()
                         && reader.start_turn_backward()
@@ -1696,9 +1810,15 @@ impl ApplicationHandler for BookApp {
         self.renderer = Some(renderer);
 
         if let Some(path) = self.initial_pdf.take() {
-            self.open_pdf(path);
-        } else {
-            self.pick_and_open_pdf();
+            let start_page = self.initial_page.take();
+            self.open_pdf(path, start_page);
+        } else if self.app_config.auto_reopen_last_book
+            && let Some(last) = self
+                .recent_books
+                .iter()
+                .find(|b| std::path::Path::new(&b.path).is_file())
+        {
+            self.open_pdf(PathBuf::from(&last.path), None);
         }
         self.update_title();
     }
@@ -1720,6 +1840,33 @@ impl ApplicationHandler for BookApp {
 
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::HoveredFile(path) => {
+                self.hovered_drop_file = Some(path);
+                if let Some(win) = self.window.as_ref() {
+                    win.request_redraw();
+                }
+            }
+            WindowEvent::HoveredFileCancelled => {
+                self.hovered_drop_file = None;
+                if let Some(win) = self.window.as_ref() {
+                    win.request_redraw();
+                }
+            }
+            WindowEvent::DroppedFile(path) => {
+                self.hovered_drop_file = None;
+                let is_pdf = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+                if is_pdf {
+                    self.open_pdf(path, None);
+                } else {
+                    log::warn!("ignoring dropped non-PDF file '{}'", path.display());
+                    if let Some(win) = self.window.as_ref() {
+                        win.request_redraw();
+                    }
+                }
+            }
             WindowEvent::Resized(new_size) => {
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.resize(new_size.width, new_size.height);
@@ -2143,6 +2290,7 @@ impl ApplicationHandler for BookApp {
                         let prev_heading = self.app_config.bookplate_heading.clone();
                         let prev_subheading = self.app_config.bookplate_subheading.clone();
                         let prev_show_title = self.app_config.ex_libris_show_book_title;
+                        let prev_auto_reopen = self.app_config.auto_reopen_last_book;
                         let scale_factor = win.scale_factor() as f32;
                         let fore_edge_tooltip =
                             if self.hud.tool_mode == ToolMode::Read && !self.panning {
@@ -2158,6 +2306,12 @@ impl ApplicationHandler for BookApp {
                             } else {
                                 None
                             };
+                        let hovered_drop_label = self
+                            .hovered_drop_file
+                            .as_ref()
+                            .and_then(|p| p.file_name().and_then(|n| n.to_str()))
+                            .map(str::to_string);
+                        let has_document = self.reader.is_some();
                         let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
                             actions = build_hud(
                                 ui,
@@ -2177,6 +2331,9 @@ impl ApplicationHandler for BookApp {
                                 can_undo,
                                 can_redo,
                                 fore_edge_tooltip,
+                                has_document,
+                                &self.recent_books,
+                                hovered_drop_label.as_deref(),
                             );
                         });
                         if (self.camera.target_zoom - prev_target_zoom).abs() > 0.001 {
@@ -2186,6 +2343,8 @@ impl ApplicationHandler for BookApp {
                         let plate_changed = self.app_config.bookplate_heading != prev_heading
                             || self.app_config.bookplate_subheading != prev_subheading
                             || self.app_config.ex_libris_show_book_title != prev_show_title;
+                        let auto_reopen_changed =
+                            self.app_config.auto_reopen_last_book != prev_auto_reopen;
                         let invert_changed = self.settings.invert_touchpad_swipe != prev_invert;
                         if invert_changed {
                             self.app_config.invert_touchpad_swipe =
@@ -2199,7 +2358,7 @@ impl ApplicationHandler for BookApp {
                                 let _ = store.set_setting("invert_touchpad_swipe", val);
                             }
                         }
-                        if (plate_changed || invert_changed)
+                        if (plate_changed || invert_changed || auto_reopen_changed)
                             && let Err(err) = self.app_config.save_default()
                         {
                             log::warn!("failed to save Bifolia config: {err}");
@@ -2327,13 +2486,47 @@ fn sanitize_filename(name: &str) -> String {
 }
 
 fn main() -> Result<()> {
+    let cli = parse_cli_args(std::env::args_os())?;
+    if cli.show_help {
+        print_help();
+        return Ok(());
+    }
+    if cli.show_version {
+        println!("bifolia {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
-    let initial_pdf = std::env::args_os().nth(1).map(PathBuf::from);
     let event_loop = EventLoop::new().context("failed to create winit event loop")?;
     event_loop.set_control_flow(ControlFlow::Wait);
 
-    let mut app = BookApp::new(initial_pdf);
+    let mut app = BookApp::new(cli.pdf_path, cli.initial_page);
     event_loop.run_app(&mut app).context("event loop error")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn parse_cli_handles_pdf_page_help_and_version() {
+        let a = parse_cli_args(["bifolia", "book.pdf", "--page", "12"]).unwrap();
+        assert_eq!(a.pdf_path, Some(PathBuf::from("book.pdf")));
+        assert_eq!(a.initial_page, Some(11));
+
+        let b = parse_cli_args(["bifolia", "--page=1", "/tmp/x.pdf"]).unwrap();
+        assert_eq!(b.initial_page, Some(0));
+        assert_eq!(b.pdf_path, Some(PathBuf::from("/tmp/x.pdf")));
+
+        let c = parse_cli_args(["bifolia", "--help"]).unwrap();
+        assert!(c.show_help);
+
+        let d = parse_cli_args(["bifolia", "--version"]).unwrap();
+        assert!(d.show_version);
+
+        assert!(parse_cli_args(["bifolia", "--page", "0"]).is_err());
+        assert!(parse_cli_args(["bifolia", "--unknown"]).is_err());
+    }
 }
