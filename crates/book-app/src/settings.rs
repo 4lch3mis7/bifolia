@@ -235,16 +235,17 @@ impl CameraState {
             || (self.tilt_deg - before_t).abs() > 0.01
     }
 
-    /// Compute `(camera_pos, look_target)` for the telephoto `30°` FOV (~88% viewport height fill).
+    /// Compute `(camera_pos, look_target)` for the telephoto `30°` FOV with clean desk margin below.
     pub fn view_vectors(&self) -> (Vec3, Vec3) {
-        let base_target = Vec3::new(0.0, 0.05, 0.02);
+        // Shift target slightly forward (+Z) and pull back ~6% so the bottom toolbar & ribbon tail
+        // sit cleanly on dark walnut margin without clipping.
+        let base_target = Vec3::new(0.0, 0.05, 0.095);
         let safe_zoom = if self.zoom.is_finite() {
             self.zoom.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM)
         } else {
             Self::MIN_ZOOM
         };
-        // At 30° vertical FOV, distance 3.82 frames the ~1.73-tall hardcover spread at ~88% height.
-        let distance = (3.82 / safe_zoom).max(0.5);
+        let distance = (4.06 / safe_zoom).max(0.5);
         let tilt = if self.tilt_deg.is_finite() {
             self.tilt_deg
         } else {

@@ -178,9 +178,10 @@ fn fs_main(
     in: VertexOutput,
     @builtin(front_facing) is_front: bool,
 ) -> @location(0) vec4<f32> {
-    let front_sample = textureSample(front_tex, page_sampler, in.uv).rgb;
+    // Subtle negative LOD bias (-0.45) + 16x anisotropy keeps small body text razor-sharp at 100% zoom.
+    let front_sample = textureSampleBias(front_tex, page_sampler, in.uv, -0.45).rgb;
     let back_uv = vec2<f32>(1.0 - in.uv.x, in.uv.y);
-    let back_sample = textureSample(back_tex, page_sampler, back_uv).rgb;
+    let back_sample = textureSampleBias(back_tex, page_sampler, back_uv, -0.45).rgb;
 
     // Treat the PDF texture as ink transmittance over physically shaded warm paper stock.
     // `front_tex` / `back_tex` are sRGB textures, so sampled RGB is already linear.

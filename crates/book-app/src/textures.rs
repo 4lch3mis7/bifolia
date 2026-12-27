@@ -178,10 +178,10 @@ pub fn generate_walnut_textures(size: u32) -> WalnutTextures {
     }
 }
 
-/// Generate a classic swirled **marbled endpaper** texture (`width × height`) in sRGB.
+/// Generate a classic **Turkish/Ebru comb-marbled endpaper** texture (`width × height`) in sRGB.
 ///
-/// When `bookplate_title` is `Some(title)`, composites a framed cream **"Ex libris"**
-/// bookplate card with decorative ornament and crisp serif typography centered on the sheet.
+/// Uses alternating horizontal pigment bands displaced by multi-frequency sinusoidal
+/// comb-rake teeth and a secondary perpendicular wave warp for crisp flowing veins.
 pub fn generate_endpaper_texture(
     width: u32,
     height: u32,
@@ -191,61 +191,62 @@ pub fn generate_endpaper_texture(
     let h = height.max(64) as usize;
     let mut img = RgbaImage::new(w as u32, h as u32);
 
-    // Traditional marbled palette: warm olive, ochre, muted teal, cream, and dark veins.
-    let olive = [0.365_f32, 0.388, 0.258]; // #5D6342
-    let ochre = [0.729_f32, 0.545, 0.278]; // #BA8B47
-    let teal = [0.243_f32, 0.384, 0.384]; // #3E6262
-    let cream = [0.882_f32, 0.820, 0.698]; // #E1D1B2
-    let vein = [0.169_f32, 0.129, 0.094]; // #2B2118
+    // Classic vintage Ebru palette: slate-teal, warm ochre, olive green, cream, dark espresso.
+    let slate_teal = [0.173_f32, 0.290, 0.294]; // #2C4A4B
+    let ochre = [0.651_f32, 0.482, 0.235]; // #A67B3C
+    let olive = [0.290_f32, 0.329, 0.208]; // #4A5435
+    let cream = [0.851_f32, 0.773, 0.627]; // #D9C5A0
+    let espresso = [0.137_f32, 0.106, 0.086]; // #231B16
+    let palette = [slate_teal, espresso, ochre, cream, olive, espresso, slate_teal, cream, ochre, olive];
+    let num_bands = palette.len() as f32;
 
     let inv_w = 1.0 / w as f32;
     let inv_h = 1.0 / h as f32;
+    let tau = std::f32::consts::TAU;
 
     for y in 0..h {
         let v = y as f32 * inv_h;
         for x in 0..w {
             let u = x as f32 * inv_w;
 
-            // Multi-stage domain-warped fluid curl for classic combed/swirled marbling.
-            let qx = periodic_fbm(u, v, 3, 4, 41) * 0.42;
-            let qy = periodic_fbm(u + 0.37, v + 0.19, 3, 4, 83) * 0.42;
-            let rx = periodic_fbm(u + qx, v + qy, 5, 6, 127) * 0.28;
-            let ry = periodic_fbm(u + qx + 0.21, v + qy + 0.53, 5, 6, 167) * 0.28;
+            // Step 1: Fine sinusoidal comb-rake displacement along Y (classic nonpareil comb).
+            let organic = (periodic_fbm(u, v, 3, 4, 41) - 0.5) * 0.16;
+            let comb_primary = (u * 13.0 * tau).sin() * 0.055;
+            let comb_teeth = (u * 29.0 * tau + v * 1.4).sin() * 0.020;
+            let comb_fine = (u * 53.0 * tau - v * 2.2).sin() * 0.008;
+            let y_raked = v + comb_primary + comb_teeth + comb_fine + organic;
 
-            let flow = (u * 2.4 + rx * 2.6 + (v * 9.0 + ry * 7.5).sin() * 0.18).sin() * 0.5 + 0.5;
-            let swirl = (v * 4.0 + ry * 3.8 + qx * 2.2).cos() * 0.5 + 0.5;
-            let band = (flow * 0.62 + swirl * 0.38).clamp(0.0, 1.0);
+            // Step 2: Secondary perpendicular wave warp (flowing bouquet curl).
+            let u_warp = u + (y_raked * 3.5 * tau).sin() * 0.085 + (y_raked * 7.0 * tau).cos() * 0.032;
+            let v_final = y_raked + (u_warp * 5.0 * tau).sin() * 0.048;
 
-            // Blend smoothly across the four classic endpaper pigments.
-            let mut col = if band < 0.32 {
-                let t = band / 0.32;
-                lerp_rgb(teal, olive, t)
-            } else if band < 0.62 {
-                let t = (band - 0.32) / 0.30;
-                lerp_rgb(olive, ochre, t)
-            } else {
-                let t = (band - 0.62) / 0.38;
-                lerp_rgb(ochre, cream, t)
-            };
+            // Sample alternating horizontal pigment bands sharply with crisp vein edges.
+            let repeat_pos = (v_final * 2.2).rem_euclid(1.0) * num_bands;
+            let idx0 = (repeat_pos.floor() as usize) % palette.len();
+            let idx1 = (idx0 + 1) % palette.len();
+            let frac = repeat_pos.fract();
+            // Crisp pigment transition edge with a tiny soft anti-aliased feather.
+            let blend = smoothstep(0.38, 0.62, frac);
+            let mut col = lerp_rgb(palette[idx0], palette[idx1], blend);
 
-            // Fine dark combed veins tracing contour ridges.
-            let ridge = ((flow * 16.0 + swirl * 10.0).sin()).abs();
-            let vein_mask = (1.0 - ridge / 0.14).clamp(0.0, 1.0);
-            col = lerp_rgb(col, vein, vein_mask * 0.38);
+            // Hairline dark espresso vein outline tracing band boundaries.
+            let boundary_dist = (frac - 0.5).abs();
+            let vein = (1.0 - boundary_dist / 0.055).clamp(0.0, 1.0);
+            col = lerp_rgb(col, espresso, vein * 0.34);
 
-            // Subtle aged paper grain + soft border darkening where endpaper meets leather rim.
-            let grain = (periodic_noise(u, v, 96, 128, 311) - 0.5) * 0.04;
-            let edge_x = smoothstep(0.0, 0.06, u) * smoothstep(0.0, 0.06, 1.0 - u);
-            let edge_y = smoothstep(0.0, 0.05, v) * smoothstep(0.0, 0.05, 1.0 - v);
-            let rim_ao = 0.68 + 0.32 * edge_x * edge_y;
+            // Subtle fine rag-paper texture + soft leather-rim contact darkening.
+            let grain = (periodic_noise(u, v, 110, 140, 311) - 0.5) * 0.035;
+            let edge_x = smoothstep(0.0, 0.055, u) * smoothstep(0.0, 0.055, 1.0 - u);
+            let edge_y = smoothstep(0.0, 0.045, v) * smoothstep(0.0, 0.045, 1.0 - v);
+            let rim_ao = 0.72 + 0.28 * edge_x * edge_y;
 
             img.put_pixel(
                 x as u32,
                 y as u32,
                 image::Rgba([
-                    ((col[0] + grain) * rim_ao).clamp(0.0, 1.0).mul_add(255.0, 0.0) as u8,
-                    ((col[1] + grain) * rim_ao).clamp(0.0, 1.0).mul_add(255.0, 0.0) as u8,
-                    ((col[2] + grain) * rim_ao).clamp(0.0, 1.0).mul_add(255.0, 0.0) as u8,
+                    (((col[0] + grain) * rim_ao).clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (((col[1] + grain) * rim_ao).clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (((col[2] + grain) * rim_ao).clamp(0.0, 1.0) * 255.0).round() as u8,
                     255,
                 ]),
             );
@@ -285,17 +286,17 @@ fn draw_ex_libris_bookplate(img: &mut RgbaImage, title: &str) {
     let y0 = (cy - card_h * 0.5).round() as i32;
     let y1 = (cy + card_h * 0.5).round() as i32;
 
-    // Soft grounded drop shadow beneath the glued bookplate card.
-    let shadow_pad = (card_w * 0.035) as i32;
-    for y in (y0 - shadow_pad).max(0)..(y1 + shadow_pad + 6).min(h as i32) {
-        for x in (x0 - shadow_pad).max(0)..(x1 + shadow_pad + 5).min(w as i32) {
-            let sx = x as f32 - 3.0;
-            let sy = y as f32 - 5.0;
+    // Hairline 1–2px soft contact shadow so the bookplate looks glued flat to the endpaper.
+    let shadow_pad = 3i32;
+    for y in (y0 - 1).max(0)..(y1 + shadow_pad + 1).min(h as i32) {
+        for x in (x0 - 1).max(0)..(x1 + shadow_pad + 1).min(w as i32) {
+            let sx = x as f32 - 1.0;
+            let sy = y as f32 - 1.5;
             let dx = (x0 as f32 - sx).max(0.0).max(sx - x1 as f32);
             let dy = (y0 as f32 - sy).max(0.0).max(sy - y1 as f32);
             let dist = (dx * dx + dy * dy).sqrt();
             if dist < shadow_pad as f32 {
-                let a = (1.0 - dist / shadow_pad as f32).powi(2) * 0.42;
+                let a = (1.0 - dist / shadow_pad as f32).powi(2) * 0.24;
                 let px = img.get_pixel_mut(x as u32, y as u32);
                 for c in 0..3 {
                     px[c] = (px[c] as f32 * (1.0 - a)).round() as u8;
@@ -367,17 +368,17 @@ fn draw_ex_libris_bookplate(img: &mut RgbaImage, title: &str) {
         border_gold,
     );
 
-    // Crisp serif typography using `ab_glyph` with system serif font discovery.
-    if let Some((regular, bold)) = load_system_serif_fonts() {
-        let heading_scale = card_h * 0.19;
+    // Refined italic/serif "Ex libris" heading + centered title + minimal vintage sunburst fleuron.
+    if let Some((regular, italic)) = load_system_serif_fonts() {
+        let heading_scale = card_h * 0.165;
         draw_centered_text(
             img,
-            &bold,
+            &italic,
             "Ex libris",
             cx,
-            y0 as f32 + card_h * 0.43,
+            y0 as f32 + card_h * 0.40,
             heading_scale,
-            [52, 36, 22],
+            [64, 45, 28],
         );
 
         let clean_title = title.trim();
@@ -386,10 +387,10 @@ fn draw_ex_libris_bookplate(img: &mut RgbaImage, title: &str) {
         } else {
             clean_title
         };
-        let title_scale = card_h * 0.088;
+        let title_scale = card_h * 0.082;
         let max_line_px = card_w * 0.78;
         let lines = wrap_text_lines(&regular, display, title_scale, max_line_px, 2);
-        let start_y = y0 as f32 + card_h * 0.69;
+        let start_y = y0 as f32 + card_h * 0.65;
         for (i, line) in lines.iter().enumerate() {
             draw_centered_text(
                 img,
@@ -398,10 +399,42 @@ fn draw_ex_libris_bookplate(img: &mut RgbaImage, title: &str) {
                 cx,
                 start_y + i as f32 * (title_scale * 1.28),
                 title_scale,
-                [68, 48, 32],
+                [76, 54, 36],
             );
         }
+
+        // Minimal symmetric vintage sunburst/fleuron centered below the title.
+        let sun_y = y0 as f32 + card_h * 0.855;
+        draw_sunburst_ornament(img, cx, sun_y, card_h * 0.048, border_gold, border_dark);
     }
+}
+
+fn draw_sunburst_ornament(
+    img: &mut RgbaImage,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    gold: [u8; 3],
+    dark: [u8; 3],
+) {
+    let (w, h) = img.dimensions();
+    let rays = 12usize;
+    for i in 0..rays {
+        let angle = (i as f32 / rays as f32) * std::f32::consts::TAU;
+        let ray_len = if i % 2 == 0 { radius } else { radius * 0.62 };
+        let steps = (ray_len * 2.0).ceil().max(4.0) as i32;
+        for s in 1..=steps {
+            let t = s as f32 / steps as f32;
+            let px_x = (cx + angle.cos() * ray_len * t).round() as i32;
+            let px_y = (cy + angle.sin() * ray_len * t).round() as i32;
+            if px_x >= 0 && px_y >= 0 && px_x < w as i32 && px_y < h as i32 {
+                let col = if i % 2 == 0 { dark } else { gold };
+                img.put_pixel(px_x as u32, px_y as u32, image::Rgba([col[0], col[1], col[2], 255]));
+            }
+        }
+    }
+    draw_diamond(img, cx, cy, 4.2, dark);
+    draw_diamond(img, cx, cy, 2.0, gold);
 }
 
 fn draw_rect_outline(
@@ -454,19 +487,19 @@ fn load_system_serif_fonts() -> Option<(ab_glyph::FontVec, ab_glyph::FontVec)> {
         "/usr/share/fonts/TTF/DejaVuSerif.ttf",
         "/usr/share/fonts/liberation/LiberationSerif-Regular.ttf",
     ];
-    let bold_candidates = [
-        "/usr/share/fonts/noto/NotoSerif-Bold.ttf",
-        "/usr/share/fonts/TTF/DejaVuSerif-Bold.ttf",
-        "/usr/share/fonts/liberation/LiberationSerif-Bold.ttf",
+    let italic_candidates = [
+        "/usr/share/fonts/noto/NotoSerif-Italic.ttf",
+        "/usr/share/fonts/TTF/DejaVuSerif-Italic.ttf",
+        "/usr/share/fonts/liberation/LiberationSerif-Italic.ttf",
     ];
     let reg_bytes = regular_candidates.iter().find_map(|p| std::fs::read(p).ok())?;
-    let bold_bytes = bold_candidates
+    let italic_bytes = italic_candidates
         .iter()
         .find_map(|p| std::fs::read(p).ok())
         .unwrap_or_else(|| reg_bytes.clone());
     let reg = ab_glyph::FontVec::try_from_vec(reg_bytes).ok()?;
-    let bold = ab_glyph::FontVec::try_from_vec(bold_bytes).ok()?;
-    Some((reg, bold))
+    let italic = ab_glyph::FontVec::try_from_vec(italic_bytes).ok()?;
+    Some((reg, italic))
 }
 
 fn measure_text_width(font: &ab_glyph::FontVec, text: &str, scale_px: f32) -> f32 {

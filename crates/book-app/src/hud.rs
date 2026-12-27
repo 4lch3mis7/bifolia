@@ -108,46 +108,65 @@ impl HudState {
     }
 }
 
-/// Apply a minimal dark-glass theme (`rgba(22, 20, 18, 0.72)` with subtle warm border).
+/// Apply a minimal dark-glass theme with crisp contrast for drawers and text inputs.
 pub fn configure_theme(ctx: &Context) {
     let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = Color32::from_rgba_unmultiplied(22, 20, 18, 184);
-    visuals.window_fill = Color32::from_rgba_unmultiplied(22, 20, 18, 212);
-    visuals.window_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(220, 194, 154, 38));
+    visuals.panel_fill = Color32::from_rgba_unmultiplied(18, 16, 15, 237);
+    visuals.window_fill = Color32::from_rgba_unmultiplied(18, 16, 15, 237);
+    visuals.extreme_bg_color = Color32::from_rgba_unmultiplied(36, 32, 29, 242);
+    visuals.window_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 232, 200, 36));
     visuals.widgets.noninteractive.bg_stroke =
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(220, 194, 154, 24));
-    visuals.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(44, 38, 32, 160);
-    visuals.widgets.inactive.bg_stroke = Stroke::NONE;
-    visuals.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(78, 60, 44, 205);
-    visuals.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(136, 98, 60, 235);
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(146, 102, 56, 220);
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 232, 200, 28));
+    visuals.widgets.noninteractive.fg_stroke =
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(238, 228, 214, 240));
+    visuals.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(36, 32, 29, 242);
+    visuals.widgets.inactive.bg_stroke =
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 232, 200, 26));
+    visuals.widgets.inactive.fg_stroke =
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(240, 230, 216, 245));
+    visuals.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(68, 56, 46, 240);
+    visuals.widgets.hovered.bg_stroke =
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 232, 200, 64));
+    visuals.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(136, 98, 60, 245);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(146, 102, 56, 235);
     visuals.window_corner_radius = CornerRadius::same(12);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(10);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(10);
-    visuals.widgets.active.corner_radius = CornerRadius::same(10);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(9);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(9);
+    visuals.widgets.active.corner_radius = CornerRadius::same(9);
     ctx.set_visuals(visuals);
 }
 
 fn glass_pill_frame() -> egui::Frame {
     egui::Frame::new()
-        .fill(Color32::from_rgba_unmultiplied(22, 20, 18, 184))
+        .fill(Color32::from_rgba_unmultiplied(20, 18, 16, 219))
         .stroke(Stroke::new(
             1.0,
-            Color32::from_rgba_unmultiplied(220, 194, 154, 36),
+            Color32::from_rgba_unmultiplied(255, 232, 200, 36),
         ))
         .corner_radius(CornerRadius::same(18))
-        .inner_margin(egui::Margin::symmetric(10, 5))
+        .inner_margin(egui::Margin::symmetric(11, 6))
 }
 
 fn glass_drawer_frame() -> egui::Frame {
     egui::Frame::new()
-        .fill(Color32::from_rgba_unmultiplied(22, 20, 18, 218))
+        .fill(Color32::from_rgba_unmultiplied(18, 16, 15, 237))
         .stroke(Stroke::new(
             1.0,
-            Color32::from_rgba_unmultiplied(220, 194, 154, 42),
+            Color32::from_rgba_unmultiplied(255, 232, 200, 36),
         ))
         .corner_radius(CornerRadius::same(14))
-        .inner_margin(egui::Margin::same(12))
+        .inner_margin(egui::Margin::same(14))
+}
+
+fn list_card_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(30, 26, 24, 224))
+        .stroke(Stroke::new(
+            1.0,
+            Color32::from_rgba_unmultiplied(255, 232, 200, 24),
+        ))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(10, 7))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -316,9 +335,9 @@ pub fn build_hud(
             });
         });
 
-    // 4. Bottom-center slim page scrubber + compact tool pill
+    // 4. Bottom-center slim page scrubber + compact tool pill (16px breathing room from edge).
     egui::Area::new(egui::Id::unique("hud_bottom_center"))
-        .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -14.0))
+        .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -16.0))
         .show(ctx, |ui| {
             glass_pill_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -340,7 +359,7 @@ pub fn build_hud(
                         ui.label(
                             RichText::new(format!("{page_num}/{page_count}"))
                                 .font(FontId::proportional(11.5))
-                                .color(Color32::from_rgba_unmultiplied(228, 214, 190, 210)),
+                                .color(Color32::from_rgba_unmultiplied(234, 222, 200, 225)),
                         );
                     }
 
@@ -358,7 +377,7 @@ pub fn build_hud(
                         hud.tool_mode = ToolMode::Read;
                     }
                     if ui
-                        .selectable_label(hud.tool_mode == ToolMode::Highlight, "Hi")
+                        .selectable_label(hud.tool_mode == ToolMode::Highlight, "Highlight")
                         .on_hover_text("Click PDF text boxes to highlight")
                         .clicked()
                     {
@@ -612,16 +631,32 @@ fn draw_notes_panel(
     annotations: &[AnnotationRecord],
     actions: &mut Vec<HudAction>,
 ) {
-    ui.heading("Notes & Bookmarks");
+    ui.label(
+        RichText::new("Notes & Bookmarks")
+            .size(16.0)
+            .color(Color32::from_rgb(246, 237, 222))
+            .strong(),
+    );
+    ui.add_space(4.0);
     ui.separator();
+    ui.add_space(4.0);
 
+    // High-contrast ink color chips with dark charcoal text (#1A1714) on bright pastel fills.
     ui.horizontal(|ui| {
-        ui.label("Ink:");
+        ui.label(RichText::new("Ink:").color(Color32::from_rgb(222, 210, 194)));
+        let ink_text = Color32::from_rgb(0x1A, 0x17, 0x14);
         for (i, (name, rgba)) in INK_PALETTE.iter().enumerate() {
             let swatch = Color32::from_rgb(rgba[0], rgba[1], rgba[2]);
-            let btn = egui::Button::new(RichText::new(*name).color(Color32::BLACK).small())
+            let selected = hud.ink_index == i;
+            let border = if selected {
+                Stroke::new(1.5, Color32::from_rgb(255, 248, 232))
+            } else {
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 0, 0, 90))
+            };
+            let btn = egui::Button::new(RichText::new(*name).color(ink_text).strong().small())
                 .fill(swatch)
-                .selected(hud.ink_index == i);
+                .stroke(border)
+                .corner_radius(CornerRadius::same(7));
             if ui.add(btn).clicked() {
                 hud.ink_index = i;
             }
@@ -640,16 +675,28 @@ fn draw_notes_panel(
             actions.push(HudAction::ImportJson);
         }
     });
+    ui.add_space(4.0);
     ui.separator();
 
     if let Some(page_idx) = current_page {
-        ui.label(format!("Add bookmark at p. {}", page_idx + 1));
+        let placeholder_col = Color32::from_rgba_unmultiplied(215, 202, 185, 140);
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(format!("Add bookmark · p. {}", page_idx + 1))
+                .color(Color32::from_rgb(232, 220, 204))
+                .small(),
+        );
         ui.add(
-            egui::TextEdit::singleline(&mut hud.new_bookmark_label).hint_text("Label (optional)"),
+            egui::TextEdit::singleline(&mut hud.new_bookmark_label)
+                .background_color(Color32::from_rgba_unmultiplied(36, 32, 29, 242))
+                .text_color(Color32::from_rgb(245, 236, 222))
+                .hint_text(RichText::new("Label (optional)").color(placeholder_col)),
         );
         ui.add(
             egui::TextEdit::singleline(&mut hud.new_bookmark_note)
-                .hint_text("Margin note (optional)"),
+                .background_color(Color32::from_rgba_unmultiplied(36, 32, 29, 242))
+                .text_color(Color32::from_rgb(245, 236, 222))
+                .hint_text(RichText::new("Margin note (optional)").color(placeholder_col)),
         );
         if ui.button("Save Bookmark (B)").clicked() {
             actions.push(HudAction::AddBookmark {
@@ -660,23 +707,36 @@ fn draw_notes_panel(
             hud.new_bookmark_label.clear();
             hud.new_bookmark_note.clear();
         }
+        ui.add_space(4.0);
         ui.separator();
     }
 
     egui::ScrollArea::vertical().show(ui, |ui| {
-        ui.label(RichText::new(format!("Bookmarks ({})", bookmarks.len())).strong());
+        ui.label(
+            RichText::new(format!("Bookmarks ({})", bookmarks.len()))
+                .color(Color32::from_rgb(238, 226, 208))
+                .strong(),
+        );
+        ui.add_space(3.0);
         if bookmarks.is_empty() {
-            ui.weak("No bookmarks yet (press B).");
+            ui.label(
+                RichText::new("No bookmarks yet (press B).")
+                    .color(Color32::from_rgba_unmultiplied(205, 192, 174, 170))
+                    .small(),
+            );
         }
         for bm in bookmarks {
-            ui.group(|ui| {
+            list_card_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let title = if bm.label.is_empty() {
                         format!("Page {}", bm.page_index + 1)
                     } else {
-                        format!("{} (p. {})", bm.label, bm.page_index + 1)
+                        format!("{} · p. {}", bm.label, bm.page_index + 1)
                     };
-                    if ui.link(title).clicked() {
+                    if ui
+                        .link(RichText::new(title).color(Color32::from_rgb(246, 236, 220)).strong())
+                        .clicked()
+                    {
                         actions.push(HudAction::JumpToPage(bm.page_index));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -686,18 +746,32 @@ fn draw_notes_panel(
                     });
                 });
                 if !bm.note.is_empty() {
-                    ui.label(RichText::new(&bm.note).small().weak());
+                    ui.label(
+                        RichText::new(&bm.note)
+                            .color(Color32::from_rgba_unmultiplied(220, 208, 190, 215))
+                            .small(),
+                    );
                 }
             });
+            ui.add_space(4.0);
         }
 
         ui.add_space(8.0);
-        ui.label(RichText::new(format!("Annotations ({})", annotations.len())).strong());
+        ui.label(
+            RichText::new(format!("Annotations ({})", annotations.len()))
+                .color(Color32::from_rgb(238, 226, 208))
+                .strong(),
+        );
+        ui.add_space(3.0);
         if annotations.is_empty() {
-            ui.weak("Use Hi or Pen in the bottom pill to annotate.");
+            ui.label(
+                RichText::new("Use Highlight or Pen in the bottom pill to annotate.")
+                    .color(Color32::from_rgba_unmultiplied(205, 192, 174, 170))
+                    .small(),
+            );
         }
         for ann in annotations {
-            ui.group(|ui| {
+            list_card_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let label = match &ann.kind {
                         AnnotationKind::Highlight { .. } => {
@@ -707,7 +781,10 @@ fn draw_notes_panel(
                             format!("Stroke ({} pts) · p. {}", points.len(), ann.page_index + 1)
                         }
                     };
-                    if ui.link(label).clicked() {
+                    if ui
+                        .link(RichText::new(label).color(Color32::from_rgb(246, 236, 220)).strong())
+                        .clicked()
+                    {
                         actions.push(HudAction::JumpToPage(ann.page_index));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -726,9 +803,14 @@ fn draw_notes_panel(
                 if let AnnotationKind::Highlight { text, .. } = &ann.kind
                     && !text.trim().is_empty()
                 {
-                    ui.label(RichText::new(text.trim()).small().weak());
+                    ui.label(
+                        RichText::new(text.trim())
+                            .color(Color32::from_rgba_unmultiplied(220, 208, 190, 215))
+                            .small(),
+                    );
                 }
             });
+            ui.add_space(4.0);
         }
     });
 }
@@ -761,7 +843,7 @@ fn draw_view_panel(ui: &mut egui::Ui, camera: &mut CameraState) {
     ui.small("← / → / Space : Turn page");
     ui.small("↑ / ↓ : Adjust camera tilt");
     ui.small("Edge drag (Hand) : Curl page");
-    ui.small("Hi / Pen : Highlight or draw");
+    ui.small("Highlight / Pen : Mark or draw");
     ui.small("Wheel / + / - / 0 : Zoom & reset");
     ui.small("Right/Middle drag : Pan");
     ui.small("B : Quick bookmark");

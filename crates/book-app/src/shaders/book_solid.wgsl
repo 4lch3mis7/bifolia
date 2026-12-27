@@ -187,11 +187,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let contact_ao = mix(0.18, 1.0, contact_tight) * mix(0.58, 1.0, contact_wide);
         albedo *= contact_ao;
 
-        // Smooth radial desk-lamp pool centered over the upper-middle of the book,
-        // falling off into deep warm darkness near the viewport corners.
-        let pool_center = vec2<f32>(-0.18, -0.22);
-        let d_pool = length((in.world_pos.xz - pool_center) * vec2<f32>(0.88, 1.08));
-        radial_falloff = mix(1.0, 0.14, smoothstep(0.85, 3.35, d_pool));
+        // Slightly widened warm desk-lamp pool so horizontal walnut grain & contact shadow
+        // remain subtly visible instead of falling off to pure black at the top edge.
+        let pool_center = vec2<f32>(-0.10, -0.10);
+        let d_pool = length((in.world_pos.xz - pool_center) * vec2<f32>(0.82, 0.96));
+        radial_falloff = mix(1.0, 0.24, smoothstep(1.15, 4.35, d_pool));
     } else if in.material_id < 1.5 {
         // Thick dark charcoal-brown pebble-grain leather hardcover boards (#1F1C1A linear).
         let lp = in.world_pos.xz * 78.0;
@@ -217,11 +217,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         roughness = 0.90;
         f0 = vec3<f32>(0.025);
     } else if in.material_id < 3.5 {
-        // Deep burgundy silk bookmark ribbon with subtle twill sheen.
+        // Deep burgundy silk bookmark ribbon with matching spine gutter AO along its upper half.
         let weave = sin(in.uv.x * 90.0 + in.uv.y * 220.0);
-        albedo = vec3<f32>(0.34, 0.040, 0.050) + vec3<f32>(weave * 0.014);
-        roughness = 0.38;
-        f0 = vec3<f32>(0.055);
+        let spine_ao = mix(0.36, 1.0, smoothstep(0.0, 0.72, in.uv.y));
+        albedo = (vec3<f32>(0.32, 0.036, 0.044) + vec3<f32>(weave * 0.012)) * spine_ao;
+        roughness = 0.42;
+        f0 = vec3<f32>(0.045);
     } else {
         // Woven striped headband / tailband nestled at top and bottom of the spine crease.
         let stripe = step(0.48, fract((in.uv.x + in.uv.y * 0.35) * 9.0));

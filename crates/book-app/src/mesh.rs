@@ -409,10 +409,11 @@ fn push_bookmark_ribbon(
     half_page_h: f32,
     gutter_y: f32,
 ) {
-    let segs = 36usize;
-    let half_w = 0.0145_f32;
-    let z_start = -half_page_h + 0.01;
-    let z_end = half_page_h + 0.19;
+    let segs = 32usize;
+    let half_w = 0.015_f32;
+    let z_start = -half_page_h + 0.02;
+    // Shortened so the V-notched tail rests cleanly above the bottom floating toolbar.
+    let z_end = half_page_h + 0.132;
 
     let mut centers = Vec::with_capacity(segs + 1);
     let mut twists = Vec::with_capacity(segs + 1);
@@ -421,28 +422,29 @@ fn push_bookmark_ribbon(
         let t = i as f32 / segs as f32;
         let z = z_start + (z_end - z_start) * t;
         let (y, x, twist) = if z <= half_page_h {
-            // Hugs the deep spine gutter contour cleanly.
             let u_spine = ((z + half_page_h) / (2.0 * half_page_h)).clamp(0.0, 1.0);
-            let wave = (u_spine * 8.0).sin() * 0.0016;
-            let drop_ends = 0.010 * (1.0 - (2.0 * u_spine - 1.0).abs()).min(1.0);
-            let y_pos = (gutter_y - 0.008) + drop_ends * 0.35 + wave;
-            let x_pos = (u_spine * 4.7).sin() * 0.004;
-            let twist_rad = (u_spine * 3.8).sin() * 0.10;
+            let wave = (u_spine * 7.2).sin() * 0.0014;
+            let drop_ends = 0.009 * (1.0 - (2.0 * u_spine - 1.0).abs()).min(1.0);
+            let y_pos = (gutter_y - 0.012) + drop_ends * 0.30 + wave;
+            let x_pos = (u_spine * 4.4).sin() * 0.003;
+            let twist_rad = (u_spine * 3.6).sin() * 0.08;
             (y_pos, x_pos, twist_rad)
         } else {
-            // Curves gently over the bottom tailband onto the dark walnut desk with slight S-twist.
             let s = ((z - half_page_h) / (z_end - half_page_h)).clamp(0.0, 1.0);
             let smooth = s * s * (3.0 - 2.0 * s);
-            let y_pos = (gutter_y - 0.004) * (1.0 - smooth) + 0.004 * smooth;
-            let x_pos = 0.004 + 0.052 * s.powf(1.55);
-            let twist_rad = 0.14 * (s * std::f32::consts::PI).sin();
+            let y_pos = (gutter_y - 0.008) * (1.0 - smooth) + 0.004 * smooth;
+            let x_pos = 0.003 + 0.048 * s.powf(1.45);
+            let twist_rad = 0.12 * (s * std::f32::consts::PI).sin();
             (y_pos, x_pos, twist_rad)
         };
         centers.push([x, y, z]);
         twists.push(twist);
     }
 
+    // 3 vertices across the ribbon width (left edge, softly crowned center, right edge)
+    // so light rolls smoothly across the curved silk fabric.
     let base = verts.len() as u32;
+    let crown = 0.0022_f32;
     for i in 0..=segs {
         let t = i as f32 / segs as f32;
         let c = centers[i];
@@ -454,85 +456,112 @@ fn push_bookmark_ribbon(
         let twist = twists[i];
         let (st, ct) = twist.sin_cos();
 
-        // Slightly tilted normal for realistic silk fold shading.
-        let nx = st * 0.85;
-        let ny = (tz / len) * ct;
-        let nz = -ty / len;
-        let n_len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-5);
-        let normal = [nx / n_len, ny / n_len, nz / n_len];
-
+        let ny_base = (tz / len) * ct;
+        let nz_base = -ty / len;
         let rx = half_w * ct;
         let ry = half_w * st;
 
+        let make_norm = |side_tilt: f32| -> [f32; 3] {
+            let nx = st * 0.65 + side_tilt;
+            let ny = ny_base;
+            let nz = nz_base;
+            let n_len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-5);
+            [nx / n_len, ny / n_len, nz / n_len]
+        };
+
+        // Slight taper toward the swallowtail end.
+        let width_scale = if t > 0.85 {
+            1.0 - (t - 0.85) * 0.35
+        } else {
+            1.0
+        };
+
         verts.push(SolidVertex {
-            position: [c[0] - rx, c[1] - ry, c[2]],
-            normal,
+            position: [c[0] - rx * width_scale, c[1] - ry * width_scale, c[2]],
+            normal: make_norm(-0.22),
             uv: [0.0, t],
             material_id: 3.0,
         });
         verts.push(SolidVertex {
-            position: [c[0] + rx, c[1] + ry, c[2]],
-            normal,
+            position: [c[0], c[1] + crown, c[2]],
+            normal: make_norm(0.0),
+            uv: [0.5, t],
+            material_id: 3.0,
+        });
+        verts.push(SolidVertex {
+            position: [c[0] + rx * width_scale, c[1] + ry * width_scale, c[2]],
+            normal: make_norm(0.22),
             uv: [1.0, t],
             material_id: 3.0,
         });
     }
 
     for i in 0..segs as u32 {
-        let i0 = base + i * 2;
-        let i1 = i0 + 1;
-        let i2 = i0 + 2;
-        let i3 = i0 + 3;
-        idxs.extend_from_slice(&[i0, i2, i1, i1, i2, i3]);
+        let r0 = base + i * 3;
+        let r1 = r0 + 3;
+        // Left half strip
+        idxs.extend_from_slice(&[r0, r1, r0 + 1, r0 + 1, r1, r1 + 1]);
+        // Right half strip
+        idxs.extend_from_slice(&[r0 + 1, r1 + 1, r0 + 2, r0 + 2, r1 + 1, r1 + 2]);
     }
 
-    // Swallowtail ribbon tip: two subtle triangular points extending past `z_end`.
+    // Compact V-notched swallowtail tip resting on the desk.
     let last_c = centers[segs];
-    let tip_len = 0.024_f32;
+    let tip_w = half_w * 0.94;
+    let tip_len = 0.020_f32;
     let tip_base = verts.len() as u32;
     let n = [0.0, 1.0, 0.0];
     verts.extend_from_slice(&[
         SolidVertex {
-            position: [last_c[0] - half_w, last_c[1], last_c[2]],
+            position: [last_c[0] - tip_w, last_c[1], last_c[2]],
             normal: n,
             uv: [0.0, 1.0],
             material_id: 3.0,
         },
         SolidVertex {
-            position: [last_c[0] + half_w, last_c[1], last_c[2]],
+            position: [last_c[0], last_c[1] + crown * 0.4, last_c[2]],
+            normal: n,
+            uv: [0.5, 1.0],
+            material_id: 3.0,
+        },
+        SolidVertex {
+            position: [last_c[0] + tip_w, last_c[1], last_c[2]],
             normal: n,
             uv: [1.0, 1.0],
             material_id: 3.0,
         },
         SolidVertex {
-            position: [last_c[0] - half_w * 0.92 + 0.008, 0.004, last_c[2] + tip_len],
+            position: [last_c[0] - tip_w + 0.008, 0.004, last_c[2] + tip_len],
             normal: n,
-            uv: [0.0, 1.05],
+            uv: [0.0, 1.04],
             material_id: 3.0,
         },
         SolidVertex {
-            position: [last_c[0] + 0.004, 0.004, last_c[2] + 0.006],
+            position: [last_c[0] + 0.004, 0.004, last_c[2] + 0.005],
             normal: n,
             uv: [0.5, 1.02],
             material_id: 3.0,
         },
         SolidVertex {
-            position: [last_c[0] + half_w * 0.92 + 0.010, 0.004, last_c[2] + tip_len],
+            position: [last_c[0] + tip_w + 0.009, 0.004, last_c[2] + tip_len],
             normal: n,
-            uv: [1.0, 1.05],
+            uv: [1.0, 1.04],
             material_id: 3.0,
         },
     ]);
     idxs.extend_from_slice(&[
         tip_base,
-        tip_base + 2,
-        tip_base + 3,
-        tip_base,
-        tip_base + 3,
-        tip_base + 1,
-        tip_base + 1,
         tip_base + 3,
         tip_base + 4,
+        tip_base,
+        tip_base + 4,
+        tip_base + 1,
+        tip_base + 1,
+        tip_base + 4,
+        tip_base + 2,
+        tip_base + 2,
+        tip_base + 4,
+        tip_base + 5,
     ]);
 }
 
