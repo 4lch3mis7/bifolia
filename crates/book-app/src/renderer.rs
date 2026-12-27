@@ -545,18 +545,34 @@ impl BookRenderer {
         &mut self,
         frame: &BookFrame,
         egui_jobs: &[egui::ClippedPrimitive],
-        egui_textures: &egui::TexturesDelta,
+        egui_textures: &mut egui::TexturesDelta,
         pixels_per_point: f32,
     ) -> RenderOutcome {
+        // Always apply/clear texture deltas so `TexturesDelta::drop` never panics
+        // even if surface acquisition returns early (e.g. Occluded/Outdated/Timeout).
+        for (id, deltas) in egui_textures.set.drain() {
+            for image_delta in &deltas {
+                self.egui_renderer
+                    .update_texture(&self.device, &self.queue, id, image_delta);
+            }
+        }
+        let to_free: Vec<_> = egui_textures.free.drain().collect();
+
         let frame_tex = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(tex)
             | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                for id in &to_free {
+                    self.egui_renderer.free_texture(id);
+                }
                 return RenderOutcome::Reconfigure;
             }
             wgpu::CurrentSurfaceTexture::Timeout
             | wgpu::CurrentSurfaceTexture::Occluded
             | wgpu::CurrentSurfaceTexture::Validation => {
+                for id in &to_free {
+                    self.egui_renderer.free_texture(id);
+                }
                 return RenderOutcome::Rendered;
             }
         };
@@ -677,12 +693,6 @@ impl BookRenderer {
             size_in_pixels: [self.config.width.max(1), self.config.height.max(1)],
             pixels_per_point: pixels_per_point.max(0.5),
         };
-        for (id, deltas) in &egui_textures.set {
-            for image_delta in deltas {
-                self.egui_renderer
-                    .update_texture(&self.device, &self.queue, *id, image_delta);
-            }
-        }
         self.egui_renderer.update_buffers(
             &self.device,
             &self.queue,
@@ -771,7 +781,7 @@ impl BookRenderer {
                 .render(&mut static_pass, egui_jobs, &screen_descriptor);
         }
 
-        for id in &egui_textures.free {
+        for id in &to_free {
             self.egui_renderer.free_texture(id);
         }
 

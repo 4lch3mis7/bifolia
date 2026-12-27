@@ -922,7 +922,7 @@ impl ApplicationHandler for BookApp {
                 }
 
                 // Run `egui` overlay pass.
-                let (egui_jobs, egui_textures, ppp, hud_actions) =
+                let (egui_jobs, mut egui_textures, ppp, hud_actions) =
                     if let (Some(win), Some(egui_state)) =
                         (self.window.as_ref(), self.egui_state.as_mut())
                     {
@@ -995,13 +995,14 @@ impl ApplicationHandler for BookApp {
 
                 if let Some(renderer) = self.renderer.as_mut()
                     && matches!(
-                        renderer.render(&frame, &egui_jobs, &egui_textures, ppp),
+                        renderer.render(&frame, &egui_jobs, &mut egui_textures, ppp),
                         RenderOutcome::Reconfigure
                     )
                 {
                     let (w, h) = renderer.size();
                     renderer.resize(w, h);
                 }
+                egui_textures.clear();
             }
             _ => {}
         }
