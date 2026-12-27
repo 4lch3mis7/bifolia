@@ -10,7 +10,7 @@ use winit::window::Window;
 
 use crate::mesh::{PageGridVertex, SolidVertex, build_book_scene_geometry, build_page_grid};
 use crate::settings::{CameraState, ReadingSettings};
-use crate::textures::{WALNUT_TEX_SIZE, generate_walnut_textures};
+use crate::textures::{WALNUT_TEX_SIZE, generate_endpaper_texture, generate_walnut_textures};
 
 /// Outcome of attempting to render a frame.
 pub enum RenderOutcome {
@@ -117,6 +117,8 @@ pub struct BookRenderer {
 
     placeholder_view: wgpu::TextureView,
     blank_paper_view: wgpu::TextureView,
+    endpaper_plain_view: wgpu::TextureView,
+    endpaper_ex_libris_view: wgpu::TextureView,
     page_textures: HashMap<usize, PageTexture>,
     egui_renderer: egui_wgpu::Renderer,
     last_view_proj: Mat4,
@@ -128,7 +130,7 @@ const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const MSAA_SAMPLES: u32 = 4;
 const SHADOW_MAP_SIZE: u32 = 2048;
 const PAGE_HEIGHT: f32 = 1.62;
-const COVER_HEIGHT: f32 = 0.030;
+const COVER_HEIGHT: f32 = 0.036;
 const GRID_SUBDIVISIONS: u32 = 48;
 
 impl BookRenderer {
@@ -789,6 +791,12 @@ impl BookRenderer {
         let placeholder_view = create_page_view(&device, &queue, &placeholder_img, "placeholder");
         let blank_img = RgbaImage::from_pixel(1, 1, image::Rgba([238, 231, 217, 255]));
         let blank_paper_view = create_page_view(&device, &queue, &blank_img, "blank_paper");
+        let endpaper_plain_img = generate_endpaper_texture(768, 1024, None);
+        let endpaper_plain_view =
+            create_page_view(&device, &queue, &endpaper_plain_img, "endpaper_plain");
+        let endpaper_ex_img = generate_endpaper_texture(768, 1024, Some("Personal Library"));
+        let endpaper_ex_libris_view =
+            create_page_view(&device, &queue, &endpaper_ex_img, "endpaper_ex_libris");
 
         let egui_renderer = egui_wgpu::Renderer::new(
             &device,
@@ -837,6 +845,8 @@ impl BookRenderer {
             post_bind_group,
             placeholder_view,
             blank_paper_view,
+            endpaper_plain_view,
+            endpaper_ex_libris_view,
             page_textures: HashMap::new(),
             egui_renderer,
             last_view_proj: Mat4::IDENTITY,
@@ -870,6 +880,13 @@ impl BookRenderer {
     /// Clear cached GPU textures when opening a new document.
     pub fn clear_pages(&mut self) {
         self.page_textures.clear();
+    }
+
+    /// Regenerate the inside-front-cover `"Ex libris"` bookplate card with the opened PDF's title.
+    pub fn set_book_title(&mut self, title: &str) {
+        let img = generate_endpaper_texture(768, 1024, Some(title));
+        self.endpaper_ex_libris_view =
+            create_page_view(&self.device, &self.queue, &img, "endpaper_ex_libris");
     }
 
     /// Upload a rasterized page RGBA buffer to the GPU, replacing any lower-res version.
@@ -999,7 +1016,8 @@ impl BookRenderer {
             .create_view(&wgpu::TextureViewDescriptor::default());
 
         let page_w = (PAGE_HEIGHT * frame.page_aspect.clamp(0.5, 1.4)).clamp(0.85, 1.85);
-        let max_stack_h = (frame.total_pages as f32 * 0.00065).clamp(0.035, 0.16);
+        // Ensure even short PDFs have tactile hardcover page-block thickness that shifts smoothly.
+        let max_stack_h = (frame.total_pages as f32 * 0.00075).clamp(0.068, 0.175);
         let progress = if frame.total_pages > 0 {
             (frame.left_stack_pages / frame.total_pages as f32).clamp(0.0, 1.0)
         } else {
@@ -1044,13 +1062,20 @@ impl BookRenderer {
 
         let tint = frame.settings.paper_tone.tint_rgb();
         let paper_tint = [tint[0], tint[1], tint[2], frame.settings.gutter_shadow];
-        let spine_arch = 0.044;
+        let endpaper_tint = [0.96, 0.94, 0.90, frame.settings.gutter_shadow];
+        let spine_arch = 0.056;
 
         // Prepare uniform buffers & bind groups for left, right, and optional turning sheet.
+        // Empty sides on the first/last spread render the classic marbled endpaper (+ Ex libris on left).
+        let (left_tex_view, left_tint, left_arch) = if frame.left_page.is_some() {
+            (self.texture_for(frame.left_page), paper_tint, spine_arch)
+        } else {
+            (&self.endpaper_ex_libris_view, endpaper_tint, 0.014)
+        };
         let left_uniform = PageUniform {
             dims: [page_w, PAGE_HEIGHT, y_right, y_left],
-            curl: [1.0, 0.0, 0.0, spine_arch],
-            paper_tint,
+            curl: [1.0, 0.0, 0.0, left_arch],
+            paper_tint: left_tint,
         };
         self.queue.write_buffer(
             &self.slot_left.uniform_buffer,
@@ -1062,15 +1087,20 @@ impl BookRenderer {
             &self.page_bgl,
             &self.slot_left.uniform_buffer,
             &self.blank_paper_view,
-            self.texture_for(frame.left_page),
+            left_tex_view,
             &self.page_sampler,
             "left_page_bg",
         );
 
+        let (right_tex_view, right_tint, right_arch) = if frame.right_page.is_some() {
+            (self.texture_for(frame.right_page), paper_tint, spine_arch)
+        } else {
+            (&self.endpaper_plain_view, endpaper_tint, 0.014)
+        };
         let right_uniform = PageUniform {
             dims: [page_w, PAGE_HEIGHT, y_right, y_left],
-            curl: [0.0, 0.0, 0.0, spine_arch],
-            paper_tint,
+            curl: [0.0, 0.0, 0.0, right_arch],
+            paper_tint: right_tint,
         };
         self.queue.write_buffer(
             &self.slot_right.uniform_buffer,
@@ -1081,7 +1111,7 @@ impl BookRenderer {
             &self.device,
             &self.page_bgl,
             &self.slot_right.uniform_buffer,
-            self.texture_for(frame.right_page),
+            right_tex_view,
             &self.blank_paper_view,
             &self.page_sampler,
             "right_page_bg",
@@ -1156,14 +1186,12 @@ impl BookRenderer {
             pass.set_vertex_buffer(0, self.page_grid_vb.slice(..));
             pass.set_index_buffer(self.page_grid_ib.slice(..), wgpu::IndexFormat::Uint32);
 
-            if frame.left_page.is_some() {
-                pass.set_bind_group(1, &left_bg, &[]);
-                pass.draw_indexed(0..self.page_grid_index_count, 0, 0..1);
-            }
-            if frame.right_page.is_some() {
-                pass.set_bind_group(1, &right_bg, &[]);
-                pass.draw_indexed(0..self.page_grid_index_count, 0, 0..1);
-            }
+            // Always render both sides so empty cover spreads display the marbled endpapers & Ex libris.
+            pass.set_bind_group(1, &left_bg, &[]);
+            pass.draw_indexed(0..self.page_grid_index_count, 0, 0..1);
+
+            pass.set_bind_group(1, &right_bg, &[]);
+            pass.draw_indexed(0..self.page_grid_index_count, 0, 0..1);
             if let Some(ref turn_bg) = turning_bg {
                 pass.set_bind_group(1, turn_bg, &[]);
                 pass.draw_indexed(0..self.page_grid_index_count, 0, 0..1);
@@ -1215,14 +1243,12 @@ impl BookRenderer {
             pass.set_vertex_buffer(0, self.page_grid_vb.slice(..));
             pass.set_index_buffer(self.page_grid_ib.slice(..), wgpu::IndexFormat::Uint32);
 
-            if frame.left_page.is_some() {
-                pass.set_bind_group(1, &left_bg, &[]);
-                pass.draw_indexed(0..self.page_grid_index_count, 0, 0..1);
-            }
-            if frame.right_page.is_some() {
-                pass.set_bind_group(1, &right_bg, &[]);
-                pass.draw_indexed(0..self.page_grid_index_count, 0, 0..1);
-            }
+            // Always render both sides so empty cover spreads display the marbled endpapers & Ex libris.
+            pass.set_bind_group(1, &left_bg, &[]);
+            pass.draw_indexed(0..self.page_grid_index_count, 0, 0..1);
+
+            pass.set_bind_group(1, &right_bg, &[]);
+            pass.draw_indexed(0..self.page_grid_index_count, 0, 0..1);
             if let Some(ref turn_bg) = turning_bg {
                 pass.set_bind_group(1, turn_bg, &[]);
                 pass.draw_indexed(0..self.page_grid_index_count, 0, 0..1);

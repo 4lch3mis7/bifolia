@@ -30,8 +30,8 @@ const PI: f32 = 3.14159265;
 
 fn resting_arch(u: f32, arch_h: f32) -> f32 {
     let s = clamp(u, 0.0, 1.0);
-    let crest = pow(max(s, 0.0001), 0.58) * pow(max(1.0 - s, 0.0), 1.35) * 3.1;
-    let spine_dip = -0.34 * pow(1.0 - s, 8.0);
+    let crest = pow(max(s, 0.0001), 0.50) * pow(max(1.0 - s, 0.0), 1.42) * 3.15;
+    let spine_dip = -0.56 * pow(1.0 - s, 7.0);
     return (crest + spine_dip) * arch_h;
 }
 

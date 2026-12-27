@@ -452,6 +452,7 @@ dependencies = [
 name = "book-app"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "anyhow",
  "book-core",
  "bytemuck",

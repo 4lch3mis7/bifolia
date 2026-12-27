@@ -1,13 +1,15 @@
 use bytemuck::{Pod, Zeroable};
 
-/// Vertex for solid scene geometry (desk, hardcover boards, dynamic page stacks, bookmark ribbon).
+/// Vertex for solid scene geometry (desk, beveled leather boards, tapered page stacks,
+/// woven headband/tailband, and curved silk bookmark ribbon).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct SolidVertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
     pub uv: [f32; 2],
-    /// `0.0` = wooden desk, `1.0` = cloth/leather cover, `2.0` = page stack edges, `3.0` = silk ribbon.
+    /// `0` = walnut desk, `1` = pebble leather cover, `2` = page stack edges,
+    /// `3` = silk bookmark ribbon, `4` = woven headband/tailband.
     pub material_id: f32,
 }
 
@@ -60,9 +62,6 @@ impl PageGridVertex {
 }
 
 /// Build a subdivided grid mesh in normalized `(u, v) ∈ [0, 1]²` page space.
-///
-/// With `subdivisions = 48`, this produces `49 × 49 = 2,401` vertices and
-/// `48 × 48 × 2 = 4,608` triangles for smooth cylindrical/conical page curls.
 pub fn build_page_grid(subdivisions: u32) -> (Vec<PageGridVertex>, Vec<u32>) {
     let n = subdivisions.max(1);
     let cols = n + 1;
@@ -88,8 +87,8 @@ pub fn build_page_grid(subdivisions: u32) -> (Vec<PageGridVertex>, Vec<u32>) {
     (vertices, indices)
 }
 
-/// Build the desk plane, hardcover boards + spine bridge, dynamic left/right page stacks,
-/// and the woven bookmark ribbon draping down the center spine.
+/// Build the desk plane, beveled leather boards (~3.5% overhang) + recessed spine bridge,
+/// tapered left/right page stacks, woven headband/tailband, and curved twisted silk ribbon.
 pub fn build_book_scene_geometry(
     page_w: f32,
     page_h: f32,
@@ -97,20 +96,20 @@ pub fn build_book_scene_geometry(
     left_stack_h: f32,
     right_stack_h: f32,
 ) -> (Vec<SolidVertex>, Vec<u32>) {
-    let mut verts = Vec::with_capacity(512);
-    let mut idxs = Vec::with_capacity(768);
+    let mut verts = Vec::with_capacity(1024);
+    let mut idxs = Vec::with_capacity(2048);
 
-    // 1. Wooden desk plane at y = 0.0.
-    push_quad_up(&mut verts, &mut idxs, -8.0, 8.0, -5.5, 5.5, 0.0, 0.0);
+    // 1. Horizontal walnut desk plane at y = 0.0.
+    push_quad_up(&mut verts, &mut idxs, -8.5, 8.5, -6.0, 6.0, 0.0, 0.0);
 
-    // 2. Hardcover boards with ~3.6% overhang + recessed spine bridge.
+    // 2. Thick beveled dark charcoal-brown leather boards (~3.5% overhang) + spine bridge.
     let pad_x = page_w * 0.036;
-    let pad_z = page_h * 0.034;
+    let pad_z = page_h * 0.035;
     let half_cover_h = page_h * 0.5 + pad_z;
-    let spine_half = 0.026;
+    let spine_half = 0.030;
+    let bevel = 0.010;
 
-    // Left board
-    push_box_world_uv(
+    push_beveled_board(
         &mut verts,
         &mut idxs,
         -page_w - pad_x,
@@ -119,10 +118,10 @@ pub fn build_book_scene_geometry(
         cover_h,
         -half_cover_h,
         half_cover_h,
+        bevel,
         1.0,
     );
-    // Right board
-    push_box_world_uv(
+    push_beveled_board(
         &mut verts,
         &mut idxs,
         spine_half,
@@ -131,57 +130,277 @@ pub fn build_book_scene_geometry(
         cover_h,
         -half_cover_h,
         half_cover_h,
+        bevel,
         1.0,
     );
-    // Recessed spine bridge connecting left & right boards
+    // Recessed spine bridge connecting left & right boards.
     push_box_world_uv(
         &mut verts,
         &mut idxs,
-        -spine_half - 0.004,
-        spine_half + 0.004,
+        -spine_half - 0.005,
+        spine_half + 0.005,
         0.0,
-        cover_h * 0.62,
+        cover_h * 0.58,
         -half_cover_h,
         half_cover_h,
         1.0,
     );
 
-    // 3. Left & right stacked page blocks (recessed slightly from spine so the arch dips cleanly).
+    // 3. Tapered left/right page stack blocks (thick at outer edge, tapering cleanly into spine).
     let stack_half_h = page_h * 0.5;
-    let stack_inner = 0.022;
+    let stack_inner = 0.020;
     if left_stack_h > 0.002 {
-        push_box_world_uv(
+        push_tapered_stack(
             &mut verts,
             &mut idxs,
             -page_w,
             -stack_inner,
             cover_h,
-            cover_h + left_stack_h,
+            left_stack_h,
             -stack_half_h,
             stack_half_h,
-            2.0,
+            false,
         );
     }
-
     if right_stack_h > 0.002 {
-        push_box_world_uv(
+        push_tapered_stack(
             &mut verts,
             &mut idxs,
             stack_inner,
             page_w,
             cover_h,
-            cover_h + right_stack_h,
+            right_stack_h,
             -stack_half_h,
             stack_half_h,
-            2.0,
+            true,
         );
     }
 
-    // 4. Cloth bookmark ribbon emerging from the top spine and draping down the center gutter.
+    // 4. Woven striped headband (top) & tailband (bottom) nestled in the spine crease.
+    let band_y = cover_h * 0.58 + 0.008;
+    let band_radius = 0.011;
+    let band_half_w = 0.032;
+    push_spine_band(&mut verts, &mut idxs, -stack_half_h + 0.004, band_y, band_radius, band_half_w);
+    push_spine_band(&mut verts, &mut idxs, stack_half_h - 0.004, band_y, band_radius, band_half_w);
+
+    // 5. Curved, slightly twisted 3D burgundy silk bookmark ribbon with swallowtail tip.
     let gutter_y = cover_h + (left_stack_h + right_stack_h) * 0.5;
     push_bookmark_ribbon(&mut verts, &mut idxs, stack_half_h, gutter_y);
 
     (verts, idxs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_beveled_board(
+    verts: &mut Vec<SolidVertex>,
+    idxs: &mut Vec<u32>,
+    x0: f32,
+    x1: f32,
+    y0: f32,
+    y1: f32,
+    z0: f32,
+    z1: f32,
+    bevel: f32,
+    material_id: f32,
+) {
+    let mid_y = (y1 - bevel * 0.7).max(y0 + 0.004);
+    // Lower vertical skirt.
+    push_box_world_uv(verts, idxs, x0, x1, y0, mid_y, z0, z1, material_id);
+
+    // Upper beveled lip.
+    let ix0 = x0 + bevel;
+    let ix1 = x1 - bevel;
+    let iz0 = z0 + bevel;
+    let iz1 = z1 - bevel;
+    if ix1 <= ix0 || iz1 <= iz0 {
+        return;
+    }
+
+    // Flat top inside bevel.
+    push_quad_up(verts, idxs, ix0, ix1, iz0, iz1, y1, material_id);
+
+    // 4 angled bevel chamfer faces catching soft rim light.
+    let bn_diag = std::f32::consts::FRAC_1_SQRT_2;
+    // Front (+Z)
+    push_face(
+        verts,
+        idxs,
+        [ix0, y1, iz1],
+        [x0, mid_y, z1],
+        [x1, mid_y, z1],
+        [ix1, y1, iz1],
+        [0.0, bn_diag, bn_diag],
+        [ix1 - ix0, bevel],
+        material_id,
+    );
+    // Back (-Z)
+    push_face(
+        verts,
+        idxs,
+        [ix1, y1, iz0],
+        [x1, mid_y, z0],
+        [x0, mid_y, z0],
+        [ix0, y1, iz0],
+        [0.0, bn_diag, -bn_diag],
+        [ix1 - ix0, bevel],
+        material_id,
+    );
+    // Right (+X)
+    push_face(
+        verts,
+        idxs,
+        [ix1, y1, iz1],
+        [x1, mid_y, z1],
+        [x1, mid_y, z0],
+        [ix1, y1, iz0],
+        [bn_diag, bn_diag, 0.0],
+        [iz1 - iz0, bevel],
+        material_id,
+    );
+    // Left (-X)
+    push_face(
+        verts,
+        idxs,
+        [ix0, y1, iz0],
+        [x0, mid_y, z0],
+        [x0, mid_y, z1],
+        [ix0, y1, iz1],
+        [-bn_diag, bn_diag, 0.0],
+        [iz1 - iz0, bevel],
+        material_id,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_tapered_stack(
+    verts: &mut Vec<SolidVertex>,
+    idxs: &mut Vec<u32>,
+    x0: f32,
+    x1: f32,
+    base_y: f32,
+    outer_h: f32,
+    z0: f32,
+    z1: f32,
+    is_right: bool,
+) {
+    let segs = 12usize;
+    let dx = x1 - x0;
+    let dz = z1 - z0;
+    let inner_h = (outer_h * 0.42).max(0.004);
+
+    let height_at = |t_from_spine: f32| -> f32 {
+        let s = t_from_spine.clamp(0.0, 1.0);
+        // Smooth taper down into the spine so the page block visibly curves into the binding.
+        let arch = s.powf(0.55);
+        base_y + inner_h + (outer_h - inner_h) * arch
+    };
+
+    for i in 0..segs {
+        let a = i as f32 / segs as f32;
+        let b = (i + 1) as f32 / segs as f32;
+        let xa = x0 + dx * a;
+        let xb = x0 + dx * b;
+        let ta = if is_right { a } else { 1.0 - a };
+        let tb = if is_right { b } else { 1.0 - b };
+        let ya = height_at(ta);
+        let yb = height_at(tb);
+
+        // Front (+Z) striated edge segment.
+        push_face(
+            verts,
+            idxs,
+            [xa, ya, z1],
+            [xa, base_y, z1],
+            [xb, base_y, z1],
+            [xb, yb, z1],
+            [0.0, 0.0, 1.0],
+            [(xb - xa).abs(), outer_h],
+            2.0,
+        );
+        // Back (-Z) striated edge segment.
+        push_face(
+            verts,
+            idxs,
+            [xb, yb, z0],
+            [xb, base_y, z0],
+            [xa, base_y, z0],
+            [xa, ya, z0],
+            [0.0, 0.0, -1.0],
+            [(xb - xa).abs(), outer_h],
+            2.0,
+        );
+    }
+
+    // Outer vertical striated edge.
+    let outer_y = base_y + outer_h;
+    if is_right {
+        push_face(
+            verts,
+            idxs,
+            [x1, outer_y, z1],
+            [x1, base_y, z1],
+            [x1, base_y, z0],
+            [x1, outer_y, z0],
+            [1.0, 0.0, 0.0],
+            [dz, outer_h],
+            2.0,
+        );
+    } else {
+        push_face(
+            verts,
+            idxs,
+            [x0, outer_y, z0],
+            [x0, base_y, z0],
+            [x0, base_y, z1],
+            [x0, outer_y, z1],
+            [-1.0, 0.0, 0.0],
+            [dz, outer_h],
+            2.0,
+        );
+    }
+}
+
+fn push_spine_band(
+    verts: &mut Vec<SolidVertex>,
+    idxs: &mut Vec<u32>,
+    z_center: f32,
+    y_center: f32,
+    radius: f32,
+    half_width: f32,
+) {
+    let segs = 12usize;
+    let half_depth = 0.011_f32;
+    let base = verts.len() as u32;
+
+    for i in 0..=segs {
+        let t = i as f32 / segs as f32;
+        let angle = std::f32::consts::PI * t;
+        let nx = angle.cos();
+        let ny = angle.sin();
+        let x = -half_width * nx;
+        let y = y_center + radius * ny;
+
+        verts.push(SolidVertex {
+            position: [x, y, z_center - half_depth],
+            normal: [-nx * 0.7, ny, -0.35],
+            uv: [t, 0.0],
+            material_id: 4.0,
+        });
+        verts.push(SolidVertex {
+            position: [x, y, z_center + half_depth],
+            normal: [-nx * 0.7, ny, 0.35],
+            uv: [t, 1.0],
+            material_id: 4.0,
+        });
+    }
+
+    for i in 0..segs as u32 {
+        let i0 = base + i * 2;
+        let i1 = i0 + 1;
+        let i2 = i0 + 2;
+        let i3 = i0 + 3;
+        idxs.extend_from_slice(&[i0, i1, i2, i1, i3, i2]);
+    }
 }
 
 fn push_bookmark_ribbon(
@@ -190,34 +409,37 @@ fn push_bookmark_ribbon(
     half_page_h: f32,
     gutter_y: f32,
 ) {
-    let segs = 28usize;
-    let half_w = 0.015_f32;
-    let z_start = -half_page_h + 0.04;
-    let z_end = half_page_h + 0.16;
+    let segs = 36usize;
+    let half_w = 0.0145_f32;
+    let z_start = -half_page_h + 0.01;
+    let z_end = half_page_h + 0.19;
 
     let mut centers = Vec::with_capacity(segs + 1);
+    let mut twists = Vec::with_capacity(segs + 1);
+
     for i in 0..=segs {
         let t = i as f32 / segs as f32;
         let z = z_start + (z_end - z_start) * t;
-        let y = if z <= half_page_h {
-            // Drapes gently along the spine crease just above the page valley.
-            let end_dip = ((z - (-half_page_h)) / (2.0 * half_page_h)).clamp(0.0, 1.0);
-            let wave = (t * 7.5).sin() * 0.0015;
-            gutter_y + 0.004 - 0.006 * (1.0 - end_dip).powi(3) + wave
+        let (y, x, twist) = if z <= half_page_h {
+            // Hugs the deep spine gutter contour cleanly.
+            let u_spine = ((z + half_page_h) / (2.0 * half_page_h)).clamp(0.0, 1.0);
+            let wave = (u_spine * 8.0).sin() * 0.0016;
+            let drop_ends = 0.010 * (1.0 - (2.0 * u_spine - 1.0).abs()).min(1.0);
+            let y_pos = (gutter_y - 0.008) + drop_ends * 0.35 + wave;
+            let x_pos = (u_spine * 4.7).sin() * 0.004;
+            let twist_rad = (u_spine * 3.8).sin() * 0.10;
+            (y_pos, x_pos, twist_rad)
         } else {
-            // Curves smoothly off the bottom book edge onto the walnut desk.
+            // Curves gently over the bottom tailband onto the dark walnut desk with slight S-twist.
             let s = ((z - half_page_h) / (z_end - half_page_h)).clamp(0.0, 1.0);
             let smooth = s * s * (3.0 - 2.0 * s);
-            (gutter_y + 0.004) * (1.0 - smooth) + 0.004 * smooth
+            let y_pos = (gutter_y - 0.004) * (1.0 - smooth) + 0.004 * smooth;
+            let x_pos = 0.004 + 0.052 * s.powf(1.55);
+            let twist_rad = 0.14 * (s * std::f32::consts::PI).sin();
+            (y_pos, x_pos, twist_rad)
         };
-        let tail_curve = if z > half_page_h {
-            let s = ((z - half_page_h) / (z_end - half_page_h)).clamp(0.0, 1.0);
-            0.032 * s * s
-        } else {
-            0.0
-        };
-        let x = (t * 4.2).sin() * 0.003 + tail_curve;
         centers.push([x, y, z]);
+        twists.push(twist);
     }
 
     let base = verts.len() as u32;
@@ -229,20 +451,27 @@ fn push_bookmark_ribbon(
         let tz = next[2] - prev[2];
         let ty = next[1] - prev[1];
         let len = (ty * ty + tz * tz).sqrt().max(1e-5);
-        // Normal perpendicular to the ribbon tangent in the YZ plane, pointing upward (+Y).
-        let ny = tz / len;
-        let nz = -ty / len;
-        let normal = [0.0, ny, nz];
+        let twist = twists[i];
+        let (st, ct) = twist.sin_cos();
 
-        // Taper width slightly at the notched bottom end? Keep clean crisp ribbon strip.
+        // Slightly tilted normal for realistic silk fold shading.
+        let nx = st * 0.85;
+        let ny = (tz / len) * ct;
+        let nz = -ty / len;
+        let n_len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-5);
+        let normal = [nx / n_len, ny / n_len, nz / n_len];
+
+        let rx = half_w * ct;
+        let ry = half_w * st;
+
         verts.push(SolidVertex {
-            position: [c[0] - half_w, c[1], c[2]],
+            position: [c[0] - rx, c[1] - ry, c[2]],
             normal,
             uv: [0.0, t],
             material_id: 3.0,
         });
         verts.push(SolidVertex {
-            position: [c[0] + half_w, c[1], c[2]],
+            position: [c[0] + rx, c[1] + ry, c[2]],
             normal,
             uv: [1.0, t],
             material_id: 3.0,
@@ -256,6 +485,55 @@ fn push_bookmark_ribbon(
         let i3 = i0 + 3;
         idxs.extend_from_slice(&[i0, i2, i1, i1, i2, i3]);
     }
+
+    // Swallowtail ribbon tip: two subtle triangular points extending past `z_end`.
+    let last_c = centers[segs];
+    let tip_len = 0.024_f32;
+    let tip_base = verts.len() as u32;
+    let n = [0.0, 1.0, 0.0];
+    verts.extend_from_slice(&[
+        SolidVertex {
+            position: [last_c[0] - half_w, last_c[1], last_c[2]],
+            normal: n,
+            uv: [0.0, 1.0],
+            material_id: 3.0,
+        },
+        SolidVertex {
+            position: [last_c[0] + half_w, last_c[1], last_c[2]],
+            normal: n,
+            uv: [1.0, 1.0],
+            material_id: 3.0,
+        },
+        SolidVertex {
+            position: [last_c[0] - half_w * 0.92 + 0.008, 0.004, last_c[2] + tip_len],
+            normal: n,
+            uv: [0.0, 1.05],
+            material_id: 3.0,
+        },
+        SolidVertex {
+            position: [last_c[0] + 0.004, 0.004, last_c[2] + 0.006],
+            normal: n,
+            uv: [0.5, 1.02],
+            material_id: 3.0,
+        },
+        SolidVertex {
+            position: [last_c[0] + half_w * 0.92 + 0.010, 0.004, last_c[2] + tip_len],
+            normal: n,
+            uv: [1.0, 1.05],
+            material_id: 3.0,
+        },
+    ]);
+    idxs.extend_from_slice(&[
+        tip_base,
+        tip_base + 2,
+        tip_base + 3,
+        tip_base,
+        tip_base + 3,
+        tip_base + 1,
+        tip_base + 1,
+        tip_base + 3,
+        tip_base + 4,
+    ]);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -316,7 +594,6 @@ fn push_box_world_uv(
     let dy = (y1 - y0).abs();
     let dz = (z1 - z0).abs();
 
-    // Top (+Y)
     push_face(
         verts,
         idxs,
@@ -328,7 +605,6 @@ fn push_box_world_uv(
         [dx, dz],
         material_id,
     );
-    // Front (+Z)
     push_face(
         verts,
         idxs,
@@ -340,7 +616,6 @@ fn push_box_world_uv(
         [dx, dy],
         material_id,
     );
-    // Back (-Z)
     push_face(
         verts,
         idxs,
@@ -352,7 +627,6 @@ fn push_box_world_uv(
         [dx, dy],
         material_id,
     );
-    // Right (+X)
     push_face(
         verts,
         idxs,
@@ -364,7 +638,6 @@ fn push_box_world_uv(
         [dz, dy],
         material_id,
     );
-    // Left (-X)
     push_face(
         verts,
         idxs,

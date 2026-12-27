@@ -103,6 +103,31 @@ fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
     return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
 
+// Signed distance to a rounded rectangle centered at the origin in XZ.
+fn sd_rounded_box(p: vec2<f32>, half_extents: vec2<f32>, r: f32) -> f32 {
+    let q = abs(p) - half_extents + vec2<f32>(r);
+    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+// Procedural pebble leather heightfield for hardcover boards (#1F1C1A).
+fn leather_pebble(p: vec2<f32>) -> f32 {
+    let cell = floor(p);
+    let f = fract(p);
+    var min_d = 1.0;
+    for (var j = -1; j <= 1; j++) {
+        for (var i = -1; i <= 1; i++) {
+            let neighbor = vec2<f32>(f32(i), f32(j));
+            let rnd = vec2<f32>(
+                hash21(cell + neighbor),
+                hash21(cell + neighbor + vec2<f32>(37.2, 17.5)),
+            );
+            let diff = neighbor + rnd * 0.72 + vec2<f32>(0.14) - f;
+            min_d = min(min_d, dot(diff, diff));
+        }
+    }
+    return 1.0 - clamp(sqrt(min_d) * 1.35, 0.0, 1.0);
+}
+
 fn sample_shadow_pcf(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
     let bias = max(0.0018 * (1.0 - max(dot(n, l), 0.0)), 0.00045);
     let biased_pos = world_pos + n * bias;
@@ -116,7 +141,7 @@ fn sample_shadow_pcf(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
     var sum = 0.0;
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
-            let offset = vec2<f32>(f32(x), f32(y)) * texel * 1.45;
+            let offset = vec2<f32>(f32(x), f32(y)) * texel * 2.15;
             sum += textureSampleCompare(
                 shadow_map,
                 shadow_sampler,
@@ -155,45 +180,57 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         roughness = clamp(walnut_rough, 0.55, 0.70);
         f0 = vec3<f32>(0.028);
 
-        // Soft contact AO around the book footprint.
-        let sx = smoothstep(1.20, 1.58, abs(in.world_pos.x));
-        let sz = smoothstep(0.78, 1.12, abs(in.world_pos.z));
-        let contact_ao = mix(0.38, 1.0, max(sx, sz));
+        // Analytical soft rounded-rect contact shadow grounding the hardcover firmly on the desk.
+        let book_d = sd_rounded_box(in.world_pos.xz - vec2<f32>(0.03, 0.03), vec2<f32>(1.30, 0.87), 0.08);
+        let contact_tight = smoothstep(-0.02, 0.14, book_d);
+        let contact_wide = smoothstep(-0.05, 0.42, book_d);
+        let contact_ao = mix(0.18, 1.0, contact_tight) * mix(0.58, 1.0, contact_wide);
         albedo *= contact_ao;
 
         // Smooth radial desk-lamp pool centered over the upper-middle of the book,
         // falling off into deep warm darkness near the viewport corners.
-        let pool_center = vec2<f32>(0.0, -0.22);
+        let pool_center = vec2<f32>(-0.18, -0.22);
         let d_pool = length((in.world_pos.xz - pool_center) * vec2<f32>(0.88, 1.08));
         radial_falloff = mix(1.0, 0.14, smoothstep(0.85, 3.35, d_pool));
     } else if in.material_id < 1.5 {
-        // Woven dark cloth/linen hardcover boards.
-        let wx = sin(in.world_pos.x * 260.0);
-        let wz = sin(in.world_pos.z * 260.0);
-        let weave = wx * wz;
-        let cloth_var = fbm(in.world_pos.xz * 12.0) * 0.03;
-        albedo = vec3<f32>(0.055, 0.036, 0.028) + vec3<f32>(weave * 0.008 + cloth_var);
-        if abs(base_n.y) > 0.7 {
-            n = normalize(base_n + vec3<f32>(wx * 0.045, 0.0, wz * 0.045));
+        // Thick dark charcoal-brown pebble-grain leather hardcover boards (#1F1C1A linear).
+        let lp = in.world_pos.xz * 78.0;
+        let p0 = leather_pebble(lp);
+        let px = leather_pebble(lp + vec2<f32>(0.18, 0.0));
+        let pz = leather_pebble(lp + vec2<f32>(0.0, 0.18));
+        let macro_var = fbm(in.world_pos.xz * 8.0) * 0.008;
+        albedo = vec3<f32>(0.014, 0.012, 0.011) + vec3<f32>(p0 * 0.007 + macro_var);
+        if abs(base_n.y) > 0.5 {
+            n = normalize(base_n + vec3<f32>((p0 - px) * 0.24, 0.0, (p0 - pz) * 0.24));
         }
-        roughness = 0.78;
-        f0 = vec3<f32>(0.03);
+        roughness = mix(0.68, 0.54, p0);
+        f0 = vec3<f32>(0.036);
     } else if in.material_id < 2.5 {
-        // Layered page-block edges: warm striations + bottom contact darkening.
-        let sheets = sin(in.uv.y * 460.0) * 0.5 + 0.5;
-        let bundle = sin(in.uv.y * 92.0) * 0.5 + 0.5;
-        let grain = value_noise(vec2<f32>(in.uv.x * 24.0, in.uv.y * 220.0)) * 0.06;
-        let edge_shade = mix(0.68, 0.96, sheets * 0.72 + bundle * 0.28) - grain;
-        let bottom_ao = mix(0.76, 1.0, smoothstep(0.0, 0.04, in.uv.y));
-        albedo = vec3<f32>(0.72, 0.59, 0.42) * edge_shade * bottom_ao;
+        // Layered page-block edges: crisp multi-sheet lines + warm bottom/outer shading.
+        let sheets_hi = sin(in.uv.y * 560.0) * 0.5 + 0.5;
+        let sheets_mid = sin(in.uv.y * 195.0) * 0.5 + 0.5;
+        let bundle = sin(in.uv.y * 68.0) * 0.5 + 0.5;
+        let grain = value_noise(vec2<f32>(in.uv.x * 26.0, in.uv.y * 240.0)) * 0.06;
+        let edge_shade = mix(0.62, 0.96, sheets_hi * 0.52 + sheets_mid * 0.30 + bundle * 0.18) - grain;
+        let bottom_ao = mix(0.68, 1.0, smoothstep(0.0, 0.04, in.uv.y));
+        albedo = vec3<f32>(0.73, 0.59, 0.41) * edge_shade * bottom_ao;
         roughness = 0.90;
         f0 = vec3<f32>(0.025);
+    } else if in.material_id < 3.5 {
+        // Deep burgundy silk bookmark ribbon with subtle twill sheen.
+        let weave = sin(in.uv.x * 90.0 + in.uv.y * 220.0);
+        albedo = vec3<f32>(0.34, 0.040, 0.050) + vec3<f32>(weave * 0.014);
+        roughness = 0.38;
+        f0 = vec3<f32>(0.055);
     } else {
-        // Deep burgundy silk bookmark ribbon.
-        let weave = sin(in.uv.x * 75.0) * sin(in.uv.y * 240.0);
-        albedo = vec3<f32>(0.34, 0.042, 0.052) + vec3<f32>(weave * 0.012);
-        roughness = 0.42;
-        f0 = vec3<f32>(0.05);
+        // Woven striped headband / tailband nestled at top and bottom of the spine crease.
+        let stripe = step(0.48, fract((in.uv.x + in.uv.y * 0.35) * 9.0));
+        let cream = vec3<f32>(0.76, 0.64, 0.46);
+        let crimson = vec3<f32>(0.36, 0.055, 0.062);
+        let thread = sin(in.uv.x * 160.0) * 0.04 + 0.96;
+        albedo = mix(cream, crimson, stripe) * thread;
+        roughness = 0.78;
+        f0 = vec3<f32>(0.03);
     }
 
     let h = normalize(l + v);

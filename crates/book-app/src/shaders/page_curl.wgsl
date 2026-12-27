@@ -51,8 +51,10 @@ const PI: f32 = 3.14159265;
 
 fn resting_arch(u: f32, arch_h: f32) -> f32 {
     let s = clamp(u, 0.0, 1.0);
-    let crest = pow(max(s, 0.0001), 0.58) * pow(max(1.0 - s, 0.0), 1.35) * 3.1;
-    let spine_dip = -0.34 * pow(1.0 - s, 8.0);
+    // Deep curve plunging smoothly into the center binding crease, rising across u in [0, 0.22],
+    // then settling gently to 0 at the outer page edge.
+    let crest = pow(max(s, 0.0001), 0.50) * pow(max(1.0 - s, 0.0), 1.42) * 3.15;
+    let spine_dip = -0.56 * pow(1.0 - s, 7.0);
     return (crest + spine_dip) * arch_h;
 }
 
@@ -164,7 +166,7 @@ fn sample_shadow_pcf(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
     var sum = 0.0;
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
-            let offset = vec2<f32>(f32(x), f32(y)) * texel * 1.45;
+            let offset = vec2<f32>(f32(x), f32(y)) * texel * 2.1;
             sum += textureSampleCompare(shadow_map, shadow_sampler, clamp(uv + offset, vec2<f32>(0.0), vec2<f32>(1.0)), depth);
         }
     }
@@ -204,10 +206,8 @@ fn fs_main(
     // Physically multiply ink transmittance over warm base paper albedo.
     let albedo = page.paper_tint.rgb * paper_fiber_grain * edge_shade * pdf_ink;
 
-    // Two-scale analytical spine-gutter ambient occlusion.
-    let crease = mix(0.40, 1.0, smoothstep(0.0, 0.045, in.uv.x));
-    let broad_gutter = mix(1.0 - page.paper_tint.w, 1.0, smoothstep(0.0, 0.24, in.uv.x));
-    let gutter_ao = crease * broad_gutter;
+    // Grounded spine-gutter ambient occlusion combined with curved surface normals.
+    let gutter_ao = mix(0.28, 1.0, smoothstep(0.0, 0.20, in.uv.x));
     let lift_factor = sin(clamp(page.curl.x, 0.0, 1.0) * PI) * page.curl.y;
     let ao = mix(gutter_ao, 1.0, lift_factor * 0.68);
 

@@ -40,8 +40,8 @@ impl LampPreset {
     /// `(light_color, ambient_color)` HDR linear RGB triples calibrated for warm paper & ACES.
     pub fn colors(self) -> ([f32; 3], [f32; 3]) {
         match self {
-            // ~3200K warm tungsten key + soft cool-blue skylight fill
-            Self::WarmDesk => ([2.85, 2.34, 1.78], [0.24, 0.28, 0.36]),
+            // Warm tungsten key (#FFE2BA linear ~[1.0, 0.76, 0.49]) + cool-neutral fill (#2A2E38)
+            Self::WarmDesk => ([2.85, 2.17, 1.40], [0.22, 0.25, 0.33]),
             Self::Daylight => ([2.75, 2.70, 2.60], [0.34, 0.38, 0.44]),
             Self::CoolStudy => ([2.25, 2.52, 2.95], [0.22, 0.28, 0.38]),
             Self::CandleNight => ([2.65, 1.82, 1.05], [0.14, 0.16, 0.22]),
@@ -114,10 +114,11 @@ impl Default for ReadingSettings {
     fn default() -> Self {
         Self {
             lamp_preset: LampPreset::WarmDesk,
-            lamp_angle_deg: 36.0,
-            lamp_elevation_deg: 56.0,
+            // Positioned upper-left/above the book so warm tungsten light sweeps across the spine.
+            lamp_angle_deg: -36.0,
+            lamp_elevation_deg: 54.0,
             paper_tone: PaperTone::NaturalCream,
-            gutter_shadow: 0.34,
+            gutter_shadow: 0.48,
         }
     }
 }

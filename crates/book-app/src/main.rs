@@ -389,8 +389,16 @@ impl BookApp {
                     bookmarks.len(),
                     annotations.len(),
                 );
+                let title_for_bookplate = cache
+                    .metadata()
+                    .title
+                    .as_deref()
+                    .or_else(|| path.file_stem().and_then(|n| n.to_str()))
+                    .unwrap_or("Personal Library")
+                    .to_string();
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.clear_pages();
+                    renderer.set_book_title(&title_for_bookplate);
                 }
                 self.reader = Some(ReaderState::new(cache, progress, bookmarks, annotations));
                 self.camera.reset();
@@ -727,7 +735,27 @@ impl BookApp {
         for action in actions {
             match action {
                 HudAction::OpenPdf => self.pick_and_open_pdf(),
+                HudAction::PrevPage => {
+                    if let Some(reader) = self.reader.as_mut()
+                        && reader.start_turn_backward()
+                    {
+                        self.request_current_spread();
+                    }
+                }
+                HudAction::NextPage => {
+                    if let Some(reader) = self.reader.as_mut()
+                        && reader.start_turn_forward()
+                    {
+                        self.request_current_spread();
+                    }
+                }
                 HudAction::JumpToPage(page) => self.jump_to_page(page),
+                HudAction::QuickBookmark => {
+                    if let Some(page_idx) = self.reader.as_ref().and_then(ReaderState::primary_page)
+                    {
+                        self.add_bookmark(page_idx, "", "");
+                    }
+                }
                 HudAction::AddBookmark {
                     page_index,
                     label,
@@ -1282,6 +1310,7 @@ impl ApplicationHandler for BookApp {
                         let (
                             doc_title,
                             page_label,
+                            page_count,
                             current_page,
                             pinned_page,
                             peeking,
@@ -1292,6 +1321,7 @@ impl ApplicationHandler for BookApp {
                             Some(r) => (
                                 r.doc_title().to_string(),
                                 r.page_label(),
+                                r.cache.metadata().page_count,
                                 r.primary_page(),
                                 r.pinned_page,
                                 r.peeking,
@@ -1302,6 +1332,7 @@ impl ApplicationHandler for BookApp {
                             None => (
                                 "No PDF Open".to_string(),
                                 "—".to_string(),
+                                0,
                                 None,
                                 None,
                                 false,
@@ -1318,6 +1349,7 @@ impl ApplicationHandler for BookApp {
                                 &mut self.camera,
                                 &doc_title,
                                 &page_label,
+                                page_count,
                                 current_page,
                                 pinned_page,
                                 peeking,
