@@ -1,21 +1,134 @@
+mod mesh;
 mod renderer;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use book_core::PageCache;
-use renderer::{FlatRenderer, RenderOutcome};
+use renderer::{BookFrame, BookRenderer, RenderOutcome};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TurnDirection {
+    Forward,
+    Backward,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TurnState {
+    direction: TurnDirection,
+    target_spread: usize,
+    /// Current curl progress in `[0.0, 1.0]` (`0.0` = flat right, `1.0` = flat left).
+    curl_t: f32,
+    /// Vertical corner drag bias in `[-1.0, 1.0]`.
+    drag_bias: f32,
+    /// `true` while the user holds the mouse button dragging a corner.
+    dragging: bool,
+    /// Target curl value when animating after release or key press.
+    anim_from: f32,
+    anim_to: f32,
+    anim_started: Instant,
+    anim_duration: f32,
+}
+
+impl TurnState {
+    fn start_key_turn(direction: TurnDirection, target_spread: usize) -> Self {
+        let (from, to) = match direction {
+            TurnDirection::Forward => (0.0, 1.0),
+            TurnDirection::Backward => (1.0, 0.0),
+        };
+        Self {
+            direction,
+            target_spread,
+            curl_t: from,
+            drag_bias: 0.28,
+            dragging: false,
+            anim_from: from,
+            anim_to: to,
+            anim_started: Instant::now(),
+            anim_duration: 0.52,
+        }
+    }
+
+    fn start_drag(direction: TurnDirection, target_spread: usize, drag_bias: f32) -> Self {
+        let start = match direction {
+            TurnDirection::Forward => 0.0,
+            TurnDirection::Backward => 1.0,
+        };
+        Self {
+            direction,
+            target_spread,
+            curl_t: start,
+            drag_bias: drag_bias.clamp(-1.0, 1.0),
+            dragging: true,
+            anim_from: start,
+            anim_to: start,
+            anim_started: Instant::now(),
+            anim_duration: 0.35,
+        }
+    }
+
+    fn release_drag(&mut self) {
+        self.dragging = false;
+        self.anim_from = self.curl_t;
+        self.anim_to = match self.direction {
+            TurnDirection::Forward => {
+                if self.curl_t >= 0.38 {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            TurnDirection::Backward => {
+                if self.curl_t <= 0.62 {
+                    0.0
+                } else {
+                    1.0
+                }
+            }
+        };
+        let remaining = (self.anim_to - self.anim_from).abs();
+        self.anim_duration = (0.42 * remaining).clamp(0.14, 0.42);
+        self.anim_started = Instant::now();
+    }
+
+    /// Advance animation; returns `Some(committed)` when finished.
+    fn tick(&mut self, now: Instant) -> Option<bool> {
+        if self.dragging {
+            return None;
+        }
+        let elapsed = now.duration_since(self.anim_started).as_secs_f32();
+        let u = (elapsed / self.anim_duration.max(0.01)).clamp(0.0, 1.0);
+        // Smooth cubic ease-in-out.
+        let eased = if u < 0.5 {
+            4.0 * u * u * u
+        } else {
+            1.0 - (-2.0 * u + 2.0).powi(3) / 2.0
+        };
+        self.curl_t = self.anim_from + (self.anim_to - self.anim_from) * eased;
+        if u >= 1.0 {
+            let committed = match self.direction {
+                TurnDirection::Forward => self.anim_to > 0.5,
+                TurnDirection::Backward => self.anim_to < 0.5,
+            };
+            Some(committed)
+        } else {
+            None
+        }
+    }
+}
+
 struct ReaderState {
     cache: PageCache,
     spread_index: usize,
+    turn: Option<TurnState>,
 }
 
 impl ReaderState {
@@ -23,6 +136,7 @@ impl ReaderState {
         Self {
             cache,
             spread_index: 0,
+            turn: None,
         }
     }
 
@@ -34,22 +148,81 @@ impl ReaderState {
         self.cache.metadata().first_page_size.aspect_ratio()
     }
 
-    fn turn_next(&mut self) -> bool {
+    fn can_turn_forward(&self) -> bool {
         let max_spread = self.cache.layout().spread_count().saturating_sub(1);
-        if self.spread_index < max_spread {
-            self.spread_index += 1;
-            true
-        } else {
-            false
-        }
+        self.spread_index < max_spread
     }
 
-    fn turn_prev(&mut self) -> bool {
-        if self.spread_index > 0 {
-            self.spread_index -= 1;
-            true
-        } else {
-            false
+    fn can_turn_backward(&self) -> bool {
+        self.spread_index > 0
+    }
+
+    fn start_turn_forward(&mut self) -> bool {
+        if self.turn.is_some() || !self.can_turn_forward() {
+            return false;
+        }
+        self.turn = Some(TurnState::start_key_turn(
+            TurnDirection::Forward,
+            self.spread_index + 1,
+        ));
+        true
+    }
+
+    fn start_turn_backward(&mut self) -> bool {
+        if self.turn.is_some() || !self.can_turn_backward() {
+            return false;
+        }
+        self.turn = Some(TurnState::start_key_turn(
+            TurnDirection::Backward,
+            self.spread_index - 1,
+        ));
+        true
+    }
+
+    fn build_frame(&self) -> BookFrame {
+        let layout = self.cache.layout();
+        let (curr_left, curr_right) = layout.pages_for_spread(self.spread_index);
+        let base_left_pages = match curr_left {
+            Some(l) => (l + 1) as f32,
+            None => 0.0,
+        };
+
+        let (left_page, right_page, turning_page, left_stack_pages) = match self.turn {
+            None => (curr_left, curr_right, None, base_left_pages),
+            Some(turn) => {
+                let (target_left, target_right) = layout.pages_for_spread(turn.target_spread);
+                match turn.direction {
+                    TurnDirection::Forward => {
+                        // Left stays current; right reveals next; sheet flips curr_right -> target_left.
+                        let stack = base_left_pages + turn.curl_t * 2.0;
+                        (
+                            curr_left,
+                            target_right,
+                            Some((curr_right, target_left, turn.curl_t, turn.drag_bias)),
+                            stack,
+                        )
+                    }
+                    TurnDirection::Backward => {
+                        // Right stays current; left reveals prev; sheet flips target_right -> curr_left.
+                        let stack = (base_left_pages - (1.0 - turn.curl_t) * 2.0).max(0.0);
+                        (
+                            target_left,
+                            curr_right,
+                            Some((target_right, curr_left, turn.curl_t, turn.drag_bias)),
+                            stack,
+                        )
+                    }
+                }
+            }
+        };
+
+        BookFrame {
+            page_aspect: self.page_aspect(),
+            total_pages: self.cache.metadata().page_count,
+            left_stack_pages,
+            left_page,
+            right_page,
+            turning_page,
         }
     }
 
@@ -67,15 +240,17 @@ impl ReaderState {
             (Some(l), None) => format!("p. {} / {}", l + 1, meta.page_count),
             (None, None) => "empty".to_string(),
         };
-        format!("{name} — {page_label}  [←/→ turn · O open · Esc quit]")
+        format!("{name} — {page_label}  [←/→ or drag page edge · O open · Esc quit]")
     }
 }
 
 struct BookApp {
     initial_pdf: Option<PathBuf>,
     window: Option<Arc<Window>>,
-    renderer: Option<FlatRenderer>,
+    renderer: Option<BookRenderer>,
     reader: Option<ReaderState>,
+    cursor_pos: (f64, f64),
+    drag_start_x: f64,
 }
 
 impl BookApp {
@@ -85,11 +260,13 @@ impl BookApp {
             window: None,
             renderer: None,
             reader: None,
+            cursor_pos: (0.0, 0.0),
+            drag_start_x: 0.0,
         }
     }
 
     fn open_pdf(&mut self, path: PathBuf) {
-        match PageCache::open_pdf(path.clone(), 24) {
+        match PageCache::open_pdf(path.clone(), 28) {
             Ok(cache) => {
                 log::info!(
                     "opened '{}' ({} pages, sha256={})",
@@ -129,6 +306,9 @@ impl BookApp {
         };
         let (pw, ph) = renderer.target_page_pixels(reader.page_aspect());
         reader.cache.request_spread(reader.spread_index, pw, ph);
+        if let Some(turn) = reader.turn {
+            reader.cache.request_spread(turn.target_spread, pw, ph);
+        }
     }
 
     fn sync_ready_pages(&mut self) {
@@ -156,6 +336,83 @@ impl BookApp {
         };
         win.set_title(&title);
     }
+
+    fn handle_mouse_down(&mut self) {
+        let (Some(renderer), Some(reader)) = (self.renderer.as_ref(), self.reader.as_mut()) else {
+            return;
+        };
+        if reader.turn.is_some() {
+            return;
+        }
+        let (vw, vh) = renderer.size();
+        if vw == 0 || vh == 0 {
+            return;
+        }
+        let nx = (self.cursor_pos.0 / vw as f64) as f32;
+        let ny = (self.cursor_pos.1 / vh as f64) as f32;
+        let drag_bias = (ny - 0.5) * 2.0;
+
+        if nx > 0.66 && reader.can_turn_forward() {
+            self.drag_start_x = self.cursor_pos.0;
+            reader.turn = Some(TurnState::start_drag(
+                TurnDirection::Forward,
+                reader.spread_index + 1,
+                drag_bias,
+            ));
+            self.request_current_spread();
+            if let Some(win) = self.window.as_ref() {
+                win.request_redraw();
+            }
+        } else if nx < 0.34 && reader.can_turn_backward() {
+            self.drag_start_x = self.cursor_pos.0;
+            reader.turn = Some(TurnState::start_drag(
+                TurnDirection::Backward,
+                reader.spread_index - 1,
+                drag_bias,
+            ));
+            self.request_current_spread();
+            if let Some(win) = self.window.as_ref() {
+                win.request_redraw();
+            }
+        }
+    }
+
+    fn handle_mouse_move(&mut self, x: f64, y: f64) {
+        self.cursor_pos = (x, y);
+        let (Some(renderer), Some(reader)) = (self.renderer.as_ref(), self.reader.as_mut()) else {
+            return;
+        };
+        let (vw, vh) = renderer.size();
+        if vw == 0 || vh == 0 {
+            return;
+        }
+        if let Some(turn) = reader.turn.as_mut()
+            && turn.dragging
+        {
+            let drag_span = (vw as f32 * 0.48).max(160.0);
+            let dx = (x - self.drag_start_x) as f32;
+            turn.curl_t = match turn.direction {
+                TurnDirection::Forward => (-dx / drag_span).clamp(0.0, 1.0),
+                TurnDirection::Backward => (1.0 - dx / drag_span).clamp(0.0, 1.0),
+            };
+            turn.drag_bias = ((y / vh as f64) as f32 - 0.5) * 2.0;
+            if let Some(win) = self.window.as_ref() {
+                win.request_redraw();
+            }
+        }
+    }
+
+    fn handle_mouse_up(&mut self) {
+        if let Some(reader) = self.reader.as_mut()
+            && let Some(turn) = reader.turn.as_mut()
+            && turn.dragging
+        {
+            turn.release_drag();
+            if let Some(win) = self.window.as_ref() {
+                win.request_redraw();
+            }
+        }
+    }
 }
 
 impl ApplicationHandler for BookApp {
@@ -175,7 +432,7 @@ impl ApplicationHandler for BookApp {
             }
         };
 
-        let renderer = match FlatRenderer::new(Arc::clone(&window)) {
+        let renderer = match BookRenderer::new(Arc::clone(&window)) {
             Ok(r) => r,
             Err(err) => {
                 log::error!("failed to initialize renderer: {err:#}");
@@ -212,6 +469,17 @@ impl ApplicationHandler for BookApp {
                     win.request_redraw();
                 }
             }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.handle_mouse_move(position.x, position.y);
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => match state {
+                ElementState::Pressed => self.handle_mouse_down(),
+                ElementState::Released => self.handle_mouse_up(),
+            },
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state != ElementState::Pressed {
                     return;
@@ -219,10 +487,9 @@ impl ApplicationHandler for BookApp {
                 match event.logical_key {
                     Key::Named(NamedKey::ArrowRight | NamedKey::PageDown | NamedKey::Space) => {
                         if let Some(reader) = self.reader.as_mut()
-                            && reader.turn_next()
+                            && reader.start_turn_forward()
                         {
                             self.request_current_spread();
-                            self.update_title();
                             if let Some(win) = self.window.as_ref() {
                                 win.request_redraw();
                             }
@@ -230,10 +497,9 @@ impl ApplicationHandler for BookApp {
                     }
                     Key::Named(NamedKey::ArrowLeft | NamedKey::PageUp) => {
                         if let Some(reader) = self.reader.as_mut()
-                            && reader.turn_prev()
+                            && reader.start_turn_backward()
                         {
                             self.request_current_spread();
-                            self.update_title();
                             if let Some(win) = self.window.as_ref() {
                                 win.request_redraw();
                             }
@@ -241,6 +507,7 @@ impl ApplicationHandler for BookApp {
                     }
                     Key::Named(NamedKey::Home) => {
                         if let Some(reader) = self.reader.as_mut()
+                            && reader.turn.is_none()
                             && reader.spread_index != 0
                         {
                             reader.spread_index = 0;
@@ -252,7 +519,9 @@ impl ApplicationHandler for BookApp {
                         }
                     }
                     Key::Named(NamedKey::End) => {
-                        if let Some(reader) = self.reader.as_mut() {
+                        if let Some(reader) = self.reader.as_mut()
+                            && reader.turn.is_none()
+                        {
                             let last = reader.cache.layout().spread_count().saturating_sub(1);
                             if reader.spread_index != last {
                                 reader.spread_index = last;
@@ -273,15 +542,39 @@ impl ApplicationHandler for BookApp {
             }
             WindowEvent::RedrawRequested => {
                 self.sync_ready_pages();
-                let (left, right, aspect) = match self.reader.as_ref() {
-                    Some(r) => {
-                        let (l, ri) = r.current_pages();
-                        (l, ri, r.page_aspect())
+
+                let mut committed = false;
+                if let Some(reader) = self.reader.as_mut()
+                    && let Some(turn) = reader.turn.as_mut()
+                    && let Some(did_commit) = turn.tick(Instant::now())
+                {
+                    let target = turn.target_spread;
+                    reader.turn = None;
+                    if did_commit {
+                        reader.spread_index = target;
+                        committed = true;
                     }
-                    None => (None, None, 8.5 / 11.0),
-                };
+                }
+                if committed {
+                    self.request_current_spread();
+                    self.update_title();
+                }
+
+                let frame = self
+                    .reader
+                    .as_ref()
+                    .map(ReaderState::build_frame)
+                    .unwrap_or(BookFrame {
+                        page_aspect: 8.5 / 11.0,
+                        total_pages: 100,
+                        left_stack_pages: 20.0,
+                        left_page: None,
+                        right_page: None,
+                        turning_page: None,
+                    });
+
                 if let Some(renderer) = self.renderer.as_mut()
-                    && matches!(renderer.render(left, right, aspect), RenderOutcome::Reconfigure)
+                    && matches!(renderer.render(&frame), RenderOutcome::Reconfigure)
                 {
                     let (w, h) = renderer.size();
                     renderer.resize(w, h);
@@ -291,9 +584,21 @@ impl ApplicationHandler for BookApp {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        // Non-blocking drain so newly rasterized pages appear immediately without stalling input.
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.sync_ready_pages();
+        let animating = self
+            .reader
+            .as_ref()
+            .and_then(|r| r.turn.as_ref())
+            .is_some_and(|t| !t.dragging);
+        if animating {
+            event_loop.set_control_flow(ControlFlow::Poll);
+            if let Some(win) = self.window.as_ref() {
+                win.request_redraw();
+            }
+        } else {
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
     }
 }
 

@@ -34,7 +34,6 @@ pub fn compute_file_sha256(path: &Path) -> Result<String> {
 /// Bind to PDFium dynamically using `PDFIUM_LIB_PATH` or standard system library paths.
 pub fn load_pdfium() -> Result<Pdfium> {
     let mut tried = Vec::new();
-    let last_detail;
 
     if let Ok(env_path) = std::env::var("PDFIUM_LIB_PATH")
         && !env_path.trim().is_empty()
@@ -58,13 +57,13 @@ pub fn load_pdfium() -> Result<Pdfium> {
     }
 
     tried.push("system library path".to_string());
-    match Pdfium::bind_to_system_library() {
+    let last_detail = match Pdfium::bind_to_system_library() {
         Ok(b) => {
             log::info!("loaded PDFium from system library path");
             return Ok(Pdfium::new(b));
         }
-        Err(err) => last_detail = err.to_string(),
-    }
+        Err(err) => err.to_string(),
+    };
 
     Err(CoreError::PdfiumNotFound {
         tried,

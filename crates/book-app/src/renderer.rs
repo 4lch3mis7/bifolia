@@ -3,43 +3,12 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
 use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec3};
 use image::RgbaImage;
 use wgpu::util::DeviceExt;
 use winit::window::Window;
 
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Pod, Zeroable)]
-struct Vertex {
-    position: [f32; 2],
-    uv: [f32; 2],
-}
-
-impl Vertex {
-    const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
-        array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
-        step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &[
-            wgpu::VertexAttribute {
-                offset: 0,
-                shader_location: 0,
-                format: wgpu::VertexFormat::Float32x2,
-            },
-            wgpu::VertexAttribute {
-                offset: std::mem::size_of::<[f32; 2]>() as wgpu::BufferAddress,
-                shader_location: 1,
-                format: wgpu::VertexFormat::Float32x2,
-            },
-        ],
-    };
-}
-
-const QUAD_INDICES: [u16; 6] = [0, 1, 2, 0, 2, 3];
-
-struct PageTexture {
-    bind_group: wgpu::BindGroup,
-    width: u32,
-    height: u32,
-}
+use crate::mesh::{PageGridVertex, SolidVertex, build_book_scene_geometry, build_page_grid};
 
 /// Outcome of attempting to render a frame.
 pub enum RenderOutcome {
@@ -47,23 +16,90 @@ pub enum RenderOutcome {
     Reconfigure,
 }
 
-/// Minimal `wgpu` renderer for Milestone 1's flat 2-page PDF spread viewer.
-pub struct FlatRenderer {
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+struct SceneUniform {
+    view_proj: [[f32; 4]; 4],
+    camera_pos: [f32; 4],
+    light_dir: [f32; 4],
+    light_color: [f32; 4],
+    ambient_color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+struct PageUniform {
+    /// x: page_w, y: page_h, z: y_right, w: y_left
+    dims: [f32; 4],
+    /// x: curl_t ∈ [0, 1], y: curl_strength, z: drag_bias ∈ [-1, 1], w: spine_arch
+    curl: [f32; 4],
+    /// rgb: paper tint, w: gutter shadow strength
+    paper_tint: [f32; 4],
+}
+
+/// Parameters describing the current frame's 3D book state.
+#[derive(Clone, Copy, Debug)]
+pub struct BookFrame {
+    pub page_aspect: f32,
+    pub total_pages: usize,
+    /// Number of pages sitting on the left stack (controls dynamic thickness).
+    pub left_stack_pages: f32,
+    /// Static page drawn on the left stack.
+    pub left_page: Option<usize>,
+    /// Static page drawn on the right stack.
+    pub right_page: Option<usize>,
+    /// Active turning sheet: `(front_page, back_page, curl_t, drag_bias)`.
+    pub turning_page: Option<(Option<usize>, Option<usize>, f32, f32)>,
+}
+
+struct PageTexture {
+    view: wgpu::TextureView,
+    width: u32,
+    height: u32,
+}
+
+struct PageDrawSlot {
+    uniform_buffer: wgpu::Buffer,
+}
+
+/// 3D `wgpu` renderer with wooden desk, dynamic page stacks, and WGSL page-curl shader.
+pub struct BookRenderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
-    pipeline: wgpu::RenderPipeline,
-    bind_group_layout: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
-    index_buffer: wgpu::Buffer,
-    left_vertex_buffer: wgpu::Buffer,
-    right_vertex_buffer: wgpu::Buffer,
-    placeholder_bind_group: wgpu::BindGroup,
+    depth_view: wgpu::TextureView,
+
+    scene_uniform_buffer: wgpu::Buffer,
+    scene_bind_group: wgpu::BindGroup,
+
+    solid_pipeline: wgpu::RenderPipeline,
+    solid_vertex_buffer: wgpu::Buffer,
+    solid_index_buffer: wgpu::Buffer,
+    solid_index_count: u32,
+    last_stack_key: (u32, u32, u32, u32),
+
+    page_pipeline: wgpu::RenderPipeline,
+    page_bgl: wgpu::BindGroupLayout,
+    page_sampler: wgpu::Sampler,
+    page_grid_vb: wgpu::Buffer,
+    page_grid_ib: wgpu::Buffer,
+    page_grid_index_count: u32,
+    slot_left: PageDrawSlot,
+    slot_right: PageDrawSlot,
+    slot_turn: PageDrawSlot,
+
+    placeholder_view: wgpu::TextureView,
+    blank_paper_view: wgpu::TextureView,
     page_textures: HashMap<usize, PageTexture>,
 }
 
-impl FlatRenderer {
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const PAGE_HEIGHT: f32 = 1.62;
+const COVER_HEIGHT: f32 = 0.028;
+const GRID_SUBDIVISIONS: u32 = 48;
+
+impl BookRenderer {
     pub fn new(window: Arc<Window>) -> Result<Self> {
         let size = window.inner_size();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -132,50 +168,65 @@ impl FlatRenderer {
         };
         surface.configure(&device, &config);
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("flat_page shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/flat_page.wgsl").into()),
+        let depth_view = create_depth_view(&device, config.width, config.height);
+
+        // Shared scene uniform bind group (@group(0)).
+        let scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("scene_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
         });
 
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("page_texture_bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        multisampled: false,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
+        let initial_scene = SceneUniform {
+            view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            camera_pos: [0.0, 2.95, 1.75, 1.0],
+            light_dir: [0.45, 0.85, 0.35, 0.0],
+            light_color: [1.0, 0.94, 0.84, 1.0],
+            ambient_color: [0.28, 0.25, 0.22, 1.0],
+        };
+        let scene_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("scene_uniform_buffer"),
+            contents: bytemuck::bytes_of(&initial_scene),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let scene_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scene_bind_group"),
+            layout: &scene_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: scene_uniform_buffer.as_entire_binding(),
+            }],
         });
 
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("flat_page pipeline layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
+        // Solid pipeline (desk, hardcover, page stacks).
+        let solid_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("book_solid shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/book_solid.wgsl").into()),
+        });
+        let solid_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("solid pipeline layout"),
+            bind_group_layouts: &[Some(&scene_bgl)],
             immediate_size: 0,
         });
-
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("flat_page pipeline"),
-            layout: Some(&pipeline_layout),
+        let solid_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("solid pipeline"),
+            layout: Some(&solid_layout),
             vertex: wgpu::VertexState {
-                module: &shader,
+                module: &solid_shader,
                 entry_point: Some("vs_main"),
-                buffers: &[Some(Vertex::LAYOUT)],
+                buffers: &[Some(SolidVertex::LAYOUT)],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
+                module: &solid_shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: config.format,
@@ -186,65 +237,185 @@ impl FlatRenderer {
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
                 front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
+                cull_mode: Some(wgpu::Face::Back),
                 polygon_mode: wgpu::PolygonMode::Fill,
-                unclipped_depth: false,
-                conservative: false,
+                ..Default::default()
             },
-            depth_stencil: None,
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
         });
 
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        let (init_solid_verts, init_solid_idxs) =
+            build_book_scene_geometry(1.25, PAGE_HEIGHT, COVER_HEIGHT, 0.04, 0.08);
+        let solid_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("solid_vertex_buffer"),
+            contents: bytemuck::cast_slice(&init_solid_verts),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        });
+        let solid_index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("solid_index_buffer"),
+            contents: bytemuck::cast_slice(&init_solid_idxs),
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+        });
+        let solid_index_count = init_solid_idxs.len() as u32;
+
+        // Page-curl pipeline (@group(0) scene, @group(1) page uniform + front/back textures).
+        let page_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("page_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let page_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("page_curl shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/page_curl.wgsl").into()),
+        });
+        let page_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("page pipeline layout"),
+            bind_group_layouts: &[Some(&scene_bgl), Some(&page_bgl)],
+            immediate_size: 0,
+        });
+        let page_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("page_curl pipeline"),
+            layout: Some(&page_layout),
+            vertex: wgpu::VertexState {
+                module: &page_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(PageGridVertex::LAYOUT)],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &page_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                // Must draw both front and back faces for dual-sided turning pages.
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let (grid_verts, grid_idxs) = build_page_grid(GRID_SUBDIVISIONS);
+        let page_grid_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("page_grid_vb"),
+            contents: bytemuck::cast_slice(&grid_verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let page_grid_ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("page_grid_ib"),
+            contents: bytemuck::cast_slice(&grid_idxs),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let page_grid_index_count = grid_idxs.len() as u32;
+
+        let page_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("page sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
 
-        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("quad index buffer"),
-            contents: bytemuck::cast_slice(&QUAD_INDICES),
-            usage: wgpu::BufferUsages::INDEX,
-        });
+        let slot_left = PageDrawSlot::new(&device, "page_slot_left");
+        let slot_right = PageDrawSlot::new(&device, "page_slot_right");
+        let slot_turn = PageDrawSlot::new(&device, "page_slot_turn");
 
-        let empty_quad = quad_vertices(-0.8, -0.8, -0.02, 0.8);
-        let left_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("left page vertex buffer"),
-            contents: bytemuck::cast_slice(&empty_quad),
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        });
-        let right_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("right page vertex buffer"),
-            contents: bytemuck::cast_slice(&empty_quad),
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        });
-
-        // Subtle warm-paper placeholder shown briefly while a page rasterizes on the worker thread.
         let placeholder_img = RgbaImage::from_pixel(1, 1, image::Rgba([244, 239, 228, 255]));
-        let placeholder_bind_group =
-            create_page_bind_group(&device, &queue, &bind_group_layout, &sampler, &placeholder_img, "placeholder");
+        let placeholder_view = create_page_view(&device, &queue, &placeholder_img, "placeholder");
+        let blank_img = RgbaImage::from_pixel(1, 1, image::Rgba([238, 231, 217, 255]));
+        let blank_paper_view = create_page_view(&device, &queue, &blank_img, "blank_paper");
 
         Ok(Self {
             surface,
             device,
             queue,
             config,
-            pipeline,
-            bind_group_layout,
-            sampler,
-            index_buffer,
-            left_vertex_buffer,
-            right_vertex_buffer,
-            placeholder_bind_group,
+            depth_view,
+            scene_uniform_buffer,
+            scene_bind_group,
+            solid_pipeline,
+            solid_vertex_buffer,
+            solid_index_buffer,
+            solid_index_count,
+            last_stack_key: (0, 0, 0, 0),
+            page_pipeline,
+            page_bgl,
+            page_sampler,
+            page_grid_vb,
+            page_grid_ib,
+            page_grid_index_count,
+            slot_left,
+            slot_right,
+            slot_turn,
+            placeholder_view,
+            blank_paper_view,
             page_textures: HashMap::new(),
         })
     }
@@ -256,6 +427,7 @@ impl FlatRenderer {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
+        self.depth_view = create_depth_view(&self.device, width, height);
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -277,18 +449,11 @@ impl FlatRenderer {
             return;
         }
         let label = format!("page_{page_index}");
-        let bind_group = create_page_bind_group(
-            &self.device,
-            &self.queue,
-            &self.bind_group_layout,
-            &self.sampler,
-            image,
-            &label,
-        );
+        let view = create_page_view(&self.device, &self.queue, image, &label);
         self.page_textures.insert(
             page_index,
             PageTexture {
-                bind_group,
+                view,
                 width: w,
                 height: h,
             },
@@ -299,29 +464,62 @@ impl FlatRenderer {
     pub fn target_page_pixels(&self, page_aspect: f32) -> (u32, u32) {
         let vw = self.config.width.max(1) as f32;
         let vh = self.config.height.max(1) as f32;
-        let margin_w = vw * 0.92;
-        let margin_h = vh * 0.90;
-        let gutter = 8.0_f32;
-        let max_page_w = ((margin_w - gutter) * 0.5).max(64.0);
-        let max_page_h = margin_h.max(64.0);
-
+        let max_page_w = (vw * 0.44).max(128.0);
+        let max_page_h = (vh * 0.88).max(128.0);
         let (pw, ph) = if max_page_w / max_page_h > page_aspect {
             (max_page_h * page_aspect, max_page_h)
         } else {
             (max_page_w, max_page_w / page_aspect)
         };
         (
-            pw.round().clamp(64.0, 4096.0) as u32,
-            ph.round().clamp(64.0, 4096.0) as u32,
+            pw.round().clamp(128.0, 2048.0) as u32,
+            ph.round().clamp(128.0, 2048.0) as u32,
         )
     }
 
-    pub fn render(
-        &mut self,
-        left_page: Option<usize>,
-        right_page: Option<usize>,
-        page_aspect: f32,
-    ) -> RenderOutcome {
+    fn texture_for(&self, page_index: Option<usize>) -> &wgpu::TextureView {
+        match page_index {
+            Some(idx) => self
+                .page_textures
+                .get(&idx)
+                .map(|t| &t.view)
+                .unwrap_or(&self.placeholder_view),
+            None => &self.blank_paper_view,
+        }
+    }
+
+    fn ensure_scene_geometry(&mut self, page_w: f32, left_h: f32, right_h: f32) {
+        let key = (
+            (page_w * 1000.0) as u32,
+            (PAGE_HEIGHT * 1000.0) as u32,
+            (left_h * 1000.0) as u32,
+            (right_h * 1000.0) as u32,
+        );
+        if key == self.last_stack_key {
+            return;
+        }
+        self.last_stack_key = key;
+
+        let (verts, idxs) =
+            build_book_scene_geometry(page_w, PAGE_HEIGHT, COVER_HEIGHT, left_h, right_h);
+        self.solid_vertex_buffer =
+            self.device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("solid_vertex_buffer"),
+                    contents: bytemuck::cast_slice(&verts),
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                });
+        self.solid_index_buffer =
+            self.device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("solid_index_buffer"),
+                    contents: bytemuck::cast_slice(&idxs),
+                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                });
+        self.solid_index_count = idxs.len() as u32;
+    }
+
+    pub fn render(&mut self, frame: &BookFrame) -> RenderOutcome {
         let frame_tex = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(tex)
             | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
@@ -334,80 +532,172 @@ impl FlatRenderer {
                 return RenderOutcome::Rendered;
             }
         };
-        let view = frame_tex
+        let color_view = frame_tex
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        // Compute NDC rectangles for a centered two-page spread with a subtle center gutter.
-        let vw = self.config.width.max(1) as f32;
-        let vh = self.config.height.max(1) as f32;
-        let (pw, ph) = self.target_page_pixels(page_aspect);
-        let half_gutter_ndc = 6.0 / vw;
-        let page_w_ndc = (pw as f32 / vw) * 2.0;
-        let page_h_ndc = (ph as f32 / vh) * 2.0;
-        let y0 = -page_h_ndc * 0.5;
-        let y1 = page_h_ndc * 0.5;
+        let page_w = (PAGE_HEIGHT * frame.page_aspect.clamp(0.5, 1.4)).clamp(0.85, 1.85);
+        let max_stack_h = (frame.total_pages as f32 * 0.00065).clamp(0.035, 0.16);
+        let progress = if frame.total_pages > 0 {
+            (frame.left_stack_pages / frame.total_pages as f32).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let left_stack_h = max_stack_h * progress;
+        let right_stack_h = max_stack_h * (1.0 - progress);
+        let y_left = COVER_HEIGHT + left_stack_h + 0.003;
+        let y_right = COVER_HEIGHT + right_stack_h + 0.003;
 
-        let left_verts = quad_vertices(-half_gutter_ndc - page_w_ndc, y0, -half_gutter_ndc, y1);
-        let right_verts = quad_vertices(half_gutter_ndc, y0, half_gutter_ndc + page_w_ndc, y1);
-        self.queue
-            .write_buffer(&self.left_vertex_buffer, 0, bytemuck::cast_slice(&left_verts));
-        self.queue
-            .write_buffer(&self.right_vertex_buffer, 0, bytemuck::cast_slice(&right_verts));
+        self.ensure_scene_geometry(page_w, left_stack_h, right_stack_h);
+
+        // Perspective camera positioned comfortably above the desk looking at the open spread.
+        let aspect = self.config.width.max(1) as f32 / self.config.height.max(1) as f32;
+        let camera_pos = Vec3::new(0.0, 2.75, 1.72);
+        let target = Vec3::new(0.0, 0.06, 0.04);
+        let view = Mat4::look_at_rh(camera_pos, target, Vec3::Y);
+        let proj = Mat4::perspective_rh(38.0_f32.to_radians(), aspect, 0.1, 40.0);
+        let view_proj = proj * view;
+
+        let light_dir = Vec3::new(0.48, 0.86, 0.34).normalize();
+        let scene_uniform = SceneUniform {
+            view_proj: view_proj.to_cols_array_2d(),
+            camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, 1.0],
+            light_dir: [light_dir.x, light_dir.y, light_dir.z, 0.0],
+            light_color: [1.0, 0.94, 0.84, 1.0],
+            ambient_color: [0.30, 0.27, 0.24, 1.0],
+        };
+        self.queue.write_buffer(
+            &self.scene_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&scene_uniform),
+        );
+
+        let paper_tint = [1.0, 0.985, 0.955, 0.28];
+        let spine_arch = 0.032;
+
+        // Prepare uniform buffers & bind groups for left, right, and optional turning sheet.
+        let left_uniform = PageUniform {
+            dims: [page_w, PAGE_HEIGHT, y_right, y_left],
+            curl: [1.0, 0.0, 0.0, spine_arch],
+            paper_tint,
+        };
+        self.queue.write_buffer(
+            &self.slot_left.uniform_buffer,
+            0,
+            bytemuck::bytes_of(&left_uniform),
+        );
+        let left_bg = create_page_bind_group(
+            &self.device,
+            &self.page_bgl,
+            &self.slot_left.uniform_buffer,
+            &self.blank_paper_view,
+            self.texture_for(frame.left_page),
+            &self.page_sampler,
+            "left_page_bg",
+        );
+
+        let right_uniform = PageUniform {
+            dims: [page_w, PAGE_HEIGHT, y_right, y_left],
+            curl: [0.0, 0.0, 0.0, spine_arch],
+            paper_tint,
+        };
+        self.queue.write_buffer(
+            &self.slot_right.uniform_buffer,
+            0,
+            bytemuck::bytes_of(&right_uniform),
+        );
+        let right_bg = create_page_bind_group(
+            &self.device,
+            &self.page_bgl,
+            &self.slot_right.uniform_buffer,
+            self.texture_for(frame.right_page),
+            &self.blank_paper_view,
+            &self.page_sampler,
+            "right_page_bg",
+        );
+
+        let turning_bg = frame.turning_page.map(|(front, back, curl_t, drag_bias)| {
+            let turn_uniform = PageUniform {
+                dims: [page_w, PAGE_HEIGHT, y_right + 0.002, y_left + 0.002],
+                curl: [curl_t.clamp(0.0, 1.0), 1.0, drag_bias.clamp(-1.0, 1.0), spine_arch],
+                paper_tint,
+            };
+            self.queue.write_buffer(
+                &self.slot_turn.uniform_buffer,
+                0,
+                bytemuck::bytes_of(&turn_uniform),
+            );
+            create_page_bind_group(
+                &self.device,
+                &self.page_bgl,
+                &self.slot_turn.uniform_buffer,
+                self.texture_for(front),
+                self.texture_for(back),
+                &self.page_sampler,
+                "turning_page_bg",
+            )
+        });
 
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("flat_page encoder"),
+                label: Some("book3d encoder"),
             });
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("flat_page pass"),
+                label: Some("book3d pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: &color_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        // Warm dark walnut desk background.
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.045,
-                            g: 0.032,
-                            b: 0.024,
+                            r: 0.032,
+                            g: 0.022,
+                            b: 0.016,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Store,
                     },
                     depth_slice: None,
                 })],
-                depth_stencil_attachment: None,
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
 
-            pass.set_pipeline(&self.pipeline);
-            pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+            // 1. Solid desk, hardcover binding, and stacked page blocks.
+            pass.set_pipeline(&self.solid_pipeline);
+            pass.set_bind_group(0, &self.scene_bind_group, &[]);
+            pass.set_vertex_buffer(0, self.solid_vertex_buffer.slice(..));
+            pass.set_index_buffer(self.solid_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..self.solid_index_count, 0, 0..1);
 
-            if let Some(page_idx) = left_page {
-                let bg = self
-                    .page_textures
-                    .get(&page_idx)
-                    .map(|t| &t.bind_group)
-                    .unwrap_or(&self.placeholder_bind_group);
-                pass.set_bind_group(0, bg, &[]);
-                pass.set_vertex_buffer(0, self.left_vertex_buffer.slice(..));
-                pass.draw_indexed(0..6, 0, 0..1);
+            // 2. Open book pages + turning sheet.
+            pass.set_pipeline(&self.page_pipeline);
+            pass.set_bind_group(0, &self.scene_bind_group, &[]);
+            pass.set_vertex_buffer(0, self.page_grid_vb.slice(..));
+            pass.set_index_buffer(self.page_grid_ib.slice(..), wgpu::IndexFormat::Uint32);
+
+            if frame.left_page.is_some() {
+                pass.set_bind_group(1, &left_bg, &[]);
+                pass.draw_indexed(0..self.page_grid_index_count, 0, 0..1);
             }
-
-            if let Some(page_idx) = right_page {
-                let bg = self
-                    .page_textures
-                    .get(&page_idx)
-                    .map(|t| &t.bind_group)
-                    .unwrap_or(&self.placeholder_bind_group);
-                pass.set_bind_group(0, bg, &[]);
-                pass.set_vertex_buffer(0, self.right_vertex_buffer.slice(..));
-                pass.draw_indexed(0..6, 0, 0..1);
+            if frame.right_page.is_some() {
+                pass.set_bind_group(1, &right_bg, &[]);
+                pass.draw_indexed(0..self.page_grid_index_count, 0, 0..1);
+            }
+            if let Some(ref turn_bg) = turning_bg {
+                pass.set_bind_group(1, turn_bg, &[]);
+                pass.draw_indexed(0..self.page_grid_index_count, 0, 0..1);
             }
         }
 
@@ -417,35 +707,46 @@ impl FlatRenderer {
     }
 }
 
-fn quad_vertices(x0: f32, y0: f32, x1: f32, y1: f32) -> [Vertex; 4] {
-    [
-        Vertex {
-            position: [x0, y0],
-            uv: [0.0, 1.0],
-        },
-        Vertex {
-            position: [x1, y0],
-            uv: [1.0, 1.0],
-        },
-        Vertex {
-            position: [x1, y1],
-            uv: [1.0, 0.0],
-        },
-        Vertex {
-            position: [x0, y1],
-            uv: [0.0, 0.0],
-        },
-    ]
+impl PageDrawSlot {
+    fn new(device: &wgpu::Device, label: &str) -> Self {
+        let init = PageUniform {
+            dims: [1.25, PAGE_HEIGHT, COVER_HEIGHT, COVER_HEIGHT],
+            curl: [0.0, 0.0, 0.0, 0.03],
+            paper_tint: [1.0, 0.985, 0.955, 0.28],
+        };
+        let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytemuck::bytes_of(&init),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        Self { uniform_buffer }
+    }
 }
 
-fn create_page_bind_group(
+fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("depth_texture"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: DEPTH_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    tex.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn create_page_view(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    layout: &wgpu::BindGroupLayout,
-    sampler: &wgpu::Sampler,
     image: &RgbaImage,
     label: &str,
-) -> wgpu::BindGroup {
+) -> wgpu::TextureView {
     let (width, height) = image.dimensions();
     let size = wgpu::Extent3d {
         width: width.max(1),
@@ -462,7 +763,6 @@ fn create_page_bind_group(
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture: &texture,
@@ -478,18 +778,36 @@ fn create_page_bind_group(
         },
         size,
     );
+    texture.create_view(&wgpu::TextureViewDescriptor::default())
+}
 
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+fn create_page_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniform_buffer: &wgpu::Buffer,
+    front_view: &wgpu::TextureView,
+    back_view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+    label: &str,
+) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some(label),
         layout,
         entries: &[
             wgpu::BindGroupEntry {
                 binding: 0,
-                resource: wgpu::BindingResource::TextureView(&view),
+                resource: uniform_buffer.as_entire_binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 1,
+                resource: wgpu::BindingResource::TextureView(front_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(back_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
                 resource: wgpu::BindingResource::Sampler(sampler),
             },
         ],
