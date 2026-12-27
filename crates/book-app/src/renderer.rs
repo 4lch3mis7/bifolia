@@ -856,10 +856,8 @@ impl BookRenderer {
         let endpaper_plain_view =
             create_page_view(&device, &queue, &endpaper_plain_img, "endpaper_plain");
         let default_plate = BookplateData {
-            owner: "",
-            motto: "",
             book_title: Some("Personal Library"),
-            show_book_title: true,
+            ..BookplateData::default()
         };
         let endpaper_ex_img = generate_endpaper_texture(768, 1024, Some(&default_plate));
         let endpaper_ex_libris_view =

@@ -36,8 +36,8 @@ pub struct ReaderStore {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
-    pub ex_libris_owner: String,
-    pub ex_libris_motto: String,
+    pub bookplate_heading: String,
+    pub bookplate_subheading: String,
     pub ex_libris_show_book_title: bool,
     pub invert_touchpad_swipe: bool,
 }
@@ -45,8 +45,8 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            ex_libris_owner: String::new(),
-            ex_libris_motto: String::new(),
+            bookplate_heading: "सा विद्या या विमुक्तये".to_string(),
+            bookplate_subheading: "Knowledge is that which liberates.".to_string(),
             ex_libris_show_book_title: true,
             invert_touchpad_swipe: false,
         }
@@ -540,8 +540,8 @@ mod tests {
         let base = std::env::temp_dir().join(format!("bifolia_cfg_test_{}", std::process::id()));
         let cfg_path = base.join("config.json");
         let cfg = AppConfig {
-            ex_libris_owner: "प्रशान्त".to_string(),
-            ex_libris_motto: "संगीतं जीवनम्".to_string(),
+            bookplate_heading: "सा विद्या या विमुक्तये".to_string(),
+            bookplate_subheading: "Knowledge is that which liberates.".to_string(),
             ex_libris_show_book_title: false,
             invert_touchpad_swipe: true,
         };

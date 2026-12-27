@@ -224,13 +224,24 @@ pub fn generate_walnut_textures(size: u32) -> WalnutTextures {
     }
 }
 
-/// Dynamic content rendered onto the inside-front-cover *Ex libris* bookplate.
-#[derive(Debug, Clone, Copy, Default)]
+/// Dynamic content rendered onto the inside-front-cover bookplate.
+#[derive(Debug, Clone, Copy)]
 pub struct BookplateData<'a> {
-    pub owner: &'a str,
-    pub motto: &'a str,
+    pub heading: &'a str,
+    pub subheading: &'a str,
     pub book_title: Option<&'a str>,
     pub show_book_title: bool,
+}
+
+impl Default for BookplateData<'_> {
+    fn default() -> Self {
+        Self {
+            heading: "सा विद्या या विमुक्तये",
+            subheading: "Knowledge is that which liberates.",
+            book_title: None,
+            show_book_title: true,
+        }
+    }
 }
 
 /// Generate a classic **Turkish/Ebru comb-marbled endpaper** texture (`width × height`) in sRGB.
@@ -392,7 +403,7 @@ fn draw_ex_libris_bookplate(img: &mut RgbaImage, plate: &BookplateData<'_>) {
     }
 
     // Minimalist top centered diamond ornament + thin divider line.
-    let orn_y = y0 as f32 + card_h * 0.125;
+    let orn_y = y0 as f32 + card_h * 0.115;
     draw_filled_rect(
         img,
         (cx - card_w * 0.26) as i32,
@@ -412,20 +423,30 @@ fn draw_ex_libris_bookplate(img: &mut RgbaImage, plate: &BookplateData<'_>) {
     draw_diamond(img, cx, orn_y + 1.0, 8.0, border_dark);
     draw_diamond(img, cx, orn_y + 1.0, 4.0, border_gold);
 
-    // Fine hairline rule beneath "Ex libris".
-    let rule_y = (y0 as f32 + card_h * 0.315) as i32;
+    // Subtle horizontal hairline divider with a tiny centered diamond/dot ornament.
+    let rule_y = (y0 as f32 + card_h * 0.365) as i32;
     draw_filled_rect(
         img,
-        (cx - card_w * 0.24) as i32,
+        (cx - card_w * 0.28) as i32,
         rule_y,
-        (cx + card_w * 0.24) as i32,
+        (cx - 10.0) as i32,
         rule_y + 1,
         border_gold,
     );
+    draw_filled_rect(
+        img,
+        (cx + 10.0) as i32,
+        rule_y,
+        (cx + card_w * 0.28) as i32,
+        rule_y + 1,
+        border_gold,
+    );
+    draw_diamond(img, cx, rule_y as f32 + 0.5, 4.2, border_dark);
+    draw_diamond(img, cx, rule_y as f32 + 0.5, 1.8, border_gold);
 
-    // Embedded engraved Ex libris emblem resized cleanly with ~12% margin & multiply-blended
+    // Embedded engraved emblem resized cleanly with ~12% margin & multiply-blended
     // onto the warm cream rag paper at ~85% ink opacity so it looks letterpress-printed.
-    let emblem_top = y0 as f32 + card_h * 0.57;
+    let emblem_top = y0 as f32 + card_h * 0.56;
     let emblem_bottom = y0 as f32 + card_h * 0.875;
     let inner_pad_x = card_w * 0.11;
     let text_left = x0 as f32 + inner_pad_x;
@@ -440,9 +461,9 @@ fn draw_ex_libris_bookplate(img: &mut RgbaImage, plate: &BookplateData<'_>) {
         plate,
         text_left,
         text_max_w,
-        orn_y + 10.0,
-        rule_y as f32 - 5.0,
-        rule_y as f32 + 8.0,
+        orn_y + 12.0,
+        rule_y as f32 - 8.0,
+        rule_y as f32 + 10.0,
         emblem_top - 4.0,
         emblem_bottom + 2.0,
         y1 as f32 - 18.0,
@@ -595,16 +616,32 @@ fn contains_devanagari(s: &str) -> bool {
     s.chars().any(|c| ('\u{0900}'..='\u{097F}').contains(&c))
 }
 
+fn preferred_devanagari_family(font_system: &FontSystem) -> Option<&'static str> {
+    let has_family = |target: &str| {
+        font_system
+            .db()
+            .faces()
+            .any(|f| f.families.iter().any(|(name, _)| name.eq_ignore_ascii_case(target)))
+    };
+    if has_family("Noto Serif Devanagari") {
+        Some("Noto Serif Devanagari")
+    } else if has_family("Noto Sans Devanagari") {
+        Some("Noto Sans Devanagari")
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_bookplate_text(
     img: &mut RgbaImage,
     plate: &BookplateData<'_>,
     left_x: f32,
     max_w: f32,
-    heading_top_y: f32,
-    heading_bottom_y: f32,
-    body_top_y: f32,
-    body_bottom_y: f32,
+    motto_top_y: f32,
+    motto_bottom_y: f32,
+    title_top_y: f32,
+    title_bottom_y: f32,
     colophon_top_y: f32,
     colophon_bottom_y: f32,
     card_h: f32,
@@ -618,143 +655,143 @@ fn render_bookplate_text(
         swash_cache,
     } = &mut *engine;
 
-    // 1. Top header: "Ex libris" in refined italic serif above the hairline rule.
-    let heading_px = (card_h * 0.135).max(16.0);
-    let heading_attrs = Attrs::new()
-        .family(Family::Serif)
-        .style(Style::Italic)
-        .weight(Weight::NORMAL);
-    let heading_h = (heading_bottom_y - heading_top_y).max(heading_px);
-    let heading_buf = shape_fitted_buffer(
-        font_system,
-        "Ex libris",
-        &heading_attrs,
-        max_w,
-        heading_h,
-        heading_px,
-        heading_px * 0.72,
-        1.15,
-    );
-    draw_buffer_centered(
-        img,
-        font_system,
-        swash_cache,
-        &heading_buf,
-        left_x,
-        heading_top_y,
-        heading_h,
-        ink_rgb,
-    );
-
-    // 2. Primary + optional secondary lines inside [body_top_y, body_bottom_y].
-    let owner_clean = plate.owner.trim();
-    let motto_clean = plate.motto.trim();
-    let cleaned_title = plate.book_title.map(clean_bookplate_title);
-    let title_str = cleaned_title.as_deref().unwrap_or("");
-
-    let primary_text = if !owner_clean.is_empty() {
-        owner_clean
-    } else if !title_str.is_empty() {
-        title_str
-    } else {
-        "Personal Library"
-    };
-
-    let mut secondary_lines: Vec<(&str, [u8; 3], Style, f32)> = Vec::new();
-    if !owner_clean.is_empty() && plate.show_book_title && !title_str.is_empty() {
-        secondary_lines.push((title_str, [0x4A, 0x38, 0x28], Style::Normal, 0.052));
-    }
-    if !motto_clean.is_empty() {
-        secondary_lines.push((motto_clean, [0x61, 0x4B, 0x36], Style::Italic, 0.044));
-    }
-
-    let body_h = (body_bottom_y - body_top_y).max(28.0);
-    let primary_alloc_h = if secondary_lines.is_empty() {
-        body_h
-    } else {
-        body_h * 0.50
-    };
-    let primary_attrs = Attrs::new().family(Family::Serif).weight(Weight::NORMAL);
-    let primary_buf = shape_fitted_buffer(
-        font_system,
-        primary_text,
-        &primary_attrs,
-        max_w,
-        primary_alloc_h,
-        (card_h * 0.084).max(14.0),
-        (card_h * 0.046).max(10.0),
-        1.32,
-    );
-
-    let sec_h_total = body_h - primary_alloc_h;
-    let sec_buffers: Vec<(Buffer, [u8; 3], f32)> = if secondary_lines.is_empty() {
-        Vec::new()
-    } else {
-        let per_h = (sec_h_total / secondary_lines.len() as f32).max(16.0);
-        secondary_lines
-            .iter()
-            .map(|(txt, col, style, rel_px)| {
-                let attrs = Attrs::new()
-                    .family(Family::Serif)
-                    .style(*style)
-                    .weight(Weight::NORMAL);
-                let buf = shape_fitted_buffer(
-                    font_system,
-                    txt,
-                    &attrs,
-                    max_w,
-                    per_h,
-                    (card_h * rel_px).max(10.0),
-                    (card_h * 0.032).max(9.0),
-                    1.28,
-                );
-                (buf, *col, per_h)
-            })
-            .collect()
-    };
-
-    // Measure actual drawn heights to vertically center the combined primary + secondary block.
-    let prim_content_h = buffer_content_height(&primary_buf);
-    let gap = if sec_buffers.is_empty() { 0.0 } else { 8.0 };
-    let sec_content_h: f32 = sec_buffers
-        .iter()
-        .map(|(b, _, _)| buffer_content_height(b) + 4.0)
-        .sum();
-    let total_block_h = prim_content_h + gap + sec_content_h;
-    let mut cursor_y = body_top_y + (body_h - total_block_h).max(0.0) * 0.5;
-
     let mut saw_missing = false;
-    let mut checked_devanagari = contains_devanagari(primary_text);
-    saw_missing |= draw_buffer_at_top(
-        img,
-        font_system,
-        swash_cache,
-        &primary_buf,
-        left_x,
-        cursor_y,
-        ink_rgb,
-    );
-    cursor_y += prim_content_h + gap;
+    let mut checked_devanagari = false;
 
-    for ((buf, col, _), (txt, _, _, _)) in sec_buffers.iter().zip(secondary_lines.iter()) {
-        checked_devanagari |= contains_devanagari(txt);
+    // 1. Top Motto + Translation Subtitle inside [motto_top_y, motto_bottom_y].
+    let heading_clean = plate.heading.trim();
+    let subheading_clean = plate.subheading.trim();
+    let motto_area_h = (motto_bottom_y - motto_top_y).max(24.0);
+    let dev_family = if contains_devanagari(heading_clean) {
+        preferred_devanagari_family(font_system)
+    } else {
+        None
+    };
+
+    let heading_base_px = (card_h * 0.088).max(15.0);
+    let heading_min_px = (card_h * 0.052).max(11.0);
+    let heading_alloc_h = if subheading_clean.is_empty() {
+        motto_area_h
+    } else {
+        motto_area_h * 0.58
+    };
+    let heading_buf = if !heading_clean.is_empty() {
+        checked_devanagari |= contains_devanagari(heading_clean);
+        let attrs = Attrs::new()
+            .family(dev_family.map_or(Family::Serif, Family::Name))
+            .weight(Weight::MEDIUM);
+        Some(shape_fitted_buffer(
+            font_system,
+            heading_clean,
+            &attrs,
+            max_w,
+            heading_alloc_h,
+            heading_base_px,
+            heading_min_px,
+            1.28,
+        ))
+    } else {
+        None
+    };
+
+    let heading_actual_px = heading_buf
+        .as_ref()
+        .map_or(heading_base_px, |b| b.metrics().font_size);
+    let sub_buf = if !subheading_clean.is_empty() {
+        checked_devanagari |= contains_devanagari(subheading_clean);
+        let sub_dev_fam = if contains_devanagari(subheading_clean) {
+            preferred_devanagari_family(font_system)
+        } else {
+            None
+        };
+        let sub_px = (heading_actual_px * 0.56).max(9.5);
+        let sub_attrs = Attrs::new()
+            .family(sub_dev_fam.map_or(Family::Serif, Family::Name))
+            .style(Style::Italic)
+            .weight(Weight::NORMAL);
+        Some(shape_fitted_buffer(
+            font_system,
+            subheading_clean,
+            &sub_attrs,
+            max_w,
+            (motto_area_h - heading_alloc_h).max(14.0),
+            sub_px,
+            (sub_px * 0.78).max(8.5),
+            1.25,
+        ))
+    } else {
+        None
+    };
+
+    let h_content = heading_buf.as_ref().map_or(0.0, buffer_content_height);
+    let s_content = sub_buf.as_ref().map_or(0.0, buffer_content_height);
+    let motto_gap = if heading_buf.is_some() && sub_buf.is_some() {
+        6.0
+    } else {
+        0.0
+    };
+    let mut motto_y = motto_top_y + (motto_area_h - (h_content + motto_gap + s_content)).max(0.0) * 0.5;
+    if let Some(ref hb) = heading_buf {
+        saw_missing |= draw_buffer_at_top(img, font_system, swash_cache, hb, left_x, motto_y, ink_rgb);
+        motto_y += h_content + motto_gap;
+    }
+    if let Some(ref sb) = sub_buf {
+        // Warm sepia (#4A3A2C) for the italic translation subtitle.
         saw_missing |= draw_buffer_at_top(
             img,
             font_system,
             swash_cache,
-            buf,
+            sb,
             left_x,
-            cursor_y,
-            *col,
+            motto_y,
+            [0x4A, 0x3A, 0x2C],
         );
-        cursor_y += buffer_content_height(buf) + 4.0;
+    }
+
+    // 2. Book Title below the divider (when enabled and present).
+    if plate.show_book_title
+        && let Some(raw_title) = plate.book_title
+    {
+        let title_str = clean_bookplate_title(raw_title);
+        if !title_str.is_empty() {
+            checked_devanagari |= contains_devanagari(&title_str);
+            let title_dev_fam = if contains_devanagari(&title_str) {
+                preferred_devanagari_family(font_system)
+            } else {
+                None
+            };
+            let title_h = (title_bottom_y - title_top_y).max(20.0);
+            let title_attrs = Attrs::new()
+                .family(title_dev_fam.map_or(Family::Serif, Family::Name))
+                .weight(Weight::NORMAL);
+            let title_buf = shape_fitted_buffer(
+                font_system,
+                &title_str,
+                &title_attrs,
+                max_w,
+                title_h,
+                (card_h * 0.074).max(13.0),
+                (card_h * 0.040).max(9.5),
+                1.30,
+            );
+            saw_missing |= draw_buffer_centered(
+                img,
+                font_system,
+                swash_cache,
+                &title_buf,
+                left_x,
+                title_top_y,
+                title_h,
+                ink_rgb,
+            );
+        }
     }
 
     if saw_missing && checked_devanagari {
         static WARNED_NO_DEVANAGARI: Once = Once::new();
         WARNED_NO_DEVANAGARI.call_once(|| {
             log::warn!(
-                "no Devanagari font found on system for Ex libris bookplate; \
+                "no Devanagari font found on system for Bifolia bookplate; \
                  install Noto Serif Devanagari or Noto Sans Devanagari for shaped rendering"
             );
         });
@@ -965,16 +1002,16 @@ mod tests {
     #[test]
     fn bookplate_renders_devanagari_title_without_panic() {
         let plate = BookplateData {
-            owner: "प्रशान्त",
-            motto: "संगीतं जीवनम्",
+            heading: "सा विद्या या विमुक्तये",
+            subheading: "Knowledge is that which liberates.",
             book_title: Some("संगीत-विशारद.pdf"),
             show_book_title: true,
         };
         let img = generate_endpaper_texture(512, 680, Some(&plate));
         assert_eq!(img.dimensions(), (512, 680));
-        // Confirm dark espresso ink pixels were drawn in the bookplate body region.
+        // Confirm dark espresso ink pixels were drawn in the motto + title regions.
         let mut dark_pixels = 0usize;
-        for y in 270..430 {
+        for y in 230..390 {
             for x in 140..370 {
                 let p = img.get_pixel(x, y);
                 if p[0] < 100 && p[1] < 90 && p[2] < 80 {

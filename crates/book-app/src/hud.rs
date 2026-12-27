@@ -1019,19 +1019,19 @@ fn draw_view_panel(
 
     ui.add_space(8.0);
     ui.separator();
-    ui.label(RichText::new("Ex libris Bookplate").strong());
+    ui.label(RichText::new("Bookplate").strong());
     let placeholder_col = Color32::from_rgba_unmultiplied(215, 202, 185, 140);
     ui.add(
-        egui::TextEdit::singleline(&mut config.ex_libris_owner)
+        egui::TextEdit::singleline(&mut config.bookplate_heading)
             .background_color(Color32::from_rgba_unmultiplied(36, 32, 29, 242))
             .text_color(Color32::from_rgb(245, 236, 222))
-            .hint_text(RichText::new("Owner name (optional)").color(placeholder_col)),
+            .hint_text(RichText::new("Motto heading").color(placeholder_col)),
     );
     ui.add(
-        egui::TextEdit::singleline(&mut config.ex_libris_motto)
+        egui::TextEdit::singleline(&mut config.bookplate_subheading)
             .background_color(Color32::from_rgba_unmultiplied(36, 32, 29, 242))
             .text_color(Color32::from_rgb(245, 236, 222))
-            .hint_text(RichText::new("Motto (Latin or देवनागरी)").color(placeholder_col)),
+            .hint_text(RichText::new("Translation / subtitle").color(placeholder_col)),
     );
     ui.checkbox(&mut config.ex_libris_show_book_title, "Show book title");
 

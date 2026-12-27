@@ -591,8 +591,8 @@ impl BookApp {
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.clear_pages();
                     let plate = textures::BookplateData {
-                        owner: &self.app_config.ex_libris_owner,
-                        motto: &self.app_config.ex_libris_motto,
+                        heading: &self.app_config.bookplate_heading,
+                        subheading: &self.app_config.bookplate_subheading,
                         book_title: Some(&title_for_bookplate),
                         show_book_title: self.app_config.ex_libris_show_book_title,
                     };
@@ -1166,8 +1166,8 @@ impl BookApp {
         };
         let current_title = self.reader.as_ref().map(|r| r.doc_title().to_string());
         let plate = textures::BookplateData {
-            owner: &self.app_config.ex_libris_owner,
-            motto: &self.app_config.ex_libris_motto,
+            heading: &self.app_config.bookplate_heading,
+            subheading: &self.app_config.bookplate_subheading,
             book_title: current_title.as_deref(),
             show_book_title: self.app_config.ex_libris_show_book_title,
         };
@@ -2125,8 +2125,8 @@ impl ApplicationHandler for BookApp {
                         };
                         let prev_target_zoom = self.camera.target_zoom;
                         let prev_invert = self.settings.invert_touchpad_swipe;
-                        let prev_owner = self.app_config.ex_libris_owner.clone();
-                        let prev_motto = self.app_config.ex_libris_motto.clone();
+                        let prev_heading = self.app_config.bookplate_heading.clone();
+                        let prev_subheading = self.app_config.bookplate_subheading.clone();
                         let prev_show_title = self.app_config.ex_libris_show_book_title;
                         let scale_factor = win.scale_factor() as f32;
                         let fore_edge_tooltip = if self.hud.tool_mode == ToolMode::Read
@@ -2169,8 +2169,8 @@ impl ApplicationHandler for BookApp {
                             self.zoom_debounce_deadline =
                                 Some(Instant::now() + Duration::from_millis(250));
                         }
-                        let plate_changed = self.app_config.ex_libris_owner != prev_owner
-                            || self.app_config.ex_libris_motto != prev_motto
+                        let plate_changed = self.app_config.bookplate_heading != prev_heading
+                            || self.app_config.bookplate_subheading != prev_subheading
                             || self.app_config.ex_libris_show_book_title != prev_show_title;
                         let invert_changed = self.settings.invert_touchpad_swipe != prev_invert;
                         if invert_changed {
