@@ -408,7 +408,7 @@ fn draw_ex_libris_bookplate(img: &mut RgbaImage, plate: &BookplateData<'_>) {
     }
 
     // Minimalist top centered diamond ornament + thin divider line.
-    let orn_y = y0 as f32 + card_h * 0.115;
+    let orn_y = y0 as f32 + card_h * 0.110;
     draw_filled_rect(
         img,
         (cx - card_w * 0.26) as i32,
@@ -429,7 +429,7 @@ fn draw_ex_libris_bookplate(img: &mut RgbaImage, plate: &BookplateData<'_>) {
     draw_diamond(img, cx, orn_y + 1.0, 4.0, border_gold);
 
     // Subtle horizontal hairline divider with a tiny centered diamond/dot ornament.
-    let rule_y = (y0 as f32 + card_h * 0.365) as i32;
+    let rule_y = (y0 as f32 + card_h * 0.335) as i32;
     draw_filled_rect(
         img,
         (cx - card_w * 0.28) as i32,
@@ -451,29 +451,29 @@ fn draw_ex_libris_bookplate(img: &mut RgbaImage, plate: &BookplateData<'_>) {
 
     // Embedded engraved emblem resized cleanly with ~12% margin & multiply-blended
     // onto the warm cream rag paper at ~85% ink opacity so it looks letterpress-printed.
-    let emblem_top = y0 as f32 + card_h * 0.56;
+    let emblem_top = y0 as f32 + card_h * 0.575;
     let emblem_bottom = y0 as f32 + card_h * 0.875;
     let inner_pad_x = card_w * 0.11;
     let text_left = x0 as f32 + inner_pad_x;
     let text_max_w = (card_w - inner_pad_x * 2.0).max(40.0);
     draw_ex_libris_emblem(img, cx, text_max_w, emblem_top, emblem_bottom, 0.85);
 
-    // Shaped Unicode bookplate typography via `cosmic-text` (OpenType shaping + system fallback).
-    let espresso_ink = [0x2B_u8, 0x21, 0x18]; // #2B2118
+    // Darkest crisp espresso ink (#1E1610) for the hero book title.
+    let hero_ink = [0x1E_u8, 0x16, 0x10];
 
     render_bookplate_text(
         img,
         plate,
         text_left,
         text_max_w,
-        orn_y + 12.0,
-        rule_y as f32 - 8.0,
-        rule_y as f32 + 10.0,
-        emblem_top - 4.0,
+        orn_y + 18.0,
+        rule_y as f32 - 10.0,
+        rule_y as f32 + 18.0,
+        emblem_top - 6.0,
         emblem_bottom + 2.0,
         y1 as f32 - 18.0,
         card_h,
-        espresso_ink,
+        hero_ink,
     );
 }
 
@@ -668,7 +668,8 @@ fn render_bookplate_text(
     let mut saw_missing = false;
     let mut checked_devanagari = false;
 
-    // 1. Top Motto + Translation Subtitle inside [motto_top_y, motto_bottom_y].
+    // 1. Quiet epigraph: Top Motto (~65% of hero title size, regular weight, #3E3024)
+    //    + italic translation (~73% of motto size, muted sepia #5E4C3B).
     let heading_clean = plate.heading.trim();
     let subheading_clean = plate.subheading.trim();
     let motto_area_h = (motto_bottom_y - motto_top_y).max(24.0);
@@ -678,18 +679,19 @@ fn render_bookplate_text(
         None
     };
 
-    let heading_base_px = (card_h * 0.088).max(15.0);
-    let heading_min_px = (card_h * 0.052).max(11.0);
+    let title_base_px = (card_h * 0.096).max(16.0);
+    let heading_base_px = (title_base_px * 0.65).max(11.0);
+    let heading_min_px = (heading_base_px * 0.72).max(9.5);
     let heading_alloc_h = if subheading_clean.is_empty() {
         motto_area_h
     } else {
-        motto_area_h * 0.58
+        motto_area_h * 0.56
     };
     let heading_buf = if !heading_clean.is_empty() {
         checked_devanagari |= contains_devanagari(heading_clean);
         let attrs = Attrs::new()
             .family(dev_family.map_or(Family::Serif, Family::Name))
-            .weight(Weight::MEDIUM);
+            .weight(Weight::NORMAL);
         Some(shape_fitted_buffer(
             font_system,
             heading_clean,
@@ -698,7 +700,7 @@ fn render_bookplate_text(
             heading_alloc_h,
             heading_base_px,
             heading_min_px,
-            1.28,
+            1.30,
         ))
     } else {
         None
@@ -714,7 +716,7 @@ fn render_bookplate_text(
         } else {
             None
         };
-        let sub_px = (heading_actual_px * 0.56).max(9.5);
+        let sub_px = (heading_actual_px * 0.73).max(9.0);
         let sub_attrs = Attrs::new()
             .family(sub_dev_fam.map_or(Family::Serif, Family::Name))
             .style(Style::Italic)
@@ -724,10 +726,10 @@ fn render_bookplate_text(
             subheading_clean,
             &sub_attrs,
             max_w,
-            (motto_area_h - heading_alloc_h).max(14.0),
+            (motto_area_h - heading_alloc_h).max(12.0),
             sub_px,
-            (sub_px * 0.78).max(8.5),
-            1.25,
+            (sub_px * 0.80).max(8.0),
+            1.22,
         ))
     } else {
         None
@@ -736,17 +738,27 @@ fn render_bookplate_text(
     let h_content = heading_buf.as_ref().map_or(0.0, buffer_content_height);
     let s_content = sub_buf.as_ref().map_or(0.0, buffer_content_height);
     let motto_gap = if heading_buf.is_some() && sub_buf.is_some() {
-        6.0
+        5.0
     } else {
         0.0
     };
-    let mut motto_y = motto_top_y + (motto_area_h - (h_content + motto_gap + s_content)).max(0.0) * 0.5;
+    let mut motto_y =
+        motto_top_y + (motto_area_h - (h_content + motto_gap + s_content)).max(0.0) * 0.5;
     if let Some(ref hb) = heading_buf {
-        saw_missing |= draw_buffer_at_top(img, font_system, swash_cache, hb, left_x, motto_y, ink_rgb);
+        // Warmer dark sepia (#3E3024) so the motto stays quieter than the hero book title.
+        saw_missing |= draw_buffer_at_top(
+            img,
+            font_system,
+            swash_cache,
+            hb,
+            left_x,
+            motto_y,
+            [0x3E, 0x30, 0x24],
+        );
         motto_y += h_content + motto_gap;
     }
     if let Some(ref sb) = sub_buf {
-        // Warm sepia (#4A3A2C) for the italic translation subtitle.
+        // Softer muted sepia (#5E4C3B) for the italic translation subtitle.
         saw_missing |= draw_buffer_at_top(
             img,
             font_system,
@@ -754,11 +766,11 @@ fn render_bookplate_text(
             sb,
             left_x,
             motto_y,
-            [0x4A, 0x3A, 0x2C],
+            [0x5E, 0x4C, 0x3B],
         );
     }
 
-    // 2. Book Title below the divider (when enabled and present).
+    // 2. Hero Book Title below the divider (~1.5x motto size, darkest espresso ink #1E1610).
     if plate.show_book_title
         && let Some(raw_title) = plate.book_title
     {
@@ -780,9 +792,9 @@ fn render_bookplate_text(
                 &title_attrs,
                 max_w,
                 title_h,
-                (card_h * 0.074).max(13.0),
-                (card_h * 0.040).max(9.5),
-                1.30,
+                title_base_px,
+                (card_h * 0.050).max(10.5),
+                1.28,
             );
             saw_missing |= draw_buffer_centered(
                 img,
