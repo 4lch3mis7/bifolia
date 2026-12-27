@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
+use book_core::{MipLevel, build_mip_chain_box};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use image::RgbaImage;
@@ -889,10 +890,13 @@ impl BookRenderer {
             create_page_view(&self.device, &self.queue, &img, "endpaper_ex_libris");
     }
 
-    /// Upload a rasterized page RGBA buffer to the GPU, replacing any lower-res version.
-    /// Set `force = true` when re-uploading a page with updated annotation overlays.
-    pub fn upload_page(&mut self, page_index: usize, image: &RgbaImage, force: bool) {
-        let (w, h) = image.dimensions();
+    /// Upload a precomputed page mipmap chain directly via `queue.write_texture`
+    /// (zero resizing on the main thread). Set `force = true` for annotation updates.
+    pub fn upload_page_mips(&mut self, page_index: usize, mips: &[MipLevel], force: bool) {
+        let Some(level0) = mips.first() else {
+            return;
+        };
+        let (w, h) = (level0.width, level0.height);
         if !force
             && let Some(existing) = self.page_textures.get(&page_index)
             && existing.width == w
@@ -901,7 +905,13 @@ impl BookRenderer {
             return;
         }
         let label = format!("page_{page_index}");
-        let view = create_page_view(&self.device, &self.queue, image, &label);
+        let view = upload_mip_chain(
+            &self.device,
+            &self.queue,
+            mips,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &label,
+        );
         self.page_textures.insert(
             page_index,
             PageTexture {
@@ -912,21 +922,24 @@ impl BookRenderer {
         );
     }
 
+    /// Upload a rasterized page RGBA buffer using the fast integer 2×2 box mipmap chain.
+    pub fn upload_page(&mut self, page_index: usize, image: &RgbaImage, force: bool) {
+        let mips = build_mip_chain_box(image);
+        self.upload_page_mips(page_index, &mips, force);
+    }
+
     /// Latest camera view-projection matrix and `(page_w, page_h, y_left, y_right)` geometry.
     pub fn raycast_params(&self) -> (Mat4, f32, f32, f32, f32) {
         let (pw, ph, yl, yr) = self.last_page_dims;
         (self.last_view_proj, pw, ph, yl, yr)
     }
 
-    /// Compute the ideal pixel size for one page in the current viewport and zoom DPI bucket.
-    /// Guarantees at least `1600px` tall on the active spread so small text stays razor-sharp.
-    pub fn target_page_pixels(&self, page_aspect: f32, dpi_scale: f32) -> (u32, u32) {
-        let vh = self.config.height.max(1) as f32;
-        let base_h = (vh * 1.15).clamp(1600.0, 2048.0);
-        let scale = dpi_scale.clamp(1.0, 2.75);
-        let max_dim = self.device.limits().max_texture_dimension_2d.min(3584) as f32;
-        let target_h = (base_h * scale).min(max_dim);
-        let target_w = target_h * page_aspect.max(0.4);
+    /// Compute `(width, height)` for a discrete DPI tier height (`1600`, `2400`, `3400`),
+    /// hard-capping BOTH dimensions to `min(3840, device.limits().max_texture_dimension_2d)`.
+    pub fn target_page_pixels(&self, page_aspect: f32, tier_height: u32) -> (u32, u32) {
+        let max_dim = self.device.limits().max_texture_dimension_2d.min(3840) as f32;
+        let target_h = (tier_height as f32).clamp(256.0, max_dim);
+        let target_w = target_h * page_aspect.clamp(0.4, 2.0);
         let fit = (max_dim / target_w.max(target_h)).min(1.0);
         (
             (target_w * fit).round().clamp(256.0, max_dim) as u32,
@@ -1431,24 +1444,37 @@ fn create_mipmapped_view(
     format: wgpu::TextureFormat,
     label: &str,
 ) -> wgpu::TextureView {
-    let (width, height) = image.dimensions();
-    let w = width.max(1);
-    let h = height.max(1);
-    let mip_level_count = if w <= 1 && h <= 1 {
-        1
-    } else {
-        (w.max(h) as f32).log2().floor() as u32 + 1
-    };
+    let mips = build_mip_chain_box(image);
+    upload_mip_chain(device, queue, &mips, format, label)
+}
 
+fn upload_mip_chain(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    mips: &[MipLevel],
+    format: wgpu::TextureFormat,
+    label: &str,
+) -> wgpu::TextureView {
+    let level0 = match mips.first() {
+        Some(l) => l,
+        None => {
+            let fallback = vec![MipLevel {
+                width: 1,
+                height: 1,
+                pixels: vec![244, 239, 228, 255],
+            }];
+            return upload_mip_chain(device, queue, &fallback, format, label);
+        }
+    };
     let size = wgpu::Extent3d {
-        width: w,
-        height: h,
+        width: level0.width.max(1),
+        height: level0.height.max(1),
         depth_or_array_layers: 1,
     };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size,
-        mip_level_count,
+        mip_level_count: mips.len() as u32,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
@@ -1456,39 +1482,23 @@ fn create_mipmapped_view(
         view_formats: &[],
     });
 
-    // Upload full mipmap chain for crisp text at grazing 3D angles and zoomed-out views.
-    let mut current_img: Option<RgbaImage> = None;
-    for level in 0..mip_level_count {
-        let level_img = if level == 0 {
-            image
-        } else {
-            let prev = current_img.as_ref().unwrap_or(image);
-            let nw = (prev.width() / 2).max(1);
-            let nh = (prev.height() / 2).max(1);
-            let resized = image::imageops::resize(prev, nw, nh, image::imageops::FilterType::Triangle);
-            current_img = Some(resized);
-            match current_img.as_ref() {
-                Some(img) => img,
-                None => image,
-            }
-        };
-        let (lw, lh) = level_img.dimensions();
+    for (level, mip) in mips.iter().enumerate() {
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture,
-                mip_level: level,
+                mip_level: level as u32,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            level_img.as_raw(),
+            &mip.pixels,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(4 * lw),
-                rows_per_image: Some(lh),
+                bytes_per_row: Some(4 * mip.width),
+                rows_per_image: Some(mip.height),
             },
             wgpu::Extent3d {
-                width: lw,
-                height: lh,
+                width: mip.width,
+                height: mip.height,
                 depth_or_array_layers: 1,
             },
         );

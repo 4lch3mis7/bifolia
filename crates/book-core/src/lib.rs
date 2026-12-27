@@ -11,7 +11,10 @@ pub mod pdf;
 pub mod store;
 
 pub use annotations::{AnnotationKind, AnnotationRecord, ExportBundle, composite_annotations};
-pub use cache::{DocumentMetadata, PageCache, PageKey, Priority, RenderedPage};
+pub use cache::{
+    DocumentMetadata, MipChain, MipLevel, PageCache, PageKey, Priority, RenderedPage,
+    build_mip_chain_box,
+};
 pub use document::{Document, NormalizedRect, PageSize, SpreadLayout, TextBox, TocEntry};
 pub use error::{CoreError, Result};
 pub use pdf::{PdfDocument, compute_file_sha256, load_pdfium};

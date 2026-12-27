@@ -8,7 +8,7 @@ mod textures;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use book_core::{
@@ -328,7 +328,8 @@ struct BookApp {
     reader: Option<ReaderState>,
     settings: ReadingSettings,
     camera: CameraState,
-    last_dpi_bucket: f32,
+    active_dpi_tier: u32,
+    zoom_debounce_deadline: Option<Instant>,
     last_frame_time: Instant,
     modifiers: Modifiers,
     cursor_pos: (f64, f64),
@@ -359,7 +360,8 @@ impl BookApp {
             reader: None,
             settings: ReadingSettings::default(),
             camera: CameraState::default(),
-            last_dpi_bucket: 1.0,
+            active_dpi_tier: 1600,
+            zoom_debounce_deadline: None,
             last_frame_time: Instant::now(),
             modifiers: Modifiers::default(),
             cursor_pos: (0.0, 0.0),
@@ -669,9 +671,11 @@ impl BookApp {
         let (Some(renderer), Some(reader)) = (self.renderer.as_ref(), self.reader.as_mut()) else {
             return;
         };
-        let dpi_scale = self.camera.dpi_bucket();
-        self.last_dpi_bucket = dpi_scale;
-        let (pw, ph) = renderer.target_page_pixels(reader.page_aspect(), dpi_scale);
+        let tier_height = self.camera.dpi_tier_height();
+        self.active_dpi_tier = tier_height;
+        self.zoom_debounce_deadline = None;
+        let (pw, ph) = renderer.target_page_pixels(reader.page_aspect(), tier_height);
+        reader.cache.begin_generation();
         reader
             .cache
             .request_spread(reader.display_spread_index(), pw, ph);
@@ -691,33 +695,42 @@ impl BookApp {
         }
     }
 
-    fn maybe_refresh_dpi(&mut self) {
-        let bucket = self.camera.dpi_bucket();
-        if (bucket - self.last_dpi_bucket).abs() > 0.01 {
-            self.request_current_spread();
+    /// Schedule a debounced (250ms) discrete DPI tier upgrade without touching the worker yet.
+    fn schedule_dpi_debounce(&mut self) {
+        self.zoom_debounce_deadline = Some(Instant::now() + Duration::from_millis(250));
+    }
+
+    /// Fire a debounced tier upgrade only after zoom has been idle for 250ms
+    /// AND the target discrete tier differs from the currently active tier.
+    fn poll_zoom_debounce(&mut self, now: Instant) {
+        if let Some(deadline) = self.zoom_debounce_deadline
+            && now >= deadline
+        {
+            self.zoom_debounce_deadline = None;
+            let tier = self.camera.dpi_tier_height();
+            if tier != self.active_dpi_tier {
+                self.request_current_spread();
+            }
         }
     }
 
-    fn sync_ready_pages(&mut self) {
+    /// Upload **at most 1** ready page texture per frame using precomputed box mipmaps.
+    fn sync_ready_pages(&mut self) -> bool {
         let (Some(renderer), Some(reader)) = (self.renderer.as_mut(), self.reader.as_mut()) else {
-            return;
+            return false;
         };
-        let ready = reader.cache.poll_ready();
-        if !ready.is_empty() {
-            for (key, img) in ready {
-                let anns = reader.annotations_for_page(key.index);
-                reader.raw_pages.insert(key.index, Arc::clone(&img));
-                if anns.is_empty() {
-                    renderer.upload_page(key.index, &img, false);
-                } else {
-                    let composited = composite_annotations(&img, &anns);
-                    renderer.upload_page(key.index, &composited, true);
-                }
+        if let Some((key, img, mips)) = reader.cache.poll_one_ready() {
+            let anns = reader.annotations_for_page(key.index);
+            reader.raw_pages.insert(key.index, Arc::clone(&img));
+            if anns.is_empty() {
+                renderer.upload_page_mips(key.index, &mips, false);
+            } else {
+                let composited = composite_annotations(&img, &anns);
+                renderer.upload_page(key.index, &composited, true);
             }
-            if let Some(win) = self.window.as_ref() {
-                win.request_redraw();
-            }
+            return true;
         }
+        false
     }
 
     fn update_title(&self) {
@@ -771,7 +784,7 @@ impl BookApp {
                 HudAction::TogglePin => self.toggle_pin(),
                 HudAction::ResetZoom => {
                     self.camera.reset();
-                    self.maybe_refresh_dpi();
+                    self.schedule_dpi_debounce();
                 }
                 HudAction::ToggleHud => {
                     self.hud.visible = !self.hud.visible;
@@ -1075,14 +1088,20 @@ impl ApplicationHandler for BookApp {
                 if egui_consumed || self.egui_ctx.egui_wants_pointer_input() {
                     return;
                 }
-                let scroll_y = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y,
-                    MouseScrollDelta::PixelDelta(pos) => (pos.y / 32.0) as f32,
+                // Sanitize Wayland touchpad PixelDelta vs discrete LineDelta separately.
+                let step = match delta {
+                    MouseScrollDelta::LineDelta(_, y) if y.is_finite() => {
+                        y.clamp(-4.0, 4.0) * 0.12
+                    }
+                    MouseScrollDelta::PixelDelta(pos) if pos.y.is_finite() => {
+                        (pos.y as f32 * 0.01).clamp(-0.35, 0.35)
+                    }
+                    _ => 0.0,
                 };
-                if scroll_y.abs() > 0.001 {
-                    let factor = 1.12_f32.powf(scroll_y.clamp(-4.0, 4.0));
+                if step.abs() > 0.0005 {
+                    let factor = (1.0 + step).clamp(0.75, 1.35);
                     self.camera.adjust_zoom(factor);
-                    self.maybe_refresh_dpi();
+                    self.schedule_dpi_debounce();
                     if let Some(win) = self.window.as_ref() {
                         win.request_redraw();
                     }
@@ -1197,7 +1216,7 @@ impl ApplicationHandler for BookApp {
                             }
                         } else if !self.camera.is_default() {
                             self.camera.reset();
-                            self.maybe_refresh_dpi();
+                            self.schedule_dpi_debounce();
                             if let Some(win) = self.window.as_ref() {
                                 win.request_redraw();
                             }
@@ -1206,22 +1225,22 @@ impl ApplicationHandler for BookApp {
                         }
                     }
                     Key::Character(ref ch) if ch == "+" || ch == "=" => {
-                        self.camera.adjust_zoom(1.22);
-                        self.maybe_refresh_dpi();
+                        self.camera.adjust_zoom(1.20);
+                        self.schedule_dpi_debounce();
                         if let Some(win) = self.window.as_ref() {
                             win.request_redraw();
                         }
                     }
                     Key::Character(ref ch) if ch == "-" || ch == "_" => {
-                        self.camera.adjust_zoom(1.0 / 1.22);
-                        self.maybe_refresh_dpi();
+                        self.camera.adjust_zoom(1.0 / 1.20);
+                        self.schedule_dpi_debounce();
                         if let Some(win) = self.window.as_ref() {
                             win.request_redraw();
                         }
                     }
                     Key::Character(ref ch) if ch == "0" => {
                         self.camera.reset();
-                        self.maybe_refresh_dpi();
+                        self.schedule_dpi_debounce();
                         if let Some(win) = self.window.as_ref() {
                             win.request_redraw();
                         }
@@ -1279,7 +1298,8 @@ impl ApplicationHandler for BookApp {
                 let dt = now.duration_since(self.last_frame_time).as_secs_f32();
                 self.last_frame_time = now;
 
-                self.sync_ready_pages();
+                self.poll_zoom_debounce(now);
+                let _uploaded = self.sync_ready_pages();
                 self.camera.tick(dt);
 
                 let mut committed = false;
@@ -1341,6 +1361,7 @@ impl ApplicationHandler for BookApp {
                                 Vec::new(),
                             ),
                         };
+                        let prev_target_zoom = self.camera.target_zoom;
                         let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
                             actions = build_hud(
                                 ui,
@@ -1358,6 +1379,10 @@ impl ApplicationHandler for BookApp {
                                 &annotations,
                             );
                         });
+                        if (self.camera.target_zoom - prev_target_zoom).abs() > 0.001 {
+                            self.zoom_debounce_deadline =
+                                Some(Instant::now() + Duration::from_millis(250));
+                        }
                         egui_state.handle_platform_output(win.as_ref(), full_output.platform_output);
                         let ppp = full_output.pixels_per_point;
                         let jobs = self.egui_ctx.tessellate(full_output.shapes, ppp);
@@ -1403,17 +1428,34 @@ impl ApplicationHandler for BookApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        self.sync_ready_pages();
+        let now = Instant::now();
+        self.poll_zoom_debounce(now);
+
         let animating_turn = self
             .reader
             .as_ref()
             .and_then(|r| r.turn.as_ref())
             .is_some_and(|t| !t.dragging);
-        if animating_turn || self.camera.is_animating() {
+        let has_queued_upload = self
+            .reader
+            .as_ref()
+            .is_some_and(|r| r.cache.has_pending_uploads());
+
+        let has_in_flight = self
+            .reader
+            .as_ref()
+            .is_some_and(|r| r.cache.has_in_flight());
+
+        if animating_turn || self.camera.is_animating() || has_queued_upload {
             event_loop.set_control_flow(ControlFlow::Poll);
             if let Some(win) = self.window.as_ref() {
                 win.request_redraw();
             }
+        } else if let Some(deadline) = self.zoom_debounce_deadline {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+        } else if has_in_flight {
+            // Wake periodically to check for finished worker pages without busy-spinning.
+            event_loop.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(40)));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }

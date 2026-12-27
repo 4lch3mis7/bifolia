@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,6 +11,87 @@ use lru::LruCache;
 use crate::document::{Document, PageSize, SpreadLayout, TextBox, TocEntry};
 use crate::error::{CoreError, Result};
 use crate::pdf::{PdfDocument, load_pdfium};
+
+/// A single RGBA mipmap level precomputed off the render thread.
+#[derive(Debug, Clone)]
+pub struct MipLevel {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// Complete mipmap chain starting at level 0 (full resolution).
+pub type MipChain = Arc<Vec<MipLevel>>;
+
+/// Generate a complete mipmap chain using a fast integer 2×2 box filter.
+///
+/// Orders of magnitude faster than `image::imageops::resize` with `Triangle`/`Lanczos3`,
+/// making it safe to run inside the background worker thread without stalling frame uploads.
+pub fn build_mip_chain_box(base: &RgbaImage) -> Vec<MipLevel> {
+    let (w0, h0) = base.dimensions();
+    let w0 = w0.max(1);
+    let h0 = h0.max(1);
+    let mip_count = if w0 <= 1 && h0 <= 1 {
+        1
+    } else {
+        (w0.max(h0) as f32).log2().floor() as usize + 1
+    };
+
+    let mut levels = Vec::with_capacity(mip_count);
+    levels.push(MipLevel {
+        width: w0,
+        height: h0,
+        pixels: base.as_raw().clone(),
+    });
+
+    while levels.len() < mip_count {
+        let prev = match levels.last() {
+            Some(l) => l,
+            None => break,
+        };
+        if prev.width <= 1 && prev.height <= 1 {
+            break;
+        }
+        let nw = (prev.width / 2).max(1);
+        let nh = (prev.height / 2).max(1);
+        let sw = prev.width as usize;
+        let sh = prev.height as usize;
+        let src = &prev.pixels;
+        let mut dst = vec![0u8; (nw as usize) * (nh as usize) * 4];
+
+        for y in 0..nh as usize {
+            let y0 = (y * 2).min(sh - 1);
+            let y1 = (y0 + 1).min(sh - 1);
+            let row0 = y0 * sw * 4;
+            let row1 = y1 * sw * 4;
+            let dst_row = y * (nw as usize) * 4;
+            for x in 0..nw as usize {
+                let x0 = (x * 2).min(sw - 1) * 4;
+                let x1 = ((x * 2 + 1).min(sw - 1)) * 4;
+                let i00 = row0 + x0;
+                let i10 = row0 + x1;
+                let i01 = row1 + x0;
+                let i11 = row1 + x1;
+                let di = dst_row + x * 4;
+                for c in 0..4 {
+                    let sum = u32::from(src[i00 + c])
+                        + u32::from(src[i10 + c])
+                        + u32::from(src[i01 + c])
+                        + u32::from(src[i11 + c]);
+                    dst[di + c] = ((sum + 2) >> 2) as u8;
+                }
+            }
+        }
+
+        levels.push(MipLevel {
+            width: nw,
+            height: nh,
+            pixels: dst,
+        });
+    }
+
+    levels
+}
 
 /// Cache lookup key identifying a rasterized page at a specific pixel budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -32,17 +113,17 @@ pub struct DocumentMetadata {
 }
 
 /// Priority of a rasterization request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Priority {
-    Visible,
     Prefetch,
+    Visible,
 }
 
 enum WorkerCommand {
     Render {
         key: PageKey,
-        #[allow(dead_code)]
         priority: Priority,
+        generation: u64,
     },
     ExtractText {
         index: usize,
@@ -61,21 +142,24 @@ enum WorkerEvent {
 /// Finished rasterization produced by the background worker thread.
 pub struct RenderedPage {
     pub key: PageKey,
-    pub result: Result<Arc<RgbaImage>>,
+    pub generation: u64,
+    pub result: Result<(Arc<RgbaImage>, MipChain)>,
 }
 
 /// Non-blocking LRU page cache backed by a dedicated background rasterization thread.
 ///
-/// The render thread never blocks on PDF rasterization: it requests visible and adjacent
-/// pages via [`PageCache::request_spread`] and drains completed images each frame via
-/// [`PageCache::poll_ready`].
+/// Supports generation-based coalescing ("latest wins") so rapid zooming or page turning
+/// drops stale work before rasterization or GPU upload, and precomputes 2×2 box mipmaps
+/// on the worker thread so the main render thread only calls `queue.write_texture`.
 pub struct PageCache {
     metadata: DocumentMetadata,
     layout: SpreadLayout,
-    lru: LruCache<PageKey, Arc<RgbaImage>>,
+    lru: LruCache<PageKey, (Arc<RgbaImage>, MipChain)>,
     in_flight: HashSet<PageKey>,
+    ready_queue: VecDeque<(PageKey, Arc<RgbaImage>, MipChain)>,
     text_boxes: HashMap<usize, Vec<TextBox>>,
     text_in_flight: HashSet<usize>,
+    generation: u64,
     cmd_tx: Sender<WorkerCommand>,
     res_rx: Receiver<WorkerEvent>,
     worker: Option<JoinHandle<()>>,
@@ -143,8 +227,10 @@ impl PageCache {
             layout,
             lru: LruCache::new(cap),
             in_flight: HashSet::new(),
+            ready_queue: VecDeque::new(),
             text_boxes: HashMap::new(),
             text_in_flight: HashSet::new(),
+            generation: 0,
             cmd_tx,
             res_rx,
             worker: Some(worker),
@@ -159,9 +245,19 @@ impl PageCache {
         self.layout
     }
 
-    /// Look up an exact cached page image.
-    pub fn get(&mut self, key: &PageKey) -> Option<Arc<RgbaImage>> {
+    /// Look up an exact cached page image + mipmap chain.
+    pub fn get(&mut self, key: &PageKey) -> Option<(Arc<RgbaImage>, MipChain)> {
         self.lru.get(key).cloned()
+    }
+
+    /// Whether there are finished pages waiting in the queue or worker result channel.
+    pub fn has_pending_uploads(&self) -> bool {
+        !self.ready_queue.is_empty() || !self.res_rx.is_empty()
+    }
+
+    /// Whether the background worker still has active render jobs for this generation.
+    pub fn has_in_flight(&self) -> bool {
+        !self.in_flight.is_empty()
     }
 
     /// Return the exact cached image for `index` at `width`/`height`, or the highest-resolution
@@ -172,7 +268,7 @@ impl PageCache {
             width,
             height,
         };
-        if let Some(img) = self.lru.get(&exact) {
+        if let Some((img, _)) = self.lru.get(&exact) {
             return Some(Arc::clone(img));
         }
 
@@ -187,7 +283,15 @@ impl PageCache {
                 }
             }
         }
-        best_key.and_then(|k| self.lru.get(&k).cloned())
+        best_key.and_then(|k| self.lru.get(&k).map(|(img, _)| Arc::clone(img)))
+    }
+
+    /// Begin a new request generation, dropping queued stale renders from older spreads/tiers.
+    pub fn begin_generation(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.in_flight.clear();
+        self.ready_queue.clear();
+        self.generation
     }
 
     /// Request a page at the given pixel budget if it is not already cached or in-flight.
@@ -200,15 +304,31 @@ impl PageCache {
             width: width.max(64),
             height: height.max(64),
         };
-        if self.lru.contains(&key) || self.in_flight.contains(&key) {
+        if let Some((img, mips)) = self.lru.get(&key).cloned() {
+            // Queue cached hits only if visible so tier switches reuse cached buffers immediately.
+            if priority == Priority::Visible {
+                self.ready_queue.push_back((key, img, mips));
+            }
             return;
         }
-        if self.cmd_tx.send(WorkerCommand::Render { key, priority }).is_ok() {
+        if self.in_flight.contains(&key) {
+            return;
+        }
+        let generation = self.generation;
+        if self
+            .cmd_tx
+            .send(WorkerCommand::Render {
+                key,
+                priority,
+                generation,
+            })
+            .is_ok()
+        {
             self.in_flight.insert(key);
         }
     }
 
-    /// Request the current spread immediately and prefetch `current_spread ± 2` pages.
+    /// Request the current spread immediately and prefetch `current_spread ± 1` pages.
     pub fn request_spread(&mut self, spread_index: usize, width: u32, height: u32) {
         let (left, right) = self.layout.pages_for_spread(spread_index);
         if let Some(idx) = left {
@@ -218,8 +338,8 @@ impl PageCache {
             self.request_page(idx, width, height, Priority::Visible);
         }
 
-        // Prefetch ±2 spreads around the current spread.
-        for delta in [-1isize, 1, -2, 2] {
+        // Prefetch adjacent spreads around the current spread.
+        for delta in [-1isize, 1] {
             let target = spread_index as isize + delta;
             if target < 0 {
                 continue;
@@ -256,19 +376,21 @@ impl PageCache {
         self.text_boxes.get(&index).map(Vec::as_slice)
     }
 
-    /// Drain all finished rasterizations and text extractions without blocking.
-    ///
-    /// Returns the page keys that finished rasterizing successfully this poll cycle.
-    pub fn poll_ready(&mut self) -> Vec<(PageKey, Arc<RgbaImage>)> {
-        let mut ready = Vec::new();
+    /// Non-blockingly drain finished worker events, discarding obsolete generations,
+    /// and return **at most 1** ready page so GPU uploads never hitch the event loop.
+    pub fn poll_one_ready(&mut self) -> Option<(PageKey, Arc<RgbaImage>, MipChain)> {
         while let Ok(event) = self.res_rx.try_recv() {
             match event {
                 WorkerEvent::Page(item) => {
                     self.in_flight.remove(&item.key);
                     match item.result {
-                        Ok(img) => {
-                            self.lru.put(item.key, Arc::clone(&img));
-                            ready.push((item.key, img));
+                        Ok((img, mips)) => {
+                            // Always keep finished renders in the LRU for reuse,
+                            // but only upload if they belong to the active generation.
+                            self.lru.put(item.key, (Arc::clone(&img), Arc::clone(&mips)));
+                            if item.generation == self.generation {
+                                self.ready_queue.push_back((item.key, img, mips));
+                            }
                         }
                         Err(err) => {
                             log::error!("failed to rasterize page {}: {err}", item.key.index);
@@ -288,7 +410,7 @@ impl PageCache {
                 }
             }
         }
-        ready
+        self.ready_queue.pop_front()
     }
 }
 
@@ -302,21 +424,118 @@ impl Drop for PageCache {
 }
 
 fn worker_loop(doc: &dyn Document, cmd_rx: &Receiver<WorkerCommand>, res_tx: &Sender<WorkerEvent>) {
-    while let Ok(cmd) = cmd_rx.recv() {
-        match cmd {
-            WorkerCommand::Render { key, .. } => {
-                let result = doc.render_page(key.index, key.width, key.height).map(Arc::new);
-                if res_tx.send(WorkerEvent::Page(RenderedPage { key, result })).is_err() {
-                    break;
+    let mut latest_gen: u64 = 0;
+    let mut pending_renders: Vec<(PageKey, Priority, u64)> = Vec::new();
+    let mut pending_texts: VecDeque<usize> = VecDeque::new();
+
+    loop {
+        // Block only when completely idle; otherwise drain immediately to coalesce latest wins.
+        if pending_renders.is_empty() && pending_texts.is_empty() {
+            match cmd_rx.recv() {
+                Ok(cmd) => {
+                    if !enqueue_worker_cmd(cmd, &mut latest_gen, &mut pending_renders, &mut pending_texts) {
+                        break;
+                    }
                 }
+                Err(_) => break,
             }
-            WorkerCommand::ExtractText { index } => {
-                let result = doc.extract_text_boxes(index);
-                if res_tx.send(WorkerEvent::TextBoxes { index, result }).is_err() {
-                    break;
-                }
-            }
-            WorkerCommand::Shutdown => break,
         }
+
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            if !enqueue_worker_cmd(cmd, &mut latest_gen, &mut pending_renders, &mut pending_texts) {
+                return;
+            }
+        }
+
+        // Drop all stale render requests from earlier generations before starting rasterization.
+        pending_renders.retain(|&(_, _, g)| g == latest_gen);
+
+        // Prioritize visible pages before prefetch, then text boxes.
+        if let Some(pos) = pending_renders
+            .iter()
+            .position(|&(_, p, _)| p == Priority::Visible)
+            .or_else(|| (!pending_renders.is_empty()).then_some(0))
+        {
+            let (key, _priority, generation) = pending_renders.remove(pos);
+            let result = doc.render_page(key.index, key.width, key.height).map(|img| {
+                let mips = Arc::new(build_mip_chain_box(&img));
+                (Arc::new(img), mips)
+            });
+            if res_tx
+                .send(WorkerEvent::Page(RenderedPage {
+                    key,
+                    generation,
+                    result,
+                }))
+                .is_err()
+            {
+                break;
+            }
+        } else if let Some(index) = pending_texts.pop_front() {
+            let result = doc.extract_text_boxes(index);
+            if res_tx
+                .send(WorkerEvent::TextBoxes { index, result })
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+}
+
+fn enqueue_worker_cmd(
+    cmd: WorkerCommand,
+    latest_gen: &mut u64,
+    pending_renders: &mut Vec<(PageKey, Priority, u64)>,
+    pending_texts: &mut VecDeque<usize>,
+) -> bool {
+    match cmd {
+        WorkerCommand::Render {
+            key,
+            priority,
+            generation,
+        } => {
+            if generation > *latest_gen {
+                *latest_gen = generation;
+                pending_renders.clear();
+            }
+            if generation == *latest_gen {
+                // Coalesce duplicate requests for the same page index inside this generation,
+                // keeping the latest size and highest priority.
+                if let Some(existing) = pending_renders.iter_mut().find(|(k, _, _)| k.index == key.index) {
+                    existing.0 = key;
+                    existing.1 = existing.1.max(priority);
+                } else {
+                    pending_renders.push((key, priority, generation));
+                }
+            }
+            true
+        }
+        WorkerCommand::ExtractText { index } => {
+            if !pending_texts.contains(&index) {
+                pending_texts.push_back(index);
+            }
+            true
+        }
+        WorkerCommand::Shutdown => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn box_mip_chain_reduces_dimensions_to_one() {
+        let img = RgbaImage::from_pixel(16, 12, image::Rgba([200, 100, 50, 255]));
+        let chain = build_mip_chain_box(&img);
+        assert_eq!(chain[0].width, 16);
+        assert_eq!(chain[0].height, 12);
+        assert_eq!(chain[1].width, 8);
+        assert_eq!(chain[1].height, 6);
+        let last = chain.last().unwrap();
+        assert_eq!(last.width, 1);
+        assert_eq!(last.height, 1);
+        assert_eq!(last.pixels, vec![200, 100, 50, 255]);
     }
 }

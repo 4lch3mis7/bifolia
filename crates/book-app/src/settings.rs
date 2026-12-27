@@ -162,15 +162,23 @@ impl Default for CameraState {
 }
 
 impl CameraState {
-    pub const MIN_ZOOM: f32 = 0.75;
-    pub const MAX_ZOOM: f32 = 3.2;
+    pub const MIN_ZOOM: f32 = 1.0;
+    pub const MAX_ZOOM: f32 = 3.5;
     pub const MIN_TILT_DEG: f32 = 0.0;
     pub const MAX_TILT_DEG: f32 = 55.0;
     pub const DEFAULT_TILT_DEG: f32 = 14.0;
     pub const FOV_DEG: f32 = 30.0;
 
     pub fn adjust_zoom(&mut self, factor: f32) {
-        self.target_zoom = (self.target_zoom * factor).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let base = if self.target_zoom.is_finite() {
+            self.target_zoom
+        } else {
+            Self::MIN_ZOOM
+        };
+        self.target_zoom = (base * factor).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
         self.clamp_pan();
     }
 
@@ -230,39 +238,51 @@ impl CameraState {
     /// Compute `(camera_pos, look_target)` for the telephoto `30°` FOV (~88% viewport height fill).
     pub fn view_vectors(&self) -> (Vec3, Vec3) {
         let base_target = Vec3::new(0.0, 0.05, 0.02);
+        let safe_zoom = if self.zoom.is_finite() {
+            self.zoom.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM)
+        } else {
+            Self::MIN_ZOOM
+        };
         // At 30° vertical FOV, distance 3.82 frames the ~1.73-tall hardcover spread at ~88% height.
-        let distance = 3.82 / self.zoom.max(0.5);
-        let tilt = self
-            .tilt_deg
-            .clamp(Self::MIN_TILT_DEG, Self::MAX_TILT_DEG)
-            .to_radians();
+        let distance = (3.82 / safe_zoom).max(0.5);
+        let tilt = if self.tilt_deg.is_finite() {
+            self.tilt_deg
+        } else {
+            Self::DEFAULT_TILT_DEG
+        }
+        .clamp(Self::MIN_TILT_DEG, Self::MAX_TILT_DEG)
+        .to_radians();
         // Keep a tiny z component at 0° so `look_at_rh` with `Vec3::Y` stays non-singular.
         let z_offset = (distance * tilt.sin()).max(0.02);
         let y_offset = distance * tilt.cos();
-        let pan_3d = Vec3::new(self.pan.x, 0.0, self.pan.y);
+        let pan_x = if self.pan.x.is_finite() { self.pan.x } else { 0.0 };
+        let pan_y = if self.pan.y.is_finite() { self.pan.y } else { 0.0 };
+        let pan_3d = Vec3::new(pan_x, 0.0, pan_y);
         (
             base_target + pan_3d + Vec3::new(0.0, y_offset, z_offset),
             base_target + pan_3d,
         )
     }
 
-    /// Quantized DPI multiplier for rasterizing visible pages when zoomed in.
-    pub fn dpi_bucket(&self) -> f32 {
-        let z = self.target_zoom;
-        if z < 1.25 {
-            1.0
-        } else if z < 1.75 {
-            1.5
-        } else if z < 2.4 {
-            2.0
+    /// Discrete DPI tier height (in pixels) for page rasterization based on zoom.
+    pub fn dpi_tier_height(&self) -> u32 {
+        let z = if self.target_zoom.is_finite() {
+            self.target_zoom.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM)
         } else {
-            2.75
+            Self::MIN_ZOOM
+        };
+        if z < 1.35 {
+            1600
+        } else if z < 2.2 {
+            2400
+        } else {
+            3400
         }
     }
 
     fn clamp_pan(&mut self) {
-        let max_pan_x = (self.target_zoom - 0.7).max(0.0) * 0.95;
-        let max_pan_z = (self.target_zoom - 0.7).max(0.0) * 0.72;
+        let max_pan_x = (self.target_zoom - 0.95).max(0.0) * 0.95;
+        let max_pan_z = (self.target_zoom - 0.95).max(0.0) * 0.72;
         self.target_pan.x = self.target_pan.x.clamp(-max_pan_x, max_pan_x);
         self.target_pan.y = self.target_pan.y.clamp(-max_pan_z, max_pan_z);
     }
@@ -303,8 +323,14 @@ mod tests {
         let mut cam = CameraState::default();
         cam.adjust_zoom(100.0);
         assert_eq!(cam.target_zoom, CameraState::MAX_ZOOM);
+        assert_eq!(cam.dpi_tier_height(), 3400);
         cam.adjust_zoom(0.001);
         assert_eq!(cam.target_zoom, CameraState::MIN_ZOOM);
+        assert_eq!(cam.dpi_tier_height(), 1600);
+        cam.adjust_zoom(f32::NAN);
+        assert_eq!(cam.target_zoom, CameraState::MIN_ZOOM);
+        cam.adjust_zoom(1.6);
+        assert_eq!(cam.dpi_tier_height(), 2400);
         cam.reset();
         assert!(cam.is_default());
     }
