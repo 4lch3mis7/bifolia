@@ -1,0 +1,25 @@
+[package]
+name = "book-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "book-app"
+path = "src/main.rs"
+
+[dependencies]
+book-core = { path = "../book-core" }
+anyhow.workspace = true
+log.workspace = true
+env_logger.workspace = true
+image.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui-winit.workspace = true
+pollster.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+rfd.workspace = true

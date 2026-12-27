@@ -1,0 +1,286 @@
+use std::fs::File;
+use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
+
+use image::RgbaImage;
+use pdfium_render::prelude::{PdfBookmark, PdfDocument as PdfiumDocument, PdfRenderConfig, Pdfium};
+use sha2::{Digest, Sha256};
+
+use crate::document::{Document, NormalizedRect, PageSize, TextBox, TocEntry};
+use crate::error::{CoreError, Result};
+
+/// Compute the lowercase hex SHA-256 fingerprint of a local file.
+pub fn compute_file_sha256(path: &Path) -> Result<String> {
+    let file = File::open(path)?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+/// Bind to PDFium dynamically using `PDFIUM_LIB_PATH` or standard system library paths.
+pub fn load_pdfium() -> Result<Pdfium> {
+    let mut tried = Vec::new();
+    let last_detail;
+
+    if let Ok(env_path) = std::env::var("PDFIUM_LIB_PATH")
+        && !env_path.trim().is_empty()
+    {
+        tried.push(format!("PDFIUM_LIB_PATH={env_path}"));
+        let p = Path::new(&env_path);
+        let bindings = if p.is_file() {
+            Pdfium::bind_to_library(p)
+        } else {
+            Pdfium::bind_to_library(Pdfium::pdfium_platform_library_name_at_path(p))
+        };
+        match bindings {
+            Ok(b) => {
+                log::info!("loaded PDFium from PDFIUM_LIB_PATH={env_path}");
+                return Ok(Pdfium::new(b));
+            }
+            Err(err) => {
+                log::warn!("failed to load PDFIUM_LIB_PATH={env_path}: {err}");
+            }
+        }
+    }
+
+    tried.push("system library path".to_string());
+    match Pdfium::bind_to_system_library() {
+        Ok(b) => {
+            log::info!("loaded PDFium from system library path");
+            return Ok(Pdfium::new(b));
+        }
+        Err(err) => last_detail = err.to_string(),
+    }
+
+    Err(CoreError::PdfiumNotFound {
+        tried,
+        detail: last_detail,
+    })
+}
+
+/// PDF-backed implementation of [`Document`] borrowing an initialized [`Pdfium`] instance.
+///
+/// Constructing this directly inside the background worker thread avoids any `unsafe`
+/// self-referential lifetimes while keeping rasterization strictly off the render thread.
+pub struct PdfDocument<'a> {
+    doc: PdfiumDocument<'a>,
+    #[allow(dead_code)]
+    path: PathBuf,
+    sha256: String,
+    title: Option<String>,
+    toc: Vec<TocEntry>,
+}
+
+impl<'a> PdfDocument<'a> {
+    pub fn open(pdfium: &'a Pdfium, path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let sha256 = compute_file_sha256(&path)?;
+        let doc = pdfium
+            .load_pdf_from_file(&path, None)
+            .map_err(|err| CoreError::OpenDocument {
+                path: path.clone(),
+                detail: err.to_string(),
+            })?;
+
+        let title = doc
+            .metadata()
+            .get(pdfium_render::prelude::PdfDocumentMetadataTagType::Title)
+            .map(|tag| tag.value().to_string())
+            .filter(|s| !s.trim().is_empty());
+
+        let toc = extract_toc(&doc);
+
+        Ok(Self {
+            doc,
+            path,
+            sha256,
+            title,
+            toc,
+        })
+    }
+}
+
+impl Document for PdfDocument<'_> {
+    fn page_count(&self) -> usize {
+        self.doc.pages().len().max(0) as usize
+    }
+
+    fn page_size(&self, index: usize) -> Result<PageSize> {
+        let count = self.page_count();
+        let page_idx = i32::try_from(index).map_err(|_| CoreError::PageOutOfRange {
+            index,
+            page_count: count,
+        })?;
+        let page = self
+            .doc
+            .pages()
+            .get(page_idx)
+            .map_err(|_| CoreError::PageOutOfRange {
+                index,
+                page_count: count,
+            })?;
+        Ok(PageSize {
+            width: page.width().value,
+            height: page.height().value,
+        })
+    }
+
+    fn render_page(&self, index: usize, width: u32, height: u32) -> Result<RgbaImage> {
+        let count = self.page_count();
+        let page_idx = i32::try_from(index).map_err(|_| CoreError::PageOutOfRange {
+            index,
+            page_count: count,
+        })?;
+        let page = self
+            .doc
+            .pages()
+            .get(page_idx)
+            .map_err(|_| CoreError::PageOutOfRange {
+                index,
+                page_count: count,
+            })?;
+
+        let target_w = width.max(1) as i32;
+        let target_h = height.max(1) as i32;
+        let config = PdfRenderConfig::new()
+            .set_target_width(target_w)
+            .set_maximum_height(target_h)
+            .render_form_data(true)
+            .render_annotations(true);
+
+        let bitmap = page
+            .render_with_config(&config)
+            .map_err(|err| CoreError::RenderPage {
+                index,
+                detail: err.to_string(),
+            })?;
+
+        let image = bitmap.as_image().map_err(|err| CoreError::RenderPage {
+            index,
+            detail: err.to_string(),
+        })?;
+        Ok(image.into_rgba8())
+    }
+
+    fn extract_text_boxes(&self, index: usize) -> Result<Vec<TextBox>> {
+        let count = self.page_count();
+        let page_idx = i32::try_from(index).map_err(|_| CoreError::PageOutOfRange {
+            index,
+            page_count: count,
+        })?;
+        let page = self
+            .doc
+            .pages()
+            .get(page_idx)
+            .map_err(|_| CoreError::PageOutOfRange {
+                index,
+                page_count: count,
+            })?;
+
+        let page_w = page.width().value.max(1.0);
+        let page_h = page.height().value.max(1.0);
+        let text = page.text().map_err(|err| CoreError::ExtractText {
+            index,
+            detail: err.to_string(),
+        })?;
+
+        let mut boxes = Vec::new();
+        for segment in text.segments().iter() {
+            let content = segment.text();
+            if content.trim().is_empty() {
+                continue;
+            }
+            let bounds = segment.bounds();
+            // PDFium page origin is bottom-left; normalize to top-left [0, 1].
+            let x0 = (bounds.left().value / page_w).clamp(0.0, 1.0);
+            let x1 = (bounds.right().value / page_w).clamp(0.0, 1.0);
+            let y0 = (1.0 - bounds.top().value / page_h).clamp(0.0, 1.0);
+            let y1 = (1.0 - bounds.bottom().value / page_h).clamp(0.0, 1.0);
+            boxes.push(TextBox {
+                text: content,
+                rect: NormalizedRect { x0, y0, x1, y1 },
+            });
+        }
+        Ok(boxes)
+    }
+
+    fn toc(&self) -> Vec<TocEntry> {
+        self.toc.clone()
+    }
+
+    fn sha256_hex(&self) -> &str {
+        &self.sha256
+    }
+
+    fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+}
+
+fn extract_toc(doc: &PdfiumDocument<'_>) -> Vec<TocEntry> {
+    let mut entries = Vec::new();
+    let mut current = doc.bookmarks().root();
+    while let Some(bookmark) = current {
+        entries.push(bookmark_to_toc(&bookmark));
+        current = bookmark.next_sibling();
+    }
+    entries
+}
+
+fn bookmark_to_toc(bookmark: &PdfBookmark<'_>) -> TocEntry {
+    let title = bookmark.title().unwrap_or_default();
+    let page_index = bookmark
+        .destination()
+        .and_then(|dest| dest.page_index().ok())
+        .map(|i| i.max(0) as usize)
+        .unwrap_or(0);
+
+    let mut children = Vec::new();
+    let mut child = bookmark.first_child();
+    while let Some(c) = child {
+        children.push(bookmark_to_toc(&c));
+        child = c.next_sibling();
+    }
+
+    TocEntry {
+        title,
+        page_index,
+        children,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn sha256_matches_known_vector() {
+        let mut path = std::env::temp_dir();
+        path.push(format!("book_core_sha256_test_{}.tmp", std::process::id()));
+        {
+            let mut file = File::create(&path).unwrap();
+            file.write_all(b"abc").unwrap();
+        }
+        let hex = compute_file_sha256(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            hex,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+}

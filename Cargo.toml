@@ -1,0 +1,34 @@
+[workspace]
+resolver = "2"
+members = ["crates/book-core", "crates/book-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Core error handling & logging
+thiserror = "2"
+anyhow = "1"
+log = "0.4"
+env_logger = "0.11"
+
+# PDF & image handling (book-core)
+pdfium-render = "0.9"
+image = { version = "0.25", default-features = false }
+crossbeam-channel = "0.5"
+lru = "0.16"
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+
+# GPU, windowing & UI (book-app) — aligned with egui 0.38
+wgpu = "30"
+winit = "0.30"
+egui = "0.38"
+egui-wgpu = { version = "0.38", features = ["winit"] }
+egui-winit = "0.38"
+pollster = "0.4"
+glam = "0.30"
+bytemuck = { version = "1", features = ["derive"] }
+rfd = "0.15"
