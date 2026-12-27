@@ -37,13 +37,14 @@ impl LampPreset {
         }
     }
 
-    /// `(light_color, ambient_color)` linear RGB triples.
+    /// `(light_color, ambient_color)` HDR linear RGB triples calibrated for PBR + ACES.
     pub fn colors(self) -> ([f32; 3], [f32; 3]) {
         match self {
-            Self::WarmDesk => ([1.00, 0.91, 0.78], [0.30, 0.25, 0.20]),
-            Self::Daylight => ([1.00, 0.99, 0.97], [0.36, 0.38, 0.41]),
-            Self::CoolStudy => ([0.84, 0.92, 1.00], [0.22, 0.27, 0.34]),
-            Self::CandleNight => ([0.98, 0.76, 0.50], [0.16, 0.12, 0.09]),
+            // ~3200K warm tungsten key + soft cool-blue skylight fill
+            Self::WarmDesk => ([2.75, 2.28, 1.72], [0.38, 0.45, 0.58]),
+            Self::Daylight => ([2.65, 2.62, 2.55], [0.48, 0.54, 0.62]),
+            Self::CoolStudy => ([2.20, 2.46, 2.85], [0.34, 0.42, 0.56]),
+            Self::CandleNight => ([2.55, 1.78, 1.05], [0.22, 0.25, 0.34]),
         }
     }
 }

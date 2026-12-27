@@ -1,5 +1,5 @@
 use book_core::{AnnotationKind, AnnotationRecord, Bookmark, TocEntry};
-use egui::{Align2, Color32, Context, CornerRadius, FontId, Panel, RichText, Ui, Vec2};
+use egui::{Align2, Color32, Context, CornerRadius, FontId, RichText, Stroke, Ui, Vec2};
 
 use crate::settings::{CameraState, LampPreset, PaperTone, ReadingSettings};
 
@@ -101,17 +101,41 @@ impl HudState {
     }
 }
 
-/// Apply a subtle dark walnut theme to `egui` so it complements the 3D desk scene.
+/// Apply a minimal warm-dark translucent theme (`rgba(20, 18, 16, 0.78)` + subtle warm border).
 pub fn configure_theme(ctx: &Context) {
     let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = Color32::from_rgba_unmultiplied(24, 18, 14, 224);
-    visuals.window_fill = Color32::from_rgba_unmultiplied(28, 21, 16, 238);
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(48, 36, 28);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(76, 56, 42);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(122, 86, 56);
-    visuals.selection.bg_fill = Color32::from_rgb(138, 96, 56);
-    visuals.window_corner_radius = CornerRadius::same(8);
+    visuals.panel_fill = Color32::from_rgba_unmultiplied(20, 18, 16, 200);
+    visuals.window_fill = Color32::from_rgba_unmultiplied(20, 18, 16, 212);
+    visuals.window_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(212, 186, 148, 42));
+    visuals.widgets.noninteractive.bg_stroke =
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(212, 186, 148, 30));
+    visuals.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(42, 36, 31, 180);
+    visuals.widgets.inactive.bg_stroke =
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(212, 186, 148, 22));
+    visuals.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(74, 58, 44, 215);
+    visuals.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(128, 92, 58, 235);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(142, 98, 54, 220);
+    visuals.window_corner_radius = CornerRadius::same(12);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
+    visuals.widgets.active.corner_radius = CornerRadius::same(8);
     ctx.set_visuals(visuals);
+}
+
+fn floating_pill_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(20, 18, 16, 199))
+        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(215, 190, 152, 44)))
+        .corner_radius(CornerRadius::same(16))
+        .inner_margin(egui::Margin::symmetric(12, 6))
+}
+
+fn floating_drawer_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(20, 18, 16, 218))
+        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(215, 190, 152, 42)))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(egui::Margin::same(12))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -154,71 +178,91 @@ pub fn build_hud(
 
     if !hud.visible {
         egui::Area::new(egui::Id::unique("hud_hidden_hint"))
-            .anchor(Align2::RIGHT_TOP, Vec2::new(-12.0, 12.0))
+            .anchor(Align2::RIGHT_TOP, Vec2::new(-14.0, 12.0))
             .show(ctx, |ui| {
-                if ui
-                    .small_button(
-                        RichText::new("H · HUD")
-                            .color(Color32::from_rgba_unmultiplied(235, 225, 205, 170)),
-                    )
-                    .clicked()
-                {
-                    actions.push(HudAction::ToggleHud);
-                }
+                floating_pill_frame().show(ui, |ui| {
+                    if ui
+                        .small_button(
+                            RichText::new("H · HUD")
+                                .color(Color32::from_rgba_unmultiplied(235, 225, 205, 190)),
+                        )
+                        .clicked()
+                    {
+                        actions.push(HudAction::ToggleHud);
+                    }
+                });
             });
         return actions;
     }
 
-    Panel::top("hud_toolbar")
-        .exact_size(36.0)
-        .show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                if ui.button("Open").on_hover_text("Open PDF (O)").clicked() {
-                    actions.push(HudAction::OpenPdf);
-                }
-                ui.separator();
-
-                // Interaction tool selector: Read / Highlight / Pen
-                if ui
-                    .selectable_label(hud.tool_mode == ToolMode::Read, "Read")
-                    .on_hover_text("Drag edges to turn pages")
-                    .clicked()
-                {
-                    hud.tool_mode = ToolMode::Read;
-                }
-                if ui
-                    .selectable_label(hud.tool_mode == ToolMode::Highlight, "Highlight")
-                    .on_hover_text("Click a PDF text box to highlight it")
-                    .clicked()
-                {
-                    hud.tool_mode = ToolMode::Highlight;
-                }
-                if ui
-                    .selectable_label(hud.tool_mode == ToolMode::Pen, "Pen")
-                    .on_hover_text("Draw freehand strokes directly on pages")
-                    .clicked()
-                {
-                    hud.tool_mode = ToolMode::Pen;
-                }
-                ui.separator();
-
-                ui.label(
-                    RichText::new(doc_title)
-                        .font(FontId::proportional(13.0))
-                        .color(Color32::from_rgb(240, 228, 208))
-                        .strong(),
-                );
-                ui.label(RichText::new(format!("· {page_label}")).weak());
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Hide").on_hover_text("Toggle HUD (H)").clicked() {
-                        actions.push(HudAction::ToggleHud);
+    // Minimal floating translucent pill bar tucked unobtrusively at the top edge.
+    egui::Area::new(egui::Id::unique("hud_floating_pill"))
+        .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 10.0))
+        .show(ctx, |ui| {
+            floating_pill_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if ui.button("Open").on_hover_text("Open PDF (O)").clicked() {
+                        actions.push(HudAction::OpenPdf);
                     }
                     ui.separator();
 
-                    let settings_active = hud.active_panel == Some(HudPanel::Settings);
-                    if ui.selectable_label(settings_active, "Settings").clicked() {
-                        hud.toggle_panel(HudPanel::Settings);
+                    if ui
+                        .selectable_label(hud.tool_mode == ToolMode::Read, "Read")
+                        .on_hover_text("Drag edges to turn pages")
+                        .clicked()
+                    {
+                        hud.tool_mode = ToolMode::Read;
+                    }
+                    if ui
+                        .selectable_label(hud.tool_mode == ToolMode::Highlight, "Highlight")
+                        .on_hover_text("Click a PDF text box to highlight it")
+                        .clicked()
+                    {
+                        hud.tool_mode = ToolMode::Highlight;
+                    }
+                    if ui
+                        .selectable_label(hud.tool_mode == ToolMode::Pen, "Pen")
+                        .on_hover_text("Draw freehand strokes directly on pages")
+                        .clicked()
+                    {
+                        hud.tool_mode = ToolMode::Pen;
+                    }
+                    ui.separator();
+
+                    ui.label(
+                        RichText::new(doc_title)
+                            .font(FontId::proportional(13.0))
+                            .color(Color32::from_rgb(242, 231, 212))
+                            .strong(),
+                    );
+                    ui.label(RichText::new(format!("· {page_label}")).weak());
+                    ui.separator();
+
+                    if ui
+                        .button(format!("{:.0}%", camera.target_zoom * 100.0))
+                        .on_hover_text("Reset zoom, pan & tilt (0)")
+                        .clicked()
+                    {
+                        actions.push(HudAction::ResetZoom);
+                    }
+
+                    let pin_text = match pinned_page {
+                        Some(p) => format!("Pin p.{}", p + 1),
+                        None => "Pin (F)".to_string(),
+                    };
+                    if ui
+                        .selectable_label(pinned_page.is_some(), pin_text)
+                        .on_hover_text("Press F to pin current page, hold Q to peek")
+                        .clicked()
+                    {
+                        actions.push(HudAction::TogglePin);
+                    }
+                    ui.separator();
+
+                    let toc_active = hud.active_panel == Some(HudPanel::Toc);
+                    if ui.selectable_label(toc_active, "TOC").clicked() {
+                        hud.toggle_panel(HudPanel::Toc);
                     }
                     let bm_active = hud.active_panel == Some(HudPanel::Bookmarks);
                     if ui
@@ -230,54 +274,41 @@ pub fn build_hud(
                     {
                         hud.toggle_panel(HudPanel::Bookmarks);
                     }
-                    let toc_active = hud.active_panel == Some(HudPanel::Toc);
-                    if ui.selectable_label(toc_active, "TOC").clicked() {
-                        hud.toggle_panel(HudPanel::Toc);
-                    }
-                    ui.separator();
-
-                    let pin_text = match pinned_page {
-                        Some(p) => format!("Pin: p.{}", p + 1),
-                        None => "Pin (F)".to_string(),
-                    };
-                    if ui
-                        .selectable_label(pinned_page.is_some(), pin_text)
-                        .on_hover_text("Press F to pin current page, hold Q to peek")
-                        .clicked()
-                    {
-                        actions.push(HudAction::TogglePin);
+                    let settings_active = hud.active_panel == Some(HudPanel::Settings);
+                    if ui.selectable_label(settings_active, "Desk").clicked() {
+                        hud.toggle_panel(HudPanel::Settings);
                     }
 
-                    if ui
-                        .button(format!("{:.0}%", camera.target_zoom * 100.0))
-                        .on_hover_text("Reset zoom & pan (0)")
-                        .clicked()
-                    {
-                        actions.push(HudAction::ResetZoom);
+                    if ui.button("Hide").on_hover_text("Toggle HUD (H)").clicked() {
+                        actions.push(HudAction::ToggleHud);
                     }
                 });
             });
         });
 
     if let Some(panel) = hud.active_panel {
-        Panel::right("hud_sidebar")
-            .resizable(true)
-            .default_size(285.0)
-            .min_size(220.0)
-            .max_size(420.0)
-            .show(ui, |ui| match panel {
-                HudPanel::Toc => draw_toc_panel(ui, toc, &mut actions),
-                HudPanel::Bookmarks => {
-                    draw_notes_panel(
-                        ui,
-                        hud,
-                        current_page,
-                        bookmarks,
-                        annotations,
-                        &mut actions,
-                    );
-                }
-                HudPanel::Settings => draw_settings_panel(ui, settings, camera),
+        let max_drawer_h = (ctx.content_rect().height() - 78.0).max(240.0);
+        egui::Area::new(egui::Id::unique("hud_floating_drawer"))
+            .anchor(Align2::RIGHT_TOP, Vec2::new(-14.0, 56.0))
+            .show(ctx, |ui| {
+                floating_drawer_frame().show(ui, |ui| {
+                    ui.set_width(280.0);
+                    ui.set_max_height(max_drawer_h);
+                    match panel {
+                        HudPanel::Toc => draw_toc_panel(ui, toc, &mut actions),
+                        HudPanel::Bookmarks => {
+                            draw_notes_panel(
+                                ui,
+                                hud,
+                                current_page,
+                                bookmarks,
+                                annotations,
+                                &mut actions,
+                            );
+                        }
+                        HudPanel::Settings => draw_settings_panel(ui, settings, camera),
+                    }
+                });
             });
     }
 

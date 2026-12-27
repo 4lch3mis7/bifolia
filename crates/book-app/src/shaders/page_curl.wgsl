@@ -1,21 +1,20 @@
-// 3D page-curl shader with physical resting arch, finite-difference normals,
-// dual-face texture sampling, and analytical spine-gutter ambient occlusion.
+// Cook-Torrance PBR 3D page-curl shader with physical resting arch, finite-difference normals,
+// procedural paper-fiber micro-grain, analytical gutter AO, and 3x3 PCF soft shadows.
 
 struct SceneUniform {
     view_proj: mat4x4<f32>,
+    light_view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
     light_dir: vec4<f32>,
     light_color: vec4<f32>,
     ambient_color: vec4<f32>,
+    lamp_pos: vec4<f32>,
 };
 
 struct PageUniform {
     // x: page_width, y: page_height, z: base_y_right, w: base_y_left
     dims: vec4<f32>,
-    // x: curl_t in [0.0, 1.0] (0 = flat right, 1 = flat left)
-    // y: curl_strength (0 = resting curved page, 1 = full turning curl)
-    // z: drag_bias in [-1.0, 1.0] (shifts twist between top and bottom corners)
-    // w: spine_arch_height
+    // x: curl_t in [0.0, 1.0], y: curl_strength, z: drag_bias, w: spine_arch_height
     curl: vec4<f32>,
     // rgb: paper tint multiplier, w: gutter shadow strength
     paper_tint: vec4<f32>,
@@ -23,6 +22,10 @@ struct PageUniform {
 
 @group(0) @binding(0)
 var<uniform> scene: SceneUniform;
+@group(0) @binding(1)
+var shadow_map: texture_depth_2d;
+@group(0) @binding(2)
+var shadow_sampler: sampler_comparison;
 
 @group(1) @binding(0)
 var<uniform> page: PageUniform;
@@ -46,10 +49,6 @@ struct VertexOutput {
 
 const PI: f32 = 3.14159265;
 
-// Realistic open-book resting page curve:
-// - Dips into the center spine crevice near u = 0
-// - Rises smoothly across the inner third (peak around u ~ 0.30)
-// - Settles cleanly to 0 at the outer page edge (u = 1) onto the page stack
 fn resting_arch(u: f32, arch_h: f32) -> f32 {
     let s = clamp(u, 0.0, 1.0);
     let crest = pow(max(s, 0.0001), 0.58) * pow(max(1.0 - s, 0.0), 1.35) * 3.1;
@@ -68,32 +67,20 @@ fn curl_position(u: f32, v: f32) -> vec3<f32> {
     let drag_bias = page.curl.z;
     let arch_h = page.curl.w;
 
-    // Interpolate spine seating height smoothly as the page turns from right stack to left stack.
     let base_y = mix(y_right, y_left, t);
-
-    // Base hinge angle: 0 on right (+X), PI on left (-X).
     let base_theta = t * PI;
-
-    // Conical corner twist: when flipping, the dragged corner leads smoothly.
     let v_centered = v - 0.5;
     let lift = sin(base_theta) * curl_strength;
     let corner_twist = drag_bias * v_centered * u * lift * 0.44;
-
-    // Smooth cylindrical curl wave along u so the middle of the page arches naturally.
     let bend = u * u * lift * 0.65;
     let theta = clamp(base_theta - bend + corner_twist, 0.0, PI);
 
     let radius = u * page_w;
     let x = cos(theta) * radius;
     var y = base_y + sin(theta) * radius;
-
-    // Apply exact resting curve at t=0 and t=1 so turning pages match resting stacks with zero pop.
     y += resting_arch(u, arch_h) * (1.0 - lift * 0.72);
-
-    // Extra billowing lift on the active turning sheet so it clears the resting stacks cleanly.
     y += lift * (0.012 + 0.042 * u * (1.0 - u));
 
-    // Tiny longitudinal curl ripple along z proportional to lift.
     let z_base = (v - 0.5) * page_h;
     let z_pull = -drag_bias * lift * u * 0.03 * (0.5 - abs(v_centered));
     let z = z_base + z_pull;
@@ -130,40 +117,123 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     return out;
 }
 
+fn hash21(p: vec2<f32>) -> f32 {
+    let q = fract(p * vec2<f32>(127.1, 311.7));
+    let r = q + dot(q, q + 34.23);
+    return fract(r.x * r.y);
+}
+
+fn value_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    return mix(
+        mix(hash21(i), hash21(i + vec2<f32>(1.0, 0.0)), u.x),
+        mix(hash21(i + vec2<f32>(0.0, 1.0)), hash21(i + vec2<f32>(1.0, 1.0)), u.x),
+        u.y,
+    );
+}
+
+fn distribution_ggx(ndh: f32, roughness: f32) -> f32 {
+    let a = roughness * roughness;
+    let a2 = a * a;
+    let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+    return a2 / max(PI * denom * denom, 0.0001);
+}
+
+fn geometry_schlick_ggx(ndv: f32, roughness: f32) -> f32 {
+    let r = roughness + 1.0;
+    let k = (r * r) / 8.0;
+    return ndv / max(ndv * (1.0 - k) + k, 0.0001);
+}
+
+fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
+    return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
+fn sample_shadow_pcf(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
+    let bias = max(0.0022 * (1.0 - max(dot(n, l), 0.0)), 0.00065);
+    let biased_pos = world_pos + n * bias;
+    let light_clip = scene.light_view_proj * vec4<f32>(biased_pos, 1.0);
+    let proj = light_clip.xyz / light_clip.w;
+    let uv = vec2<f32>(proj.x * 0.5 + 0.5, 0.5 - proj.y * 0.5);
+    let depth = proj.z;
+
+    let in_bounds = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0 && depth <= 1.0;
+    let texel = 1.0 / 2048.0;
+    var sum = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let offset = vec2<f32>(f32(x), f32(y)) * texel * 1.45;
+            sum += textureSampleCompare(shadow_map, shadow_sampler, clamp(uv + offset, vec2<f32>(0.0), vec2<f32>(1.0)), depth);
+        }
+    }
+    return select(1.0, sum / 9.0, in_bounds);
+}
+
 @fragment
 fn fs_main(
     in: VertexOutput,
     @builtin(front_facing) is_front: bool,
 ) -> @location(0) vec4<f32> {
-    var albedo: vec3<f32>;
-    var n = normalize(in.normal);
+    let front_sample = textureSample(front_tex, page_sampler, in.uv).rgb;
+    let back_uv = vec2<f32>(1.0 - in.uv.x, in.uv.y);
+    let back_sample = textureSample(back_tex, page_sampler, back_uv).rgb;
 
-    if is_front {
-        albedo = textureSample(front_tex, page_sampler, in.uv).rgb;
-    } else {
-        let back_uv = vec2<f32>(1.0 - in.uv.x, in.uv.y);
-        albedo = textureSample(back_tex, page_sampler, back_uv).rgb;
-        n = -n;
-    }
+    var albedo = select(back_sample, front_sample, is_front);
+    let geom_n = normalize(in.normal);
+    var n = select(-geom_n, geom_n, is_front);
 
-    albedo *= page.paper_tint.rgb;
+    // Subtle paper-fiber micro-grain (albedo + micro-normal perturbation) for matte tactile feel.
+    let fiber_coord = in.uv * vec2<f32>(420.0, 560.0);
+    let f0_n = value_noise(fiber_coord);
+    let fx_n = value_noise(fiber_coord + vec2<f32>(1.0, 0.0));
+    let fy_n = value_noise(fiber_coord + vec2<f32>(0.0, 1.0));
+    let micro_grain = (f0_n - 0.5) * 0.032;
+    n = normalize(n + vec3<f32>((f0_n - fx_n) * 0.045, 0.0, (f0_n - fy_n) * 0.045));
 
-    // Two-scale analytical spine-gutter ambient occlusion:
-    // tight deep crevice shadow + broader curvature occlusion in the inner third.
-    let crease = mix(0.45, 1.0, smoothstep(0.0, 0.045, in.uv.x));
-    let broad_gutter = mix(1.0 - page.paper_tint.w, 1.0, smoothstep(0.0, 0.22, in.uv.x));
+    // Faint warm border darkening so outer edges feel like physical paper stock.
+    let edge_u = smoothstep(1.0, 0.96, in.uv.x);
+    let edge_v = smoothstep(0.0, 0.025, in.uv.y) * smoothstep(1.0, 0.975, in.uv.y);
+    let edge_shade = mix(0.93, 1.0, edge_u * edge_v);
+
+    albedo = albedo * page.paper_tint.rgb * (1.0 + micro_grain) * edge_shade;
+
+    // Two-scale analytical spine-gutter ambient occlusion.
+    let crease = mix(0.42, 1.0, smoothstep(0.0, 0.045, in.uv.x));
+    let broad_gutter = mix(1.0 - page.paper_tint.w, 1.0, smoothstep(0.0, 0.24, in.uv.x));
     let gutter_ao = crease * broad_gutter;
     let lift_factor = sin(clamp(page.curl.x, 0.0, 1.0) * PI) * page.curl.y;
-    let ao = mix(gutter_ao, 1.0, lift_factor * 0.65);
+    let ao = mix(gutter_ao, 1.0, lift_factor * 0.68);
 
     let l = normalize(scene.light_dir.xyz);
     let v = normalize(scene.camera_pos.xyz - in.world_pos);
     let h = normalize(l + v);
 
-    let ndl = max(dot(n, l), 0.0);
-    let ambient = scene.ambient_color.rgb * albedo * ao;
-    let diffuse = scene.light_color.rgb * albedo * ndl * ao * 0.90;
-    let spec = scene.light_color.rgb * pow(max(dot(n, h), 0.0), 36.0) * 0.04 * (0.3 + lift_factor * 0.7);
+    let pcf_shadow = sample_shadow_pcf(in.world_pos, n, l);
+    // Keep resting shadows softer so text beneath a curling page stays natural, not ink-black.
+    let shadow = mix(0.28, 1.0, pcf_shadow);
 
-    return vec4<f32>(ambient + diffuse + spec, 1.0);
+    let roughness = 0.88;
+    let ndl = max(dot(n, l), 0.0);
+    let ndv = max(dot(n, v), 0.001);
+    let ndh = max(dot(n, h), 0.0);
+    let hdv = max(dot(h, v), 0.0);
+
+    let d = distribution_ggx(ndh, roughness);
+    let g = geometry_schlick_ggx(ndl, roughness) * geometry_schlick_ggx(ndv, roughness);
+    let f = fresnel_schlick(hdv, vec3<f32>(0.03));
+    let spec = (d * g * f) / max(4.0 * ndv * ndl, 0.001);
+    let kd = vec3<f32>(1.0) - f;
+    let diffuse = kd * albedo / PI;
+
+    let direct = (diffuse + spec) * scene.light_color.rgb * ndl * shadow * ao;
+
+    // Cool hemisphere ambient fill + subtle warm bounce.
+    let hemi = n.y * 0.5 + 0.5;
+    let sky_cool = scene.ambient_color.rgb * vec3<f32>(0.88, 0.98, 1.18);
+    let ground_warm = scene.ambient_color.rgb * vec3<f32>(1.10, 0.92, 0.80);
+    let ambient = mix(ground_warm, sky_cool, hemi) * albedo * ao;
+
+    return vec4<f32>(ambient + direct, 1.0);
 }

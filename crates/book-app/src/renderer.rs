@@ -21,10 +21,12 @@ pub enum RenderOutcome {
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 struct SceneUniform {
     view_proj: [[f32; 4]; 4],
+    light_view_proj: [[f32; 4]; 4],
     camera_pos: [f32; 4],
     light_dir: [f32; 4],
     light_color: [f32; 4],
     ambient_color: [f32; 4],
+    lamp_pos: [f32; 4],
 }
 
 #[repr(C)]
@@ -84,6 +86,10 @@ pub struct BookRenderer {
 
     scene_uniform_buffer: wgpu::Buffer,
     scene_bind_group: wgpu::BindGroup,
+    shadow_scene_bind_group: wgpu::BindGroup,
+    shadow_view: wgpu::TextureView,
+    shadow_solid_pipeline: wgpu::RenderPipeline,
+    shadow_page_pipeline: wgpu::RenderPipeline,
 
     solid_pipeline: wgpu::RenderPipeline,
     solid_vertex_buffer: wgpu::Buffer,
@@ -118,6 +124,7 @@ pub struct BookRenderer {
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const MSAA_SAMPLES: u32 = 4;
+const SHADOW_MAP_SIZE: u32 = 2048;
 const PAGE_HEIGHT: f32 = 1.62;
 const COVER_HEIGHT: f32 = 0.030;
 const GRID_SUBDIVISIONS: u32 = 48;
@@ -195,12 +202,38 @@ impl BookRenderer {
         let hdr_msaa_view = create_hdr_view(&device, config.width, config.height, MSAA_SAMPLES);
         let hdr_resolve_view = create_hdr_view(&device, config.width, config.height, 1);
 
-        // Shared scene uniform bind group (@group(0)).
-        let scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("scene_bgl"),
+        let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shadow_map"),
+            size: wgpu::Extent3d {
+                width: SHADOW_MAP_SIZE,
+                height: SHADOW_MAP_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_view = shadow_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("shadow_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+
+        // Shadow-pass @group(0) contains only `SceneUniform` (shadow map is the depth attachment).
+        let shadow_scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shadow_scene_bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                visibility: wgpu::ShaderStages::VERTEX,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: false,
@@ -210,25 +243,78 @@ impl BookRenderer {
             }],
         });
 
+        // Main-pass @group(0) includes `SceneUniform`, `shadow_map`, and `shadow_sampler`.
+        let scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("scene_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Depth,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+            ],
+        });
+
         let initial_scene = SceneUniform {
             view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            light_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
             camera_pos: [0.0, 2.95, 1.75, 1.0],
             light_dir: [0.45, 0.85, 0.35, 0.0],
-            light_color: [1.0, 0.94, 0.84, 1.0],
-            ambient_color: [0.28, 0.25, 0.22, 1.0],
+            light_color: [2.75, 2.28, 1.72, 1.0],
+            ambient_color: [0.38, 0.45, 0.58, 1.0],
+            lamp_pos: [1.6, 3.0, 1.2, 1.0],
         };
         let scene_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("scene_uniform_buffer"),
             contents: bytemuck::bytes_of(&initial_scene),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let scene_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("scene_bind_group"),
-            layout: &scene_bgl,
+        let shadow_scene_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shadow_scene_bind_group"),
+            layout: &shadow_scene_bgl,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: scene_uniform_buffer.as_entire_binding(),
             }],
+        });
+        let scene_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scene_bind_group"),
+            layout: &scene_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: scene_uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
+            ],
         });
 
         // Solid pipeline (desk, hardcover, page stacks).
@@ -405,6 +491,89 @@ impl BookRenderer {
         });
         let page_grid_index_count = grid_idxs.len() as u32;
 
+        // Shadow pipelines (depth-only from lamp viewpoint).
+        let shadow_solid_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shadow_solid shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/shadow_solid.wgsl").into()),
+        });
+        let shadow_solid_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shadow_solid layout"),
+            bind_group_layouts: &[Some(&shadow_scene_bgl)],
+            immediate_size: 0,
+        });
+        let shadow_solid_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shadow_solid pipeline"),
+            layout: Some(&shadow_solid_layout),
+            vertex: wgpu::VertexState {
+                module: &shadow_solid_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(SolidVertex::LAYOUT)],
+                compilation_options: Default::default(),
+            },
+            fragment: None,
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 1.5,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let shadow_page_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shadow_page shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/shadow_page.wgsl").into()),
+        });
+        let shadow_page_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shadow_page layout"),
+            bind_group_layouts: &[Some(&shadow_scene_bgl), Some(&page_bgl)],
+            immediate_size: 0,
+        });
+        let shadow_page_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("shadow_page pipeline"),
+            layout: Some(&shadow_page_layout),
+            vertex: wgpu::VertexState {
+                module: &shadow_page_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(PageGridVertex::LAYOUT)],
+                compilation_options: Default::default(),
+            },
+            fragment: None,
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 1.5,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let page_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("page sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -494,8 +663,8 @@ impl BookRenderer {
         });
         let post_uniform = PostUniform {
             params: [
-                1.08,
-                0.28,
+                1.06,
+                0.24,
                 if config.format.is_srgb() { 0.0 } else { 1.0 },
                 0.0,
             ],
@@ -543,6 +712,10 @@ impl BookRenderer {
             hdr_resolve_view,
             scene_uniform_buffer,
             scene_bind_group,
+            shadow_scene_bind_group,
+            shadow_view,
+            shadow_solid_pipeline,
+            shadow_page_pipeline,
             solid_pipeline,
             solid_vertex_buffer,
             solid_index_buffer,
@@ -755,13 +928,19 @@ impl BookRenderer {
         self.last_page_dims = (page_w, PAGE_HEIGHT, y_left, y_right);
 
         let light_dir = frame.settings.light_dir();
+        let lamp_pos = light_dir * 4.5;
+        let light_view = Mat4::look_at_rh(lamp_pos, Vec3::new(0.0, 0.08, 0.0), Vec3::Y);
+        let light_proj = Mat4::orthographic_rh(-2.65, 2.65, -2.05, 2.05, 0.4, 10.5);
+        let light_view_proj = light_proj * light_view;
         let (light_rgb, ambient_rgb) = frame.settings.lamp_preset.colors();
         let scene_uniform = SceneUniform {
             view_proj: view_proj.to_cols_array_2d(),
+            light_view_proj: light_view_proj.to_cols_array_2d(),
             camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, 1.0],
             light_dir: [light_dir.x, light_dir.y, light_dir.z, 0.0],
             light_color: [light_rgb[0], light_rgb[1], light_rgb[2], 1.0],
             ambient_color: [ambient_rgb[0], ambient_rgb[1], ambient_rgb[2], 1.0],
+            lamp_pos: [lamp_pos.x, lamp_pos.y, lamp_pos.z, 1.0],
         };
         self.queue.write_buffer(
             &self.scene_uniform_buffer,
@@ -853,6 +1032,49 @@ impl BookRenderer {
             egui_jobs,
             &screen_descriptor,
         );
+
+        // 0. Shadow map depth pass from the desk lamp's perspective.
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("lamp_shadow pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+
+            pass.set_pipeline(&self.shadow_solid_pipeline);
+            pass.set_bind_group(0, &self.shadow_scene_bind_group, &[]);
+            pass.set_vertex_buffer(0, self.solid_vertex_buffer.slice(..));
+            pass.set_index_buffer(self.solid_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..self.solid_index_count, 0, 0..1);
+
+            pass.set_pipeline(&self.shadow_page_pipeline);
+            pass.set_bind_group(0, &self.shadow_scene_bind_group, &[]);
+            pass.set_vertex_buffer(0, self.page_grid_vb.slice(..));
+            pass.set_index_buffer(self.page_grid_ib.slice(..), wgpu::IndexFormat::Uint32);
+
+            if frame.left_page.is_some() {
+                pass.set_bind_group(1, &left_bg, &[]);
+                pass.draw_indexed(0..self.page_grid_index_count, 0, 0..1);
+            }
+            if frame.right_page.is_some() {
+                pass.set_bind_group(1, &right_bg, &[]);
+                pass.draw_indexed(0..self.page_grid_index_count, 0, 0..1);
+            }
+            if let Some(ref turn_bg) = turning_bg {
+                pass.set_bind_group(1, turn_bg, &[]);
+                pass.draw_indexed(0..self.page_grid_index_count, 0, 0..1);
+            }
+        }
 
         // 1. Render 3D scene into 4x MSAA HDR Rgba16Float buffer and resolve to `hdr_resolve_view`.
         {
