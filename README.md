@@ -26,6 +26,7 @@ Install the `bifolia` binary and desktop entry so PDFs can be opened directly fr
 ```bash
 cargo build --release -p book-app
 install -Dm755 target/release/bifolia "$HOME/.local/bin/bifolia"
+install -Dm644 assets/bifolia-icon.png "$HOME/.local/share/icons/hicolor/512x512/apps/bifolia.png"
 install -Dm644 assets/bifolia.desktop "$HOME/.local/share/applications/bifolia.desktop"
 update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
 ```

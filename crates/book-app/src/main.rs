@@ -32,7 +32,20 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Modifiers, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
-use winit::window::{Window, WindowId};
+use winit::window::{Icon, Window, WindowId};
+
+const BIFOLIA_ICON_PNG: &[u8] = include_bytes!("../../../assets/bifolia-icon.png");
+
+fn load_window_icon() -> Option<Icon> {
+    let img = image::load_from_memory_with_format(BIFOLIA_ICON_PNG, image::ImageFormat::Png)
+        .map_err(|err| log::warn!("failed to decode embedded bifolia icon: {err}"))
+        .ok()?;
+    let resized = image::imageops::resize(&img.to_rgba8(), 256, 256, image::imageops::Lanczos3);
+    let (w, h) = resized.dimensions();
+    Icon::from_rgba(resized.into_raw(), w, h)
+        .map_err(|err| log::warn!("failed to construct window icon: {err}"))
+        .ok()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TurnDirection {
@@ -1627,6 +1640,9 @@ impl ApplicationHandler for BookApp {
         let mut attrs = Window::default_attributes()
             .with_title("Bifolia")
             .with_inner_size(LogicalSize::new(1280.0, 820.0));
+        if let Some(icon) = load_window_icon() {
+            attrs = attrs.with_window_icon(Some(icon));
+        }
         #[cfg(target_os = "linux")]
         {
             use winit::platform::wayland::WindowAttributesExtWayland;

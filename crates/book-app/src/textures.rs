@@ -6,6 +6,46 @@ use cosmic_text::{
 };
 use image::RgbaImage;
 
+const EX_LIBRIS_EMBLEM_PNG: &[u8] = include_bytes!("../../../assets/ex-libris-emblem.png");
+
+fn embedded_emblem_cropped() -> Option<&'static RgbaImage> {
+    static EMBLEM: OnceLock<Option<RgbaImage>> = OnceLock::new();
+    EMBLEM
+        .get_or_init(|| {
+            let decoded = match image::load_from_memory_with_format(
+                EX_LIBRIS_EMBLEM_PNG,
+                image::ImageFormat::Png,
+            ) {
+                Ok(img) => img.to_rgba8(),
+                Err(err) => {
+                    log::warn!("failed to decode embedded ex-libris emblem: {err}");
+                    return None;
+                }
+            };
+            let (w, h) = decoded.dimensions();
+            let mut min_x = w;
+            let mut min_y = h;
+            let mut max_x = 0u32;
+            let mut max_y = 0u32;
+            for (x, y, px) in decoded.enumerate_pixels() {
+                // Trim empty transparent margins so the engraved artwork fills its frame evenly.
+                if px[3] > 16 && (px[0] < 245 || px[1] < 245 || px[2] < 245) {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+            if max_x <= min_x || max_y <= min_y {
+                return Some(decoded);
+            }
+            let crop_w = max_x - min_x + 1;
+            let crop_h = max_y - min_y + 1;
+            Some(image::imageops::crop_imm(&decoded, min_x, min_y, crop_w, crop_h).to_image())
+        })
+        .as_ref()
+}
+
 /// Seamless `1024 × 1024` PBR texture set for the horizontal dark walnut desk,
 /// generated once on startup on the CPU with zero external assets.
 pub struct WalnutTextures {
@@ -352,7 +392,7 @@ fn draw_ex_libris_bookplate(img: &mut RgbaImage, plate: &BookplateData<'_>) {
     }
 
     // Minimalist top centered diamond ornament + thin divider line.
-    let orn_y = y0 as f32 + card_h * 0.145;
+    let orn_y = y0 as f32 + card_h * 0.125;
     draw_filled_rect(
         img,
         (cx - card_w * 0.26) as i32,
@@ -373,7 +413,7 @@ fn draw_ex_libris_bookplate(img: &mut RgbaImage, plate: &BookplateData<'_>) {
     draw_diamond(img, cx, orn_y + 1.0, 4.0, border_gold);
 
     // Fine hairline rule beneath "Ex libris".
-    let rule_y = (y0 as f32 + card_h * 0.385) as i32;
+    let rule_y = (y0 as f32 + card_h * 0.315) as i32;
     draw_filled_rect(
         img,
         (cx - card_w * 0.24) as i32,
@@ -383,16 +423,16 @@ fn draw_ex_libris_bookplate(img: &mut RgbaImage, plate: &BookplateData<'_>) {
         border_gold,
     );
 
-    // Centered minimal vintage open-bifolium mark above the subtle "BIFOLIA" colophon.
-    let bif_y = y0 as f32 + card_h * 0.79;
-    let bif_w = card_w * 0.14;
-    let bif_h = card_h * 0.048;
-    draw_bifolium_ornament(img, cx, bif_y, bif_w, bif_h, border_gold, border_dark);
-
-    // Shaped Unicode bookplate typography via `cosmic-text` (OpenType shaping + system fallback).
+    // Embedded engraved Ex libris emblem resized cleanly with ~12% margin & multiply-blended
+    // onto the warm cream rag paper at ~85% ink opacity so it looks letterpress-printed.
+    let emblem_top = y0 as f32 + card_h * 0.57;
+    let emblem_bottom = y0 as f32 + card_h * 0.875;
     let inner_pad_x = card_w * 0.11;
     let text_left = x0 as f32 + inner_pad_x;
     let text_max_w = (card_w - inner_pad_x * 2.0).max(40.0);
+    draw_ex_libris_emblem(img, cx, text_max_w, emblem_top, emblem_bottom, 0.85);
+
+    // Shaped Unicode bookplate typography via `cosmic-text` (OpenType shaping + system fallback).
     let espresso_ink = [0x2B_u8, 0x21, 0x18]; // #2B2118
 
     render_bookplate_text(
@@ -400,86 +440,69 @@ fn draw_ex_libris_bookplate(img: &mut RgbaImage, plate: &BookplateData<'_>) {
         plate,
         text_left,
         text_max_w,
-        orn_y + 12.0,
-        rule_y as f32 - 6.0,
-        rule_y as f32 + 12.0,
-        bif_y - bif_h * 0.85,
-        bif_y + bif_h * 0.82,
-        y1 as f32 - 22.0,
+        orn_y + 10.0,
+        rule_y as f32 - 5.0,
+        rule_y as f32 + 8.0,
+        emblem_top - 4.0,
+        emblem_bottom + 2.0,
+        y1 as f32 - 18.0,
         card_h,
         espresso_ink,
     );
 }
 
-/// Minimal vintage open-bifolium mark: two gently arched leaves meeting at a central spine diamond.
-fn draw_bifolium_ornament(
+/// Resize the cropped embedded emblem preserving aspect ratio (with ~12% margin)
+/// and multiply-blend it onto the cream rag-paper bookplate at `opacity`.
+fn draw_ex_libris_emblem(
     img: &mut RgbaImage,
     cx: f32,
-    cy: f32,
-    half_w: f32,
-    height: f32,
-    gold: [u8; 3],
-    dark: [u8; 3],
+    max_w: f32,
+    top_y: f32,
+    bottom_y: f32,
+    opacity: f32,
 ) {
-    let steps = 40usize;
-    // Left and right page arcs (upper curve + subtle lower edge).
-    for side in [-1.0_f32, 1.0_f32] {
-        for i in 0..=steps {
-            let t = i as f32 / steps as f32;
-            let x = cx + side * half_w * t;
-            // Gentle catenary arch rising from the spine crease then dipping at the outer tip.
-            let arch = (t * std::f32::consts::PI).sin() * height * 0.58 - t * height * 0.12;
-            let y_top = cy - arch;
-            let y_bot = cy + height * 0.28 - arch * 0.35;
-            draw_dot(img, x, y_top, 1.15, dark);
-            if i % 2 == 0 {
-                draw_dot(img, x, y_bot, 0.75, gold);
-            }
-        }
-        // Outer fore-edge vertical tick closing each leaf.
-        let edge_x = cx + side * half_w;
-        for j in 0..=8 {
-            let s = j as f32 / 8.0;
-            let y_top = cy + height * 0.12;
-            let y_bot = cy + height * 0.32;
-            draw_dot(img, edge_x, y_top + (y_bot - y_top) * s, 0.85, dark);
-        }
+    let Some(src) = embedded_emblem_cropped() else {
+        return;
+    };
+    let box_h = (bottom_y - top_y).max(16.0);
+    // Reserve ~12% breathing margin inside the allocated box.
+    let avail_w = (max_w * 0.88).max(16.0);
+    let avail_h = (box_h * 0.88).max(16.0);
+    let (sw, sh) = (src.width() as f32, src.height() as f32);
+    if sw <= 0.0 || sh <= 0.0 {
+        return;
     }
-    // Delicate flanking rules.
-    let rule_span = half_w * 0.72;
-    draw_filled_rect(
-        img,
-        (cx - half_w - 10.0 - rule_span) as i32,
-        (cy + height * 0.14) as i32,
-        (cx - half_w - 10.0) as i32,
-        (cy + height * 0.14 + 1.0) as i32,
-        gold,
-    );
-    draw_filled_rect(
-        img,
-        (cx + half_w + 10.0) as i32,
-        (cy + height * 0.14) as i32,
-        (cx + half_w + 10.0 + rule_span) as i32,
-        (cy + height * 0.14 + 1.0) as i32,
-        gold,
-    );
-    // Central spine fleuron diamond.
-    draw_diamond(img, cx, cy + height * 0.10, 4.0, dark);
-    draw_diamond(img, cx, cy + height * 0.10, 1.9, gold);
-}
+    let scale = (avail_w / sw).min(avail_h / sh);
+    let dst_w = (sw * scale).round().max(1.0) as u32;
+    let dst_h = (sh * scale).round().max(1.0) as u32;
+    let resized = image::imageops::resize(src, dst_w, dst_h, image::imageops::Lanczos3);
 
-fn draw_dot(img: &mut RgbaImage, cx: f32, cy: f32, radius: f32, color: [u8; 3]) {
-    let (w, h) = img.dimensions();
-    let x0 = (cx - radius - 1.0).floor().max(0.0) as u32;
-    let x1 = (cx + radius + 1.0).ceil().min((w - 1) as f32) as u32;
-    let y0 = (cy - radius - 1.0).floor().max(0.0) as u32;
-    let y1 = (cy + radius + 1.0).ceil().min((h - 1) as f32) as u32;
-    for y in y0..=y1 {
-        for x in x0..=x1 {
-            let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
-            if d <= radius + 0.5 {
-                let a = (radius + 0.5 - d).clamp(0.0, 1.0);
-                blend_pixel(img, x, y, color, a);
+    let ox = (cx - dst_w as f32 * 0.5).round() as i32;
+    let oy = (top_y + (box_h - dst_h as f32) * 0.5).round() as i32;
+    let (img_w, img_h) = img.dimensions();
+
+    for py in 0..dst_h {
+        let dy = oy + py as i32;
+        if dy < 0 || dy >= img_h as i32 {
+            continue;
+        }
+        for px in 0..dst_w {
+            let dx = ox + px as i32;
+            if dx < 0 || dx >= img_w as i32 {
+                continue;
+            }
+            let s = resized.get_pixel(px, py);
+            let eff_a = (s[3] as f32 / 255.0 * opacity).clamp(0.0, 1.0);
+            if eff_a <= 0.002 {
+                continue;
+            }
+            // Multiply-blend dark engraved ink directly into the warm cream rag-paper texture
+            // so transparent pixels and bright interior fills vanish seamlessly.
+            let dst = img.get_pixel_mut(dx as u32, dy as u32);
+            for c in 0..3 {
+                let ink = s[c] as f32 / 255.0;
+                let mult = 1.0 - eff_a + ink * eff_a;
+                dst[c] = (dst[c] as f32 * mult).round().clamp(0.0, 255.0) as u8;
             }
         }
     }
