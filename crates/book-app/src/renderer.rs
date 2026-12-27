@@ -9,6 +9,7 @@ use wgpu::util::DeviceExt;
 use winit::window::Window;
 
 use crate::mesh::{PageGridVertex, SolidVertex, build_book_scene_geometry, build_page_grid};
+use crate::settings::{CameraState, ReadingSettings};
 
 /// Outcome of attempting to render a frame.
 pub enum RenderOutcome {
@@ -50,6 +51,8 @@ pub struct BookFrame {
     pub right_page: Option<usize>,
     /// Active turning sheet: `(front_page, back_page, curl_t, drag_bias)`.
     pub turning_page: Option<(Option<usize>, Option<usize>, f32, f32)>,
+    pub settings: ReadingSettings,
+    pub camera: CameraState,
 }
 
 struct PageTexture {
@@ -380,6 +383,7 @@ impl BookRenderer {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 8,
             ..Default::default()
         });
 
@@ -460,8 +464,8 @@ impl BookRenderer {
         );
     }
 
-    /// Compute the ideal pixel size for one page in the current viewport.
-    pub fn target_page_pixels(&self, page_aspect: f32) -> (u32, u32) {
+    /// Compute the ideal pixel size for one page in the current viewport and zoom DPI bucket.
+    pub fn target_page_pixels(&self, page_aspect: f32, dpi_scale: f32) -> (u32, u32) {
         let vw = self.config.width.max(1) as f32;
         let vh = self.config.height.max(1) as f32;
         let max_page_w = (vw * 0.44).max(128.0);
@@ -471,9 +475,14 @@ impl BookRenderer {
         } else {
             (max_page_w, max_page_w / page_aspect)
         };
+        let scale = dpi_scale.clamp(1.0, 2.75);
+        let max_dim = self.device.limits().max_texture_dimension_2d.min(3584) as f32;
+        let scaled_w = pw * scale;
+        let scaled_h = ph * scale;
+        let fit = (max_dim / scaled_w.max(scaled_h)).min(1.0);
         (
-            pw.round().clamp(128.0, 2048.0) as u32,
-            ph.round().clamp(128.0, 2048.0) as u32,
+            (scaled_w * fit).round().clamp(128.0, max_dim) as u32,
+            (scaled_h * fit).round().clamp(128.0, max_dim) as u32,
         )
     }
 
@@ -550,21 +559,21 @@ impl BookRenderer {
 
         self.ensure_scene_geometry(page_w, left_stack_h, right_stack_h);
 
-        // Perspective camera positioned comfortably above the desk looking at the open spread.
+        // Perspective camera positioned comfortably above the desk with smooth zoom & pan.
         let aspect = self.config.width.max(1) as f32 / self.config.height.max(1) as f32;
-        let camera_pos = Vec3::new(0.0, 2.75, 1.72);
-        let target = Vec3::new(0.0, 0.06, 0.04);
+        let (camera_pos, target) = frame.camera.view_vectors();
         let view = Mat4::look_at_rh(camera_pos, target, Vec3::Y);
         let proj = Mat4::perspective_rh(38.0_f32.to_radians(), aspect, 0.1, 40.0);
         let view_proj = proj * view;
 
-        let light_dir = Vec3::new(0.48, 0.86, 0.34).normalize();
+        let light_dir = frame.settings.light_dir();
+        let (light_rgb, ambient_rgb) = frame.settings.lamp_preset.colors();
         let scene_uniform = SceneUniform {
             view_proj: view_proj.to_cols_array_2d(),
             camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, 1.0],
             light_dir: [light_dir.x, light_dir.y, light_dir.z, 0.0],
-            light_color: [1.0, 0.94, 0.84, 1.0],
-            ambient_color: [0.30, 0.27, 0.24, 1.0],
+            light_color: [light_rgb[0], light_rgb[1], light_rgb[2], 1.0],
+            ambient_color: [ambient_rgb[0], ambient_rgb[1], ambient_rgb[2], 1.0],
         };
         self.queue.write_buffer(
             &self.scene_uniform_buffer,
@@ -572,7 +581,8 @@ impl BookRenderer {
             bytemuck::bytes_of(&scene_uniform),
         );
 
-        let paper_tint = [1.0, 0.985, 0.955, 0.28];
+        let tint = frame.settings.paper_tone.tint_rgb();
+        let paper_tint = [tint[0], tint[1], tint[2], frame.settings.gutter_shadow];
         let spine_arch = 0.032;
 
         // Prepare uniform buffers & bind groups for left, right, and optional turning sheet.
@@ -748,36 +758,68 @@ fn create_page_view(
     label: &str,
 ) -> wgpu::TextureView {
     let (width, height) = image.dimensions();
+    let w = width.max(1);
+    let h = height.max(1);
+    let mip_level_count = if w <= 1 && h <= 1 {
+        1
+    } else {
+        (w.max(h) as f32).log2().floor() as u32 + 1
+    };
+
     let size = wgpu::Extent3d {
-        width: width.max(1),
-        height: height.max(1),
+        width: w,
+        height: h,
         depth_or_array_layers: 1,
     };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size,
-        mip_level_count: 1,
+        mip_level_count,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8UnormSrgb,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &texture,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        image.as_raw(),
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(4 * size.width),
-            rows_per_image: Some(size.height),
-        },
-        size,
-    );
+
+    // Upload full mipmap chain for crisp text at grazing 3D angles and zoomed-out views.
+    let mut current_img: Option<RgbaImage> = None;
+    for level in 0..mip_level_count {
+        let level_img = if level == 0 {
+            image
+        } else {
+            let prev = current_img.as_ref().unwrap_or(image);
+            let nw = (prev.width() / 2).max(1);
+            let nh = (prev.height() / 2).max(1);
+            let resized = image::imageops::resize(prev, nw, nh, image::imageops::FilterType::Triangle);
+            current_img = Some(resized);
+            match current_img.as_ref() {
+                Some(img) => img,
+                None => image,
+            }
+        };
+        let (lw, lh) = level_img.dimensions();
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: level,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            level_img.as_raw(),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * lw),
+                rows_per_image: Some(lh),
+            },
+            wgpu::Extent3d {
+                width: lw,
+                height: lh,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+
     texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
 

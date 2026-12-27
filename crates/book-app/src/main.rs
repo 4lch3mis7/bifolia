@@ -1,5 +1,6 @@
 mod mesh;
 mod renderer;
+mod settings;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -7,10 +8,12 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use book_core::PageCache;
+use glam::Vec2;
 use renderer::{BookFrame, BookRenderer, RenderOutcome};
+use settings::{CameraState, ReadingSettings};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event::{ElementState, Modifiers, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
@@ -179,7 +182,7 @@ impl ReaderState {
         true
     }
 
-    fn build_frame(&self) -> BookFrame {
+    fn build_frame(&self, settings: ReadingSettings, camera: CameraState) -> BookFrame {
         let layout = self.cache.layout();
         let (curr_left, curr_right) = layout.pages_for_spread(self.spread_index);
         let base_left_pages = match curr_left {
@@ -223,10 +226,12 @@ impl ReaderState {
             left_page,
             right_page,
             turning_page,
+            settings,
+            camera,
         }
     }
 
-    fn window_title(&self) -> String {
+    fn window_title(&self, settings: ReadingSettings, camera: CameraState) -> String {
         let meta = self.cache.metadata();
         let name = meta
             .title
@@ -240,7 +245,12 @@ impl ReaderState {
             (Some(l), None) => format!("p. {} / {}", l + 1, meta.page_count),
             (None, None) => "empty".to_string(),
         };
-        format!("{name} — {page_label}  [←/→ or drag page edge · O open · Esc quit]")
+        format!(
+            "{name} — {page_label} · {} · {} · {:.0}%  [←/→ turn · +/-/0 zoom · L lamp · [/] angle · T paper · O open]",
+            settings.lamp_preset.label(),
+            settings.paper_tone.label(),
+            camera.target_zoom * 100.0
+        )
     }
 }
 
@@ -249,8 +259,14 @@ struct BookApp {
     window: Option<Arc<Window>>,
     renderer: Option<BookRenderer>,
     reader: Option<ReaderState>,
+    settings: ReadingSettings,
+    camera: CameraState,
+    last_dpi_bucket: f32,
+    last_frame_time: Instant,
+    modifiers: Modifiers,
     cursor_pos: (f64, f64),
     drag_start_x: f64,
+    panning: bool,
 }
 
 impl BookApp {
@@ -260,8 +276,14 @@ impl BookApp {
             window: None,
             renderer: None,
             reader: None,
+            settings: ReadingSettings::default(),
+            camera: CameraState::default(),
+            last_dpi_bucket: 1.0,
+            last_frame_time: Instant::now(),
+            modifiers: Modifiers::default(),
             cursor_pos: (0.0, 0.0),
             drag_start_x: 0.0,
+            panning: false,
         }
     }
 
@@ -304,10 +326,19 @@ impl BookApp {
         let (Some(renderer), Some(reader)) = (self.renderer.as_ref(), self.reader.as_mut()) else {
             return;
         };
-        let (pw, ph) = renderer.target_page_pixels(reader.page_aspect());
+        let dpi_scale = self.camera.dpi_bucket();
+        self.last_dpi_bucket = dpi_scale;
+        let (pw, ph) = renderer.target_page_pixels(reader.page_aspect(), dpi_scale);
         reader.cache.request_spread(reader.spread_index, pw, ph);
         if let Some(turn) = reader.turn {
             reader.cache.request_spread(turn.target_spread, pw, ph);
+        }
+    }
+
+    fn maybe_refresh_dpi(&mut self) {
+        let bucket = self.camera.dpi_bucket();
+        if (bucket - self.last_dpi_bucket).abs() > 0.01 {
+            self.request_current_spread();
         }
     }
 
@@ -331,7 +362,7 @@ impl BookApp {
             return;
         };
         let title = match self.reader.as_ref() {
-            Some(reader) => reader.window_title(),
+            Some(reader) => reader.window_title(self.settings, self.camera),
             None => "3D Book Reader — press O to open a PDF".to_string(),
         };
         win.set_title(&title);
@@ -378,12 +409,23 @@ impl BookApp {
     }
 
     fn handle_mouse_move(&mut self, x: f64, y: f64) {
+        let prev = self.cursor_pos;
         self.cursor_pos = (x, y);
         let (Some(renderer), Some(reader)) = (self.renderer.as_ref(), self.reader.as_mut()) else {
             return;
         };
         let (vw, vh) = renderer.size();
         if vw == 0 || vh == 0 {
+            return;
+        }
+        if self.panning {
+            let scale = 2.6 / (self.camera.zoom.max(0.6) * vh as f32);
+            let dx = (x - prev.0) as f32;
+            let dy = (y - prev.1) as f32;
+            self.camera.add_pan(Vec2::new(-dx * scale, -dy * scale));
+            if let Some(win) = self.window.as_ref() {
+                win.request_redraw();
+            }
             return;
         }
         if let Some(turn) = reader.turn.as_mut()
@@ -469,16 +511,46 @@ impl ApplicationHandler for BookApp {
                     win.request_redraw();
                 }
             }
+            WindowEvent::ModifiersChanged(mods) => {
+                self.modifiers = mods;
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 self.handle_mouse_move(position.x, position.y);
             }
-            WindowEvent::MouseInput {
-                state,
-                button: MouseButton::Left,
-                ..
-            } => match state {
-                ElementState::Pressed => self.handle_mouse_down(),
-                ElementState::Released => self.handle_mouse_up(),
+            WindowEvent::MouseWheel { delta, .. } => {
+                let scroll_y = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(pos) => (pos.y / 32.0) as f32,
+                };
+                if scroll_y.abs() > 0.001 {
+                    let factor = 1.12_f32.powf(scroll_y.clamp(-4.0, 4.0));
+                    self.camera.adjust_zoom(factor);
+                    self.maybe_refresh_dpi();
+                    self.update_title();
+                    if let Some(win) = self.window.as_ref() {
+                        win.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => match (button, state) {
+                (MouseButton::Left, ElementState::Pressed) => {
+                    if self.modifiers.state().shift_key() {
+                        self.panning = true;
+                    } else {
+                        self.handle_mouse_down();
+                    }
+                }
+                (MouseButton::Left, ElementState::Released) => {
+                    self.panning = false;
+                    self.handle_mouse_up();
+                }
+                (MouseButton::Right | MouseButton::Middle, ElementState::Pressed) => {
+                    self.panning = true;
+                }
+                (MouseButton::Right | MouseButton::Middle, ElementState::Released) => {
+                    self.panning = false;
+                }
+                _ => {}
             },
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state != ElementState::Pressed {
@@ -533,7 +605,68 @@ impl ApplicationHandler for BookApp {
                             }
                         }
                     }
-                    Key::Named(NamedKey::Escape) => event_loop.exit(),
+                    Key::Named(NamedKey::Escape) => {
+                        if !self.camera.is_default() {
+                            self.camera.reset();
+                            self.maybe_refresh_dpi();
+                            self.update_title();
+                            if let Some(win) = self.window.as_ref() {
+                                win.request_redraw();
+                            }
+                        } else {
+                            event_loop.exit();
+                        }
+                    }
+                    Key::Character(ref ch) if ch == "+" || ch == "=" => {
+                        self.camera.adjust_zoom(1.22);
+                        self.maybe_refresh_dpi();
+                        self.update_title();
+                        if let Some(win) = self.window.as_ref() {
+                            win.request_redraw();
+                        }
+                    }
+                    Key::Character(ref ch) if ch == "-" || ch == "_" => {
+                        self.camera.adjust_zoom(1.0 / 1.22);
+                        self.maybe_refresh_dpi();
+                        self.update_title();
+                        if let Some(win) = self.window.as_ref() {
+                            win.request_redraw();
+                        }
+                    }
+                    Key::Character(ref ch) if ch == "0" => {
+                        self.camera.reset();
+                        self.maybe_refresh_dpi();
+                        self.update_title();
+                        if let Some(win) = self.window.as_ref() {
+                            win.request_redraw();
+                        }
+                    }
+                    Key::Character(ref ch) if ch.eq_ignore_ascii_case("l") => {
+                        self.settings.lamp_preset = self.settings.lamp_preset.next();
+                        self.update_title();
+                        if let Some(win) = self.window.as_ref() {
+                            win.request_redraw();
+                        }
+                    }
+                    Key::Character(ref ch) if ch == "[" => {
+                        self.settings.adjust_lamp_angle(-12.0);
+                        if let Some(win) = self.window.as_ref() {
+                            win.request_redraw();
+                        }
+                    }
+                    Key::Character(ref ch) if ch == "]" => {
+                        self.settings.adjust_lamp_angle(12.0);
+                        if let Some(win) = self.window.as_ref() {
+                            win.request_redraw();
+                        }
+                    }
+                    Key::Character(ref ch) if ch.eq_ignore_ascii_case("t") => {
+                        self.settings.paper_tone = self.settings.paper_tone.next();
+                        self.update_title();
+                        if let Some(win) = self.window.as_ref() {
+                            win.request_redraw();
+                        }
+                    }
                     Key::Character(ref ch) if ch.eq_ignore_ascii_case("o") => {
                         self.pick_and_open_pdf();
                     }
@@ -541,12 +674,17 @@ impl ApplicationHandler for BookApp {
                 }
             }
             WindowEvent::RedrawRequested => {
+                let now = Instant::now();
+                let dt = now.duration_since(self.last_frame_time).as_secs_f32();
+                self.last_frame_time = now;
+
                 self.sync_ready_pages();
+                self.camera.tick(dt);
 
                 let mut committed = false;
                 if let Some(reader) = self.reader.as_mut()
                     && let Some(turn) = reader.turn.as_mut()
-                    && let Some(did_commit) = turn.tick(Instant::now())
+                    && let Some(did_commit) = turn.tick(now)
                 {
                     let target = turn.target_spread;
                     reader.turn = None;
@@ -560,10 +698,12 @@ impl ApplicationHandler for BookApp {
                     self.update_title();
                 }
 
+                let settings = self.settings;
+                let camera = self.camera;
                 let frame = self
                     .reader
                     .as_ref()
-                    .map(ReaderState::build_frame)
+                    .map(|r| r.build_frame(settings, camera))
                     .unwrap_or(BookFrame {
                         page_aspect: 8.5 / 11.0,
                         total_pages: 100,
@@ -571,6 +711,8 @@ impl ApplicationHandler for BookApp {
                         left_page: None,
                         right_page: None,
                         turning_page: None,
+                        settings,
+                        camera,
                     });
 
                 if let Some(renderer) = self.renderer.as_mut()
@@ -586,12 +728,12 @@ impl ApplicationHandler for BookApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.sync_ready_pages();
-        let animating = self
+        let animating_turn = self
             .reader
             .as_ref()
             .and_then(|r| r.turn.as_ref())
             .is_some_and(|t| !t.dragging);
-        if animating {
+        if animating_turn || self.camera.is_animating() {
             event_loop.set_control_flow(ControlFlow::Poll);
             if let Some(win) = self.window.as_ref() {
                 win.request_redraw();

@@ -1,0 +1,272 @@
+use glam::{Vec2, Vec3};
+
+/// Desk lamp lighting presets with distinct warmth and contrast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LampPreset {
+    #[default]
+    WarmDesk,
+    Daylight,
+    CoolStudy,
+    CandleNight,
+}
+
+impl LampPreset {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const ALL: [LampPreset; 4] = [
+        LampPreset::WarmDesk,
+        LampPreset::Daylight,
+        LampPreset::CoolStudy,
+        LampPreset::CandleNight,
+    ];
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::WarmDesk => Self::Daylight,
+            Self::Daylight => Self::CoolStudy,
+            Self::CoolStudy => Self::CandleNight,
+            Self::CandleNight => Self::WarmDesk,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WarmDesk => "Warm Desk",
+            Self::Daylight => "Daylight",
+            Self::CoolStudy => "Cool Study",
+            Self::CandleNight => "Night Lamp",
+        }
+    }
+
+    /// `(light_color, ambient_color)` linear RGB triples.
+    pub fn colors(self) -> ([f32; 3], [f32; 3]) {
+        match self {
+            Self::WarmDesk => ([1.00, 0.91, 0.78], [0.30, 0.25, 0.20]),
+            Self::Daylight => ([1.00, 0.99, 0.97], [0.36, 0.38, 0.41]),
+            Self::CoolStudy => ([0.84, 0.92, 1.00], [0.22, 0.27, 0.34]),
+            Self::CandleNight => ([0.98, 0.76, 0.50], [0.16, 0.12, 0.09]),
+        }
+    }
+}
+
+/// Paper tint options to reduce eye strain or match physical stock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PaperTone {
+    CrispWhite,
+    #[default]
+    NaturalCream,
+    WarmSepia,
+    SoftMatte,
+}
+
+impl PaperTone {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const ALL: [PaperTone; 4] = [
+        PaperTone::CrispWhite,
+        PaperTone::NaturalCream,
+        PaperTone::WarmSepia,
+        PaperTone::SoftMatte,
+    ];
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::CrispWhite => Self::NaturalCream,
+            Self::NaturalCream => Self::WarmSepia,
+            Self::WarmSepia => Self::SoftMatte,
+            Self::SoftMatte => Self::CrispWhite,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CrispWhite => "Crisp White",
+            Self::NaturalCream => "Cream",
+            Self::WarmSepia => "Sepia",
+            Self::SoftMatte => "Soft Matte",
+        }
+    }
+
+    pub fn tint_rgb(self) -> [f32; 3] {
+        match self {
+            Self::CrispWhite => [1.00, 1.00, 1.00],
+            Self::NaturalCream => [0.99, 0.96, 0.90],
+            Self::WarmSepia => [0.95, 0.87, 0.73],
+            Self::SoftMatte => [0.90, 0.91, 0.88],
+        }
+    }
+}
+
+/// Adjustable reading environment settings (lamp + paper + spine shadow).
+#[derive(Debug, Clone, Copy)]
+pub struct ReadingSettings {
+    pub lamp_preset: LampPreset,
+    /// Azimuth angle in degrees (`0°` = front, `+90°` = right, `-90°` = left).
+    pub lamp_angle_deg: f32,
+    /// Elevation angle above the desk plane in degrees.
+    pub lamp_elevation_deg: f32,
+    pub paper_tone: PaperTone,
+    /// Ambient occlusion darkening inside the spine gutter `[0.0, 0.75]`.
+    pub gutter_shadow: f32,
+}
+
+impl Default for ReadingSettings {
+    fn default() -> Self {
+        Self {
+            lamp_preset: LampPreset::WarmDesk,
+            lamp_angle_deg: 36.0,
+            lamp_elevation_deg: 56.0,
+            paper_tone: PaperTone::NaturalCream,
+            gutter_shadow: 0.34,
+        }
+    }
+}
+
+impl ReadingSettings {
+    pub fn light_dir(&self) -> Vec3 {
+        let az = self.lamp_angle_deg.to_radians();
+        let el = self.lamp_elevation_deg.clamp(15.0, 85.0).to_radians();
+        let cos_el = el.cos();
+        Vec3::new(az.sin() * cos_el, el.sin(), az.cos() * cos_el).normalize()
+    }
+
+    pub fn adjust_lamp_angle(&mut self, delta_deg: f32) {
+        self.lamp_angle_deg = (self.lamp_angle_deg + delta_deg).clamp(-120.0, 120.0);
+    }
+}
+
+/// Smooth perspective camera zoom and pan controller.
+#[derive(Debug, Clone, Copy)]
+pub struct CameraState {
+    pub zoom: f32,
+    pub target_zoom: f32,
+    pub pan: Vec2,
+    pub target_pan: Vec2,
+}
+
+impl Default for CameraState {
+    fn default() -> Self {
+        Self {
+            zoom: 1.0,
+            target_zoom: 1.0,
+            pan: Vec2::ZERO,
+            target_pan: Vec2::ZERO,
+        }
+    }
+}
+
+impl CameraState {
+    pub const MIN_ZOOM: f32 = 0.75;
+    pub const MAX_ZOOM: f32 = 3.2;
+
+    pub fn adjust_zoom(&mut self, factor: f32) {
+        self.target_zoom = (self.target_zoom * factor).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
+        self.clamp_pan();
+    }
+
+    pub fn add_pan(&mut self, delta: Vec2) {
+        self.target_pan += delta;
+        self.clamp_pan();
+    }
+
+    pub fn reset(&mut self) {
+        self.target_zoom = 1.0;
+        self.target_pan = Vec2::ZERO;
+    }
+
+    pub fn is_default(&self) -> bool {
+        (self.target_zoom - 1.0).abs() < 0.01 && self.target_pan.length() < 0.01
+    }
+
+    /// Returns `true` if the camera is still interpolating toward its target.
+    pub fn is_animating(&self) -> bool {
+        (self.zoom - self.target_zoom).abs() > 0.001 || (self.pan - self.target_pan).length() > 0.001
+    }
+
+    /// Advance smooth exponential interpolation by `dt` seconds.
+    pub fn tick(&mut self, dt: f32) -> bool {
+        let alpha = 1.0 - (-12.0 * dt.clamp(0.0, 0.1)).exp();
+        let before_z = self.zoom;
+        let before_p = self.pan;
+        self.zoom += (self.target_zoom - self.zoom) * alpha;
+        self.pan += (self.target_pan - self.pan) * alpha;
+
+        if (self.zoom - self.target_zoom).abs() <= 0.001 {
+            self.zoom = self.target_zoom;
+        }
+        if (self.pan - self.target_pan).length() <= 0.001 {
+            self.pan = self.target_pan;
+        }
+        (self.zoom - before_z).abs() > 0.0001 || (self.pan - before_p).length() > 0.0001
+    }
+
+    /// Compute `(camera_pos, look_target)` for the current zoom and pan.
+    pub fn view_vectors(&self) -> (Vec3, Vec3) {
+        let base_eye = Vec3::new(0.0, 2.75, 1.72);
+        let base_target = Vec3::new(0.0, 0.06, 0.04);
+        let offset = (base_eye - base_target) / self.zoom.max(0.5);
+        let pan_3d = Vec3::new(self.pan.x, 0.0, self.pan.y);
+        (base_target + pan_3d + offset, base_target + pan_3d)
+    }
+
+    /// Quantized DPI multiplier for rasterizing visible pages when zoomed in.
+    pub fn dpi_bucket(&self) -> f32 {
+        let z = self.target_zoom;
+        if z < 1.25 {
+            1.0
+        } else if z < 1.75 {
+            1.5
+        } else if z < 2.4 {
+            2.0
+        } else {
+            2.75
+        }
+    }
+
+    fn clamp_pan(&mut self) {
+        let max_pan_x = (self.target_zoom - 0.7).max(0.0) * 0.95;
+        let max_pan_z = (self.target_zoom - 0.7).max(0.0) * 0.72;
+        self.target_pan.x = self.target_pan.x.clamp(-max_pan_x, max_pan_x);
+        self.target_pan.y = self.target_pan.y.clamp(-max_pan_z, max_pan_z);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lamp_preset_cycles_full_loop() {
+        let mut preset = LampPreset::WarmDesk;
+        for _ in 0..LampPreset::ALL.len() {
+            preset = preset.next();
+        }
+        assert_eq!(preset, LampPreset::WarmDesk);
+    }
+
+    #[test]
+    fn paper_tone_cycles_full_loop() {
+        let mut tone = PaperTone::NaturalCream;
+        for _ in 0..PaperTone::ALL.len() {
+            tone = tone.next();
+        }
+        assert_eq!(tone, PaperTone::NaturalCream);
+    }
+
+    #[test]
+    fn light_dir_is_normalized_and_above_desk() {
+        let settings = ReadingSettings::default();
+        let dir = settings.light_dir();
+        assert!((dir.length() - 1.0).abs() < 1e-5);
+        assert!(dir.y > 0.2);
+    }
+
+    #[test]
+    fn camera_zoom_clamps_and_resets() {
+        let mut cam = CameraState::default();
+        cam.adjust_zoom(100.0);
+        assert_eq!(cam.target_zoom, CameraState::MAX_ZOOM);
+        cam.adjust_zoom(0.001);
+        assert_eq!(cam.target_zoom, CameraState::MIN_ZOOM);
+        cam.reset();
+        assert!(cam.is_default());
+    }
+}
