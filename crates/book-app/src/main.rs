@@ -270,7 +270,13 @@ impl ReaderState {
             && active.page_index == page_index
         {
             let lin = rgba_u8_to_linear(active.color);
-            push_stroke_ribbon(&mut batch.ink_verts, &active.points, lin, active.width, aspect);
+            push_stroke_ribbon(
+                &mut batch.ink_verts,
+                &active.points,
+                lin,
+                active.width,
+                aspect,
+            );
         }
 
         // 3. Highlight mode hover word preview & active reading-order selection / scanned fallback.
@@ -994,7 +1000,10 @@ impl BookApp {
             return;
         };
         if let Err(err) = std::fs::write(&path, bundle.to_markdown()) {
-            log::error!("failed to write Markdown export '{}': {err}", path.display());
+            log::error!(
+                "failed to write Markdown export '{}': {err}",
+                path.display()
+            );
         } else {
             log::info!("exported Markdown notes to '{}'", path.display());
         }
@@ -1031,7 +1040,10 @@ impl BookApp {
             let _ = store.add_bookmark(&sha, bm.page_index, &bm.label, &bm.note);
         }
         for ann in &bundle.annotations {
-            if store.add_annotation(&sha, ann.page_index, &ann.kind).is_ok() {
+            if store
+                .add_annotation(&sha, ann.page_index, &ann.kind)
+                .is_ok()
+            {
                 affected_pages.push(ann.page_index);
             }
         }
@@ -1101,7 +1113,10 @@ impl BookApp {
         reader
             .cache
             .request_spread(reader.display_spread_index(), pw, ph);
-        let (left, right) = reader.cache.layout().pages_for_spread(reader.display_spread_index());
+        let (left, right) = reader
+            .cache
+            .layout()
+            .pages_for_spread(reader.display_spread_index());
         if let Some(idx) = left {
             reader.cache.request_text_layer(idx);
         }
@@ -1243,18 +1258,7 @@ impl BookApp {
         let (vp, pw, ph, yl, yr, arch_h) = renderer.raycast_params();
         let (left, right) = reader.current_pages();
         raycast_open_pages(
-            x as f32,
-            y as f32,
-            vw as f32,
-            vh as f32,
-            vp,
-            pw,
-            ph,
-            yl,
-            yr,
-            arch_h,
-            left,
-            right,
+            x as f32, y as f32, vw as f32, vh as f32, vp, pw, ph, yl, yr, arch_h, left, right,
         )
     }
 
@@ -1296,7 +1300,10 @@ impl BookApp {
             ) && let Some(pos) = reader.annotations.iter().position(|a| a.id == target_id)
             {
                 let rec = reader.annotations.remove(pos);
-                reader.active_erase.batch.push(AnnotationAction::Remove(rec.clone()));
+                reader
+                    .active_erase
+                    .batch
+                    .push(AnnotationAction::Remove(rec.clone()));
                 reader.mark_overlay_dirty(hit.page_index);
                 Some(rec)
             } else {
@@ -1427,14 +1434,13 @@ impl BookApp {
         self.cursor_pos = (x, y);
 
         let tool = self.hud.tool_mode;
-        let new_fore_hover = if tool == ToolMode::Read
-            && !self.panning
-            && !self.egui_ctx.egui_wants_pointer_input()
-        {
-            self.raycast_fore_edge_cursor(x, y)
-        } else {
-            None
-        };
+        let new_fore_hover =
+            if tool == ToolMode::Read && !self.panning && !self.egui_ctx.egui_wants_pointer_input()
+            {
+                self.raycast_fore_edge_cursor(x, y)
+            } else {
+                None
+            };
         if new_fore_hover != self.fore_edge_hover {
             self.fore_edge_hover = new_fore_hover;
             if let Some(win) = self.window.as_ref() {
@@ -1465,7 +1471,11 @@ impl BookApp {
         }
 
         // Active Pen stroke (GPU-only during drag, ZERO SQLite writes).
-        if self.reader.as_ref().is_some_and(|r| r.active_stroke.is_some()) {
+        if self
+            .reader
+            .as_ref()
+            .is_some_and(|r| r.active_stroke.is_some())
+        {
             if let Some(hit) = new_hit
                 && let Some(reader) = self.reader.as_mut()
             {
@@ -1489,7 +1499,11 @@ impl BookApp {
         }
 
         // Active Highlight reading-order drag selection (or fallback strip on scanned PDFs).
-        if self.reader.as_ref().is_some_and(|r| r.active_highlight.is_some()) {
+        if self
+            .reader
+            .as_ref()
+            .is_some_and(|r| r.active_highlight.is_some())
+        {
             if let Some(hit) = new_hit
                 && let Some(reader) = self.reader.as_mut()
                 && let Some(mut drag) = reader.active_highlight.take()
@@ -1738,9 +1752,7 @@ impl ApplicationHandler for BookApp {
                             self.zoom_at_cursor(factor);
                         }
                     }
-                    MouseScrollDelta::PixelDelta(pos)
-                        if pos.x.is_finite() && pos.y.is_finite() =>
-                    {
+                    MouseScrollDelta::PixelDelta(pos) if pos.x.is_finite() && pos.y.is_finite() => {
                         // When zoomed in (> 1.05), pan smoothly across the spread instead of turning pages.
                         if self.camera.target_zoom > 1.05 {
                             self.gesture.reset();
@@ -1755,7 +1767,8 @@ impl ApplicationHandler for BookApp {
                             } else {
                                 -pos.x as f32
                             };
-                            self.camera.add_pan(Vec2::new(dx * scale, -pos.y as f32 * scale));
+                            self.camera
+                                .add_pan(Vec2::new(dx * scale, -pos.y as f32 * scale));
                             if let Some(win) = self.window.as_ref() {
                                 win.request_redraw();
                             }
@@ -1845,12 +1858,13 @@ impl ApplicationHandler for BookApp {
                     }
                 }
 
-                if event.state != ElementState::Pressed || self.egui_ctx.egui_wants_keyboard_input() {
+                if event.state != ElementState::Pressed || self.egui_ctx.egui_wants_keyboard_input()
+                {
                     return;
                 }
 
-                let ctrl = self.modifiers.state().control_key()
-                    || self.modifiers.state().super_key();
+                let ctrl =
+                    self.modifiers.state().control_key() || self.modifiers.state().super_key();
                 let shift = self.modifiers.state().shift_key();
 
                 // Undo / Redo shortcuts (`Ctrl+Z`, `Ctrl+Shift+Z`, `Ctrl+Y`).
@@ -2020,7 +2034,8 @@ impl ApplicationHandler for BookApp {
                         }
                     }
                     Key::Character(ref ch) if ch.eq_ignore_ascii_case("b") => {
-                        if let Some(page_idx) = self.reader.as_ref().and_then(ReaderState::primary_page)
+                        if let Some(page_idx) =
+                            self.reader.as_ref().and_then(ReaderState::primary_page)
                         {
                             self.add_bookmark(page_idx, "", "");
                             if let Some(win) = self.window.as_ref() {
@@ -2129,21 +2144,20 @@ impl ApplicationHandler for BookApp {
                         let prev_subheading = self.app_config.bookplate_subheading.clone();
                         let prev_show_title = self.app_config.ex_libris_show_book_title;
                         let scale_factor = win.scale_factor() as f32;
-                        let fore_edge_tooltip = if self.hud.tool_mode == ToolMode::Read
-                            && !self.panning
-                        {
-                            self.fore_edge_hover.map(|hit| {
-                                (
-                                    hit.target_page,
-                                    egui::pos2(
-                                        self.cursor_pos.0 as f32 / scale_factor.max(0.5),
-                                        self.cursor_pos.1 as f32 / scale_factor.max(0.5),
-                                    ),
-                                )
-                            })
-                        } else {
-                            None
-                        };
+                        let fore_edge_tooltip =
+                            if self.hud.tool_mode == ToolMode::Read && !self.panning {
+                                self.fore_edge_hover.map(|hit| {
+                                    (
+                                        hit.target_page,
+                                        egui::pos2(
+                                            self.cursor_pos.0 as f32 / scale_factor.max(0.5),
+                                            self.cursor_pos.1 as f32 / scale_factor.max(0.5),
+                                        ),
+                                    )
+                                })
+                            } else {
+                                None
+                            };
                         let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
                             actions = build_hud(
                                 ui,
@@ -2194,7 +2208,8 @@ impl ApplicationHandler for BookApp {
                             self.bookplate_debounce_deadline =
                                 Some(Instant::now() + Duration::from_millis(250));
                         }
-                        egui_state.handle_platform_output(win.as_ref(), full_output.platform_output);
+                        egui_state
+                            .handle_platform_output(win.as_ref(), full_output.platform_output);
                         let ppp = full_output.pixels_per_point;
                         let jobs = self.egui_ctx.tessellate(full_output.shapes, ppp);
                         (jobs, full_output.textures_delta, ppp, actions)

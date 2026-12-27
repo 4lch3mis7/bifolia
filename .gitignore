@@ -1,5 +1,26 @@
+# Build artifacts
 /target/
+
+# Local databases & user data
 *.db
 *.db-shm
 *.db-wal
+*.sqlite*
+
+# Documents & native shared libraries
+*.pdf
+*.so
+*.dylib
+*.dll
+
+# Secrets & environment
+.env
+.env.*
+
+# Editor & OS files
+*.swp
+*.swo
+*~
 .DS_Store
+.vscode/
+.idea/

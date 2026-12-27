@@ -262,7 +262,12 @@ impl PageCache {
 
     /// Return the exact cached image for `index` at `width`/`height`, or the highest-resolution
     /// cached fallback for the same page index so zooming/resizing avoids blank flashes.
-    pub fn get_best_for_page(&mut self, index: usize, width: u32, height: u32) -> Option<Arc<RgbaImage>> {
+    pub fn get_best_for_page(
+        &mut self,
+        index: usize,
+        width: u32,
+        height: u32,
+    ) -> Option<Arc<RgbaImage>> {
         let exact = PageKey {
             index,
             width,
@@ -366,7 +371,11 @@ impl PageCache {
         {
             return;
         }
-        if self.cmd_tx.send(WorkerCommand::ExtractText { index }).is_ok() {
+        if self
+            .cmd_tx
+            .send(WorkerCommand::ExtractText { index })
+            .is_ok()
+        {
             self.text_in_flight.insert(index);
         }
     }
@@ -387,7 +396,8 @@ impl PageCache {
                         Ok((img, mips)) => {
                             // Always keep finished renders in the LRU for reuse,
                             // but only upload if they belong to the active generation.
-                            self.lru.put(item.key, (Arc::clone(&img), Arc::clone(&mips)));
+                            self.lru
+                                .put(item.key, (Arc::clone(&img), Arc::clone(&mips)));
                             if item.generation == self.generation {
                                 self.ready_queue.push_back((item.key, img, mips));
                             }
@@ -433,7 +443,12 @@ fn worker_loop(doc: &dyn Document, cmd_rx: &Receiver<WorkerCommand>, res_tx: &Se
         if pending_renders.is_empty() && pending_texts.is_empty() {
             match cmd_rx.recv() {
                 Ok(cmd) => {
-                    if !enqueue_worker_cmd(cmd, &mut latest_gen, &mut pending_renders, &mut pending_texts) {
+                    if !enqueue_worker_cmd(
+                        cmd,
+                        &mut latest_gen,
+                        &mut pending_renders,
+                        &mut pending_texts,
+                    ) {
                         break;
                     }
                 }
@@ -442,7 +457,12 @@ fn worker_loop(doc: &dyn Document, cmd_rx: &Receiver<WorkerCommand>, res_tx: &Se
         }
 
         while let Ok(cmd) = cmd_rx.try_recv() {
-            if !enqueue_worker_cmd(cmd, &mut latest_gen, &mut pending_renders, &mut pending_texts) {
+            if !enqueue_worker_cmd(
+                cmd,
+                &mut latest_gen,
+                &mut pending_renders,
+                &mut pending_texts,
+            ) {
                 return;
             }
         }
@@ -457,10 +477,12 @@ fn worker_loop(doc: &dyn Document, cmd_rx: &Receiver<WorkerCommand>, res_tx: &Se
             .or_else(|| (!pending_renders.is_empty()).then_some(0))
         {
             let (key, _priority, generation) = pending_renders.remove(pos);
-            let result = doc.render_page(key.index, key.width, key.height).map(|img| {
-                let mips = Arc::new(build_mip_chain_box(&img));
-                (Arc::new(img), mips)
-            });
+            let result = doc
+                .render_page(key.index, key.width, key.height)
+                .map(|img| {
+                    let mips = Arc::new(build_mip_chain_box(&img));
+                    (Arc::new(img), mips)
+                });
             if res_tx
                 .send(WorkerEvent::Page(RenderedPage {
                     key,
@@ -502,7 +524,10 @@ fn enqueue_worker_cmd(
             if generation == *latest_gen {
                 // Coalesce duplicate requests for the same page index inside this generation,
                 // keeping the latest size and highest priority.
-                if let Some(existing) = pending_renders.iter_mut().find(|(k, _, _)| k.index == key.index) {
+                if let Some(existing) = pending_renders
+                    .iter_mut()
+                    .find(|(k, _, _)| k.index == key.index)
+                {
                     existing.0 = key;
                     existing.1 = existing.1.max(priority);
                 } else {

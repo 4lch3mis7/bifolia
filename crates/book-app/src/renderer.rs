@@ -663,37 +663,38 @@ impl BookRenderer {
             bind_group_layouts: &[Some(&shadow_scene_bgl)],
             immediate_size: 0,
         });
-        let shadow_solid_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("shadow_solid pipeline"),
-            layout: Some(&shadow_solid_layout),
-            vertex: wgpu::VertexState {
-                module: &shadow_solid_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[Some(SolidVertex::LAYOUT)],
-                compilation_options: Default::default(),
-            },
-            fragment: None,
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState {
-                    constant: 2,
-                    slope_scale: 1.5,
-                    clamp: 0.0,
+        let shadow_solid_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("shadow_solid pipeline"),
+                layout: Some(&shadow_solid_layout),
+                vertex: wgpu::VertexState {
+                    module: &shadow_solid_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(SolidVertex::LAYOUT)],
+                    compilation_options: Default::default(),
                 },
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+                fragment: None,
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: Some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState {
+                        constant: 2,
+                        slope_scale: 1.5,
+                        clamp: 0.0,
+                    },
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
 
         let shadow_page_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shadow_page shader"),
@@ -1016,10 +1017,13 @@ impl BookRenderer {
             self.page_overlays.remove(&page_index);
             return;
         }
-        let slot = self.page_overlays.entry(page_index).or_insert_with(|| PageOverlayGpu {
-            highlight_view: create_overlay_target(&self.device, &format!("hl_{page_index}")),
-            ink_view: create_overlay_target(&self.device, &format!("ink_{page_index}")),
-        });
+        let slot = self
+            .page_overlays
+            .entry(page_index)
+            .or_insert_with(|| PageOverlayGpu {
+                highlight_view: create_overlay_target(&self.device, &format!("hl_{page_index}")),
+                ink_view: create_overlay_target(&self.device, &format!("ink_{page_index}")),
+            });
 
         let mut encoder = self
             .device
@@ -1094,7 +1098,10 @@ impl BookRenderer {
         self.queue.submit(std::iter::once(encoder.finish()));
     }
 
-    fn overlay_views_for(&self, page_index: Option<usize>) -> (&wgpu::TextureView, &wgpu::TextureView) {
+    fn overlay_views_for(
+        &self,
+        page_index: Option<usize>,
+    ) -> (&wgpu::TextureView, &wgpu::TextureView) {
         if let Some(idx) = page_index
             && let Some(slot) = self.page_overlays.get(&idx)
         {

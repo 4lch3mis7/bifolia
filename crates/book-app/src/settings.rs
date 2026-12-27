@@ -198,7 +198,12 @@ impl CameraState {
     }
 
     /// Update the live book footprint and viewport aspect so pan bounds stay exact.
-    pub fn set_frustum_context(&mut self, book_half_w: f32, book_half_h: f32, viewport_aspect: f32) {
+    pub fn set_frustum_context(
+        &mut self,
+        book_half_w: f32,
+        book_half_h: f32,
+        viewport_aspect: f32,
+    ) {
         if book_half_w.is_finite() && book_half_h.is_finite() && viewport_aspect.is_finite() {
             self.book_half_extents = Vec2::new(book_half_w.max(0.5), book_half_h.max(0.5));
             self.viewport_aspect = viewport_aspect.clamp(0.4, 4.0);
@@ -254,7 +259,8 @@ impl CameraState {
 
         // Smoothly re-center pan as zoom returns toward 1.0.
         if next_zoom < prev_zoom && prev_zoom > Self::MIN_ZOOM {
-            let ratio = ((next_zoom - Self::MIN_ZOOM) / (prev_zoom - Self::MIN_ZOOM)).clamp(0.0, 1.0);
+            let ratio =
+                ((next_zoom - Self::MIN_ZOOM) / (prev_zoom - Self::MIN_ZOOM)).clamp(0.0, 1.0);
             let pull = ratio.powf(0.85);
             self.target_pan *= pull;
         }
@@ -265,7 +271,8 @@ impl CameraState {
     /// Raycast an NDC point `(x, y) ∈ [-1, 1]` against horizontal plane `y = plane_y`
     /// using the **target** camera state (prevents lag/drift during rapid scrolling).
     fn raycast_target_plane_y(&self, ndc: Vec2, plane_y: f32) -> Option<Vec2> {
-        let (eye, target) = self.view_vectors_for(self.target_zoom, self.target_pan, self.target_tilt_deg);
+        let (eye, target) =
+            self.view_vectors_for(self.target_zoom, self.target_pan, self.target_tilt_deg);
         let view = glam::Mat4::look_at_rh(eye, target, Vec3::Y);
         let proj = glam::Mat4::perspective_rh(
             Self::fov_y_for(self.target_zoom),
@@ -438,7 +445,8 @@ impl CameraState {
         let margin_x = book_hw * 0.04 * margin_fade;
 
         let offset_factor = 1.0 - smoothstep_f32(1.0, 1.35, z);
-        let framing_z = Self::FRAMING_Z_OFFSET * offset_factor - 0.024 * tilt.sin() * (1.0 - offset_factor);
+        let framing_z =
+            Self::FRAMING_Z_OFFSET * offset_factor - 0.024 * tilt.sin() * (1.0 - offset_factor);
 
         let max_pan_x = (book_hw + margin_x - half_vis_w).max(0.0);
         // Asymmetric Z bounds relative to framing_z so top and bottom edges both reach HUD clearance.

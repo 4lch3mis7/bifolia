@@ -75,10 +75,7 @@ pub fn raycast_open_pages(
     const U_STEPS: usize = 24;
     let mut best: Option<(f32, PageHit)> = None;
 
-    for (page_opt, base_y, is_right) in [
-        (left_page, y_left, false),
-        (right_page, y_right, true),
-    ] {
+    for (page_opt, base_y, is_right) in [(left_page, y_left, false), (right_page, y_right, true)] {
         let Some(page_index) = page_opt else {
             continue;
         };
@@ -200,10 +197,9 @@ pub fn raycast_fore_edge(
             let p10 = Vec3::new(x1, y1, -half_h);
             let p11 = Vec3::new(x1, y1, half_h);
 
-            for (v0, v1, v2, sd0, sd1, sd2) in [
-                (p00, p01, p10, s0, s0, s1),
-                (p10, p01, p11, s1, s0, s1),
-            ] {
+            for (v0, v1, v2, sd0, sd1, sd2) in
+                [(p00, p01, p10, s0, s0, s1), (p10, p01, p11, s1, s0, s1)]
+            {
                 if let Some((t, b1, b2)) = moller_trumbore(near, dir, v0, v1, v2)
                     && best.is_none_or(|(best_t, _)| t < best_t)
                 {
@@ -246,13 +242,7 @@ fn unproject(inv_vp: Mat4, ndc: Vec3) -> Option<Vec3> {
 }
 
 /// Standard double-sided Möller–Trumbore ray-triangle intersection returning `(t, b1, b2)`.
-fn moller_trumbore(
-    orig: Vec3,
-    dir: Vec3,
-    v0: Vec3,
-    v1: Vec3,
-    v2: Vec3,
-) -> Option<(f32, f32, f32)> {
+fn moller_trumbore(orig: Vec3, dir: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> Option<(f32, f32, f32)> {
     let e1 = v1 - v0;
     let e2 = v2 - v0;
     let pvec = dir.cross(e2);

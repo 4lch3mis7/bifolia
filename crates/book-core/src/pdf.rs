@@ -92,12 +92,13 @@ impl<'a> PdfDocument<'a> {
     pub fn open(pdfium: &'a Pdfium, path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let sha256 = compute_file_sha256(&path)?;
-        let doc = pdfium
-            .load_pdf_from_file(&path, None)
-            .map_err(|err| CoreError::OpenDocument {
-                path: path.clone(),
-                detail: err.to_string(),
-            })?;
+        let doc =
+            pdfium
+                .load_pdf_from_file(&path, None)
+                .map_err(|err| CoreError::OpenDocument {
+                    path: path.clone(),
+                    detail: err.to_string(),
+                })?;
 
         let title = doc
             .metadata()
@@ -249,9 +250,7 @@ impl Document for PdfDocument<'_> {
             let Some(ch) = ch_obj.unicode_char() else {
                 continue;
             };
-            let bounds = ch_obj
-                .loose_bounds()
-                .or_else(|_| ch_obj.tight_bounds());
+            let bounds = ch_obj.loose_bounds().or_else(|_| ch_obj.tight_bounds());
             let Ok(b) = bounds else {
                 continue;
             };

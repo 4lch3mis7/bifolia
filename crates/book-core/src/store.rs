@@ -67,7 +67,10 @@ impl AppConfig {
         match serde_json::from_str::<Self>(&raw) {
             Ok(cfg) => cfg,
             Err(err) => {
-                log::warn!("failed to parse '{}': {err}; using defaults", path.display());
+                log::warn!(
+                    "failed to parse '{}': {err}; using defaults",
+                    path.display()
+                );
                 Self::default()
             }
         }
@@ -83,8 +86,8 @@ impl AppConfig {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let json =
+            serde_json::to_string_pretty(self).map_err(|e| CoreError::Storage(e.to_string()))?;
         std::fs::write(path, json)?;
         Ok(())
     }
@@ -378,7 +381,10 @@ pub fn default_data_dir() -> PathBuf {
     if let Ok(home) = std::env::var("HOME")
         && !home.trim().is_empty()
     {
-        return PathBuf::from(home).join(".local").join("share").join("bifolia");
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("bifolia");
     }
     PathBuf::from("bifolia")
 }
@@ -471,7 +477,10 @@ mod tests {
     #[test]
     fn progress_round_trip_and_isolation() {
         let store = ReaderStore::open_in_memory().unwrap();
-        assert_eq!(store.load_progress("doc_a").unwrap(), ReadingProgress::default());
+        assert_eq!(
+            store.load_progress("doc_a").unwrap(),
+            ReadingProgress::default()
+        );
 
         let prog_a = ReadingProgress {
             spread_index: 7,
@@ -479,7 +488,10 @@ mod tests {
         };
         store.save_progress("doc_a", prog_a).unwrap();
         assert_eq!(store.load_progress("doc_a").unwrap(), prog_a);
-        assert_eq!(store.load_progress("doc_b").unwrap(), ReadingProgress::default());
+        assert_eq!(
+            store.load_progress("doc_b").unwrap(),
+            ReadingProgress::default()
+        );
 
         let updated = ReadingProgress {
             spread_index: 12,
@@ -492,7 +504,9 @@ mod tests {
     #[test]
     fn bookmarks_add_list_remove() {
         let store = ReaderStore::open_in_memory().unwrap();
-        let id1 = store.add_bookmark("sha_1", 10, "Chapter 2", "Key diagram").unwrap();
+        let id1 = store
+            .add_bookmark("sha_1", 10, "Chapter 2", "Key diagram")
+            .unwrap();
         let _id2 = store.add_bookmark("sha_1", 2, "Intro", "").unwrap();
         let _other = store.add_bookmark("sha_2", 5, "Other book", "").unwrap();
 
@@ -511,10 +525,8 @@ mod tests {
 
     #[test]
     fn migrate_legacy_db_copies_once_when_new_missing() {
-        let base = std::env::temp_dir().join(format!(
-            "bifolia_migrate_test_{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("bifolia_migrate_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let old_db = base.join("3d_book_reader").join("reader.db");
         let new_db = base.join("bifolia").join("reader.db");

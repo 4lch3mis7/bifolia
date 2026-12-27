@@ -22,11 +22,7 @@ pub const INK_PALETTE: [(&str, [u8; 4]); 4] = [
 ];
 
 /// Available pen stroke widths in normalized UV height units.
-pub const PEN_WIDTHS: [(&str, f32); 3] = [
-    ("Fine", 0.0028),
-    ("Med", 0.0048),
-    ("Bold", 0.0080),
-];
+pub const PEN_WIDTHS: [(&str, f32); 3] = [("Fine", 0.0028), ("Med", 0.0048), ("Bold", 0.0080)];
 
 /// Active collapsible drawer in the floating HUD.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -414,7 +410,10 @@ pub fn build_hud(
                         "Notes".to_string()
                     };
                     if ui
-                        .selectable_label(hud.active_panel == Some(HudPanel::Bookmarks), notes_label)
+                        .selectable_label(
+                            hud.active_panel == Some(HudPanel::Bookmarks),
+                            notes_label,
+                        )
                         .on_hover_text("Bookmarks, annotations & export")
                         .clicked()
                     {
@@ -493,7 +492,11 @@ pub fn build_hud(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
 
-                        if ui.button("‹").on_hover_text("Previous spread (←)").clicked() {
+                        if ui
+                            .button("‹")
+                            .on_hover_text("Previous spread (←)")
+                            .clicked()
+                        {
                             actions.push(HudAction::PrevPage);
                         }
 
@@ -585,9 +588,7 @@ pub fn build_hud(
             HudPanel::Toc | HudPanel::Search | HudPanel::Desk => {
                 (Align2::LEFT_TOP, Vec2::new(14.0, 56.0))
             }
-            HudPanel::Bookmarks | HudPanel::Settings => {
-                (Align2::RIGHT_TOP, Vec2::new(-14.0, 56.0))
-            }
+            HudPanel::Bookmarks | HudPanel::Settings => (Align2::RIGHT_TOP, Vec2::new(-14.0, 56.0)),
         };
         egui::Area::new(egui::Id::unique("hud_floating_drawer"))
             .anchor(anchor, offset)
@@ -644,12 +645,7 @@ fn draw_toc_panel(ui: &mut egui::Ui, toc: &[TocEntry], actions: &mut Vec<HudActi
     });
 }
 
-fn draw_toc_entry(
-    ui: &mut egui::Ui,
-    entry: &TocEntry,
-    depth: usize,
-    actions: &mut Vec<HudAction>,
-) {
+fn draw_toc_entry(ui: &mut egui::Ui, entry: &TocEntry, depth: usize, actions: &mut Vec<HudAction>) {
     let indent = (depth as f32 * 14.0).min(70.0);
     let label = if entry.title.trim().is_empty() {
         format!("Page {}", entry.page_index + 1)
@@ -909,13 +905,21 @@ fn draw_notes_panel(
                         format!("{} · p. {}", bm.label, bm.page_index + 1)
                     };
                     if ui
-                        .link(RichText::new(title).color(Color32::from_rgb(246, 236, 220)).strong())
+                        .link(
+                            RichText::new(title)
+                                .color(Color32::from_rgb(246, 236, 220))
+                                .strong(),
+                        )
                         .clicked()
                     {
                         actions.push(HudAction::JumpToPage(bm.page_index));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("×").on_hover_text("Delete bookmark").clicked() {
+                        if ui
+                            .small_button("×")
+                            .on_hover_text("Delete bookmark")
+                            .clicked()
+                        {
                             actions.push(HudAction::RemoveBookmark(bm.id));
                         }
                     });
@@ -957,7 +961,11 @@ fn draw_notes_panel(
                         }
                     };
                     if ui
-                        .link(RichText::new(label).color(Color32::from_rgb(246, 236, 220)).strong())
+                        .link(
+                            RichText::new(label)
+                                .color(Color32::from_rgb(246, 236, 220))
+                                .strong(),
+                        )
                         .clicked()
                     {
                         actions.push(HudAction::JumpToPage(ann.page_index));
@@ -1017,11 +1025,8 @@ fn draw_view_panel(
     );
     ui.small("0° = overhead · 14° = classic reading · 35°+ = angled desk");
     ui.add_space(6.0);
-    ui.checkbox(
-        &mut settings.invert_touchpad_swipe,
-        "Invert touchpad swipe",
-    )
-    .on_hover_text("Flip two-finger horizontal swipe direction for Wayland natural scroll");
+    ui.checkbox(&mut settings.invert_touchpad_swipe, "Invert touchpad swipe")
+        .on_hover_text("Flip two-finger horizontal swipe direction for Wayland natural scroll");
 
     ui.add_space(8.0);
     ui.separator();

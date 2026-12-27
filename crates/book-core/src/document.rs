@@ -68,7 +68,9 @@ impl PageTextLayer {
             if let Some(prev_r) = word_rect {
                 let prev_mid_y = (prev_r.y0 + prev_r.y1) * 0.5;
                 let curr_mid_y = (cb.rect.y0 + cb.rect.y1) * 0.5;
-                let line_h = (prev_r.y1 - prev_r.y0).max(cb.rect.y1 - cb.rect.y0).max(0.008);
+                let line_h = (prev_r.y1 - prev_r.y0)
+                    .max(cb.rect.y1 - cb.rect.y0)
+                    .max(0.008);
                 let line_jump = (curr_mid_y - prev_mid_y).abs() > line_h * 0.75;
                 let horiz_gap = cb.rect.x0 - prev_r.x1 > line_h * 0.9;
                 if (line_jump || horiz_gap)
@@ -389,7 +391,10 @@ mod tests {
         let layer = PageTextLayer::from_chars(chars);
         assert_eq!(layer.words.len(), 3);
         assert_eq!(layer.words[0].text, "Hi");
-        assert_eq!(layer.word_at(0.11, 0.11).map(|w| w.text.as_str()), Some("Hi"));
+        assert_eq!(
+            layer.word_at(0.11, 0.11).map(|w| w.text.as_str()),
+            Some("Hi")
+        );
 
         let (rects, text) = layer.selection_between(0, 6);
         assert_eq!(rects.len(), 2); // two clean per-line rects, never merged vertically

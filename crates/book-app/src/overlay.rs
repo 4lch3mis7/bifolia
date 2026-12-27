@@ -69,12 +69,30 @@ pub fn push_rect_quad(verts: &mut Vec<OverlayVertex>, rect: NormalizedRect, colo
         return;
     }
     verts.extend_from_slice(&[
-        OverlayVertex { uv: [x0, y0], color },
-        OverlayVertex { uv: [x1, y0], color },
-        OverlayVertex { uv: [x1, y1], color },
-        OverlayVertex { uv: [x0, y0], color },
-        OverlayVertex { uv: [x1, y1], color },
-        OverlayVertex { uv: [x0, y1], color },
+        OverlayVertex {
+            uv: [x0, y0],
+            color,
+        },
+        OverlayVertex {
+            uv: [x1, y0],
+            color,
+        },
+        OverlayVertex {
+            uv: [x1, y1],
+            color,
+        },
+        OverlayVertex {
+            uv: [x0, y0],
+            color,
+        },
+        OverlayVertex {
+            uv: [x1, y1],
+            color,
+        },
+        OverlayVertex {
+            uv: [x0, y1],
+            color,
+        },
     ]);
 }
 

@@ -127,9 +127,21 @@ pub fn generate_walnut_textures(size: u32) -> WalnutTextures {
     let mut roughness = RgbaImage::new(n as u32, n as u32);
 
     // Base espresso-walnut endpoints in sRGB (texture format is Rgba8UnormSrgb).
-    let dark = [srgb_u8_to_f32(0x2A), srgb_u8_to_f32(0x1D), srgb_u8_to_f32(0x15)]; // #2A1D15
-    let rich = [srgb_u8_to_f32(0x3D), srgb_u8_to_f32(0x29), srgb_u8_to_f32(0x1D)]; // #3D291D
-    let pore_tint = [srgb_u8_to_f32(0x1B), srgb_u8_to_f32(0x12), srgb_u8_to_f32(0x0D)];
+    let dark = [
+        srgb_u8_to_f32(0x2A),
+        srgb_u8_to_f32(0x1D),
+        srgb_u8_to_f32(0x15),
+    ]; // #2A1D15
+    let rich = [
+        srgb_u8_to_f32(0x3D),
+        srgb_u8_to_f32(0x29),
+        srgb_u8_to_f32(0x1D),
+    ]; // #3D291D
+    let pore_tint = [
+        srgb_u8_to_f32(0x1B),
+        srgb_u8_to_f32(0x12),
+        srgb_u8_to_f32(0x0D),
+    ];
 
     let inv_n = 1.0 / n as f32;
     let tau = std::f32::consts::TAU;
@@ -268,7 +280,9 @@ pub fn generate_endpaper_texture(
     let olive = [0.290_f32, 0.329, 0.208]; // #4A5435
     let cream = [0.851_f32, 0.773, 0.627]; // #D9C5A0
     let espresso = [0.137_f32, 0.106, 0.086]; // #231B16
-    let palette = [slate_teal, espresso, ochre, cream, olive, espresso, slate_teal, cream, ochre, olive];
+    let palette = [
+        slate_teal, espresso, ochre, cream, olive, espresso, slate_teal, cream, ochre, olive,
+    ];
     let num_bands = palette.len() as f32;
 
     let inv_w = 1.0 / w as f32;
@@ -288,7 +302,8 @@ pub fn generate_endpaper_texture(
             let y_raked = v + comb_primary + comb_teeth + comb_fine + organic;
 
             // Step 2: Secondary perpendicular wave warp (flowing bouquet curl).
-            let u_warp = u + (y_raked * 3.5 * tau).sin() * 0.085 + (y_raked * 7.0 * tau).cos() * 0.032;
+            let u_warp =
+                u + (y_raked * 3.5 * tau).sin() * 0.085 + (y_raked * 7.0 * tau).cos() * 0.032;
             let v_final = y_raked + (u_warp * 5.0 * tau).sin() * 0.048;
 
             // Sample alternating horizontal pigment bands sharply with crisp vein edges.
@@ -553,7 +568,11 @@ fn draw_filled_rect(img: &mut RgbaImage, x0: i32, y0: i32, x1: i32, y1: i32, col
     let (w, h) = img.dimensions();
     for y in y0.max(0)..y1.min(h as i32) {
         for x in x0.max(0)..x1.min(w as i32) {
-            img.put_pixel(x as u32, y as u32, image::Rgba([color[0], color[1], color[2], 255]));
+            img.put_pixel(
+                x as u32,
+                y as u32,
+                image::Rgba([color[0], color[1], color[2], 255]),
+            );
         }
     }
 }
@@ -628,10 +647,11 @@ fn contains_devanagari(s: &str) -> bool {
 
 fn preferred_devanagari_family(font_system: &FontSystem) -> Option<&'static str> {
     let has_family = |target: &str| {
-        font_system
-            .db()
-            .faces()
-            .any(|f| f.families.iter().any(|(name, _)| name.eq_ignore_ascii_case(target)))
+        font_system.db().faces().any(|f| {
+            f.families
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(target))
+        })
     };
     if has_family("Noto Serif Devanagari") {
         Some("Noto Serif Devanagari")
@@ -895,7 +915,15 @@ fn draw_buffer_centered(
         return false;
     }
     let origin_y = top_y + (avail_h - content_h) * 0.5;
-    draw_buffer_at_top(img, font_system, swash_cache, buffer, left_x, origin_y, ink_rgb)
+    draw_buffer_at_top(
+        img,
+        font_system,
+        swash_cache,
+        buffer,
+        left_x,
+        origin_y,
+        ink_rgb,
+    )
 }
 
 fn draw_buffer_at_top(
@@ -1016,7 +1044,10 @@ mod tests {
         assert_eq!(clean_bookplate_title("संगीत"), "संगीत");
         assert_eq!(clean_bookplate_title("My Book.PDF"), "My Book");
         assert_eq!(clean_bookplate_title("notes.epub"), "notes");
-        assert_eq!(clean_bookplate_title("Dr. Smith Vol. 2"), "Dr. Smith Vol. 2");
+        assert_eq!(
+            clean_bookplate_title("Dr. Smith Vol. 2"),
+            "Dr. Smith Vol. 2"
+        );
         assert_eq!(clean_bookplate_title("   .pdf  "), "Personal Library");
         assert_eq!(clean_bookplate_title(""), "Personal Library");
     }
@@ -1041,7 +1072,10 @@ mod tests {
                 }
             }
         }
-        assert!(dark_pixels > 50, "expected shaped bookplate ink pixels, got {dark_pixels}");
+        assert!(
+            dark_pixels > 50,
+            "expected shaped bookplate ink pixels, got {dark_pixels}"
+        );
     }
 
     #[test]
