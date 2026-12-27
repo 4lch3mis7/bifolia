@@ -180,6 +180,23 @@ impl CameraState {
     const BASE_DISTANCE: f32 = 4.06;
     const FRAMING_Z_OFFSET: f32 = 0.095;
 
+    /// Vertical field of view (in radians) for a given optical zoom level.
+    /// Keeps the camera at `BASE_DISTANCE` so viewing angle never changes when zooming.
+    pub fn fov_y_for(zoom: f32) -> f32 {
+        let safe_zoom = if zoom.is_finite() {
+            zoom.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM)
+        } else {
+            Self::MIN_ZOOM
+        };
+        let half_base = (Self::FOV_DEG * 0.5).to_radians();
+        2.0 * (half_base.tan() / safe_zoom).atan()
+    }
+
+    /// Active interpolated vertical field of view in radians.
+    pub fn fov_y_rad(&self) -> f32 {
+        Self::fov_y_for(self.zoom)
+    }
+
     /// Update the live book footprint and viewport aspect so pan bounds stay exact.
     pub fn set_frustum_context(&mut self, book_half_w: f32, book_half_h: f32, viewport_aspect: f32) {
         if book_half_w.is_finite() && book_half_h.is_finite() && viewport_aspect.is_finite() {
@@ -251,7 +268,7 @@ impl CameraState {
         let (eye, target) = self.view_vectors_for(self.target_zoom, self.target_pan, self.target_tilt_deg);
         let view = glam::Mat4::look_at_rh(eye, target, Vec3::Y);
         let proj = glam::Mat4::perspective_rh(
-            Self::FOV_DEG.to_radians(),
+            Self::fov_y_for(self.target_zoom),
             self.viewport_aspect.max(0.4),
             0.1,
             40.0,
@@ -356,7 +373,9 @@ impl CameraState {
         let framing_z = Self::FRAMING_Z_OFFSET * offset_factor + persp_midpoint;
 
         let base_target = Vec3::new(0.0, 0.05, framing_z);
-        let distance = (Self::BASE_DISTANCE / safe_zoom).max(0.5);
+        // Optical FOV zoom: keep eye distance fixed so viewing angle and fore-edge
+        // visibility remain identical across all zoom levels (zero parallax occlusion).
+        let distance = Self::BASE_DISTANCE;
         // Keep a tiny z component at 0° so `look_at_rh` with `Vec3::Y` stays non-singular.
         let z_offset = (distance * tilt.sin()).max(0.02);
         let y_offset = distance * tilt.cos();
@@ -404,8 +423,8 @@ impl CameraState {
         .clamp(Self::MIN_TILT_DEG, Self::MAX_TILT_DEG)
         .to_radians();
 
-        let distance = (Self::BASE_DISTANCE / z).max(0.5);
-        let half_vis_h = distance * (Self::FOV_DEG * 0.5).to_radians().tan();
+        let distance = Self::BASE_DISTANCE;
+        let half_vis_h = distance * (Self::fov_y_for(z) * 0.5).tan();
         let half_vis_w = half_vis_h * self.viewport_aspect.max(0.4);
         let half_vis_z = half_vis_h / tilt.cos().max(0.35);
 
@@ -494,5 +513,24 @@ mod tests {
         cam.target_zoom = 1.4;
         let (_, t2) = cam.view_vectors();
         assert!(t2.z.abs() < 0.02); // faded cleanly to geometric book center
+    }
+
+    #[test]
+    fn optical_fov_zoom_keeps_distance_constant_and_narrows_fov() {
+        let mut cam = CameraState::default();
+        let (eye1, target1) = cam.view_vectors();
+        let dist1 = (eye1 - target1).length();
+        let fov1 = cam.fov_y_rad();
+
+        cam.zoom = 2.0;
+        cam.target_zoom = 2.0;
+        let (eye2, target2) = cam.view_vectors();
+        let dist2 = (eye2 - target2).length();
+        let fov2 = cam.fov_y_rad();
+
+        assert!((dist1 - dist2).abs() < 1e-4);
+        assert!(fov2 < fov1);
+        let half_tan_ratio = (fov1 * 0.5).tan() / (fov2 * 0.5).tan();
+        assert!((half_tan_ratio - 2.0).abs() < 1e-4);
     }
 }

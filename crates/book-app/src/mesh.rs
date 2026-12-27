@@ -107,17 +107,45 @@ pub struct StackMetrics {
 }
 
 impl StackMetrics {
-    /// Sub-linear book thickness scaling so thin PDFs stay slim while 300+ page books look substantial.
+    /// Sub-linear book thickness scaling with a wide Archive.org-style outward terrace
+    /// (`fan_width ≈ 2.5x * stack_height`) so layered edges stay clearly visible at all zooms.
     pub fn compute(page_w: f32, page_h: f32, total_pages: usize, left_stack_pages: f32) -> Self {
         let total_f = total_pages.max(1) as f32;
-        let book_scale = (total_f.sqrt() / 18.0).clamp(0.18, 1.0);
-        let max_total_h = 0.165 * book_scale;
-        let max_fan_w = page_w * 0.056 * book_scale;
+        let book_scale = (total_f.sqrt() / 16.0).clamp(0.22, 1.0);
+        let max_fan_w = page_w * 0.092 * book_scale;
+        let max_total_h = max_fan_w / 2.5;
+        let min_fan_w = page_w * 0.006;
 
         let left_pages = left_stack_pages.clamp(0.0, total_f);
         let right_pages = (total_f - left_pages).max(0.0);
         let left_ratio = left_pages / total_f;
         let right_ratio = right_pages / total_f;
+
+        let left_fan_w = if left_pages < 0.5 {
+            0.0
+        } else if left_pages >= 2.0 {
+            (max_fan_w * left_ratio).max(min_fan_w)
+        } else {
+            max_fan_w * left_ratio
+        };
+        let right_fan_w = if right_pages < 0.5 {
+            0.0
+        } else if right_pages >= 2.0 {
+            (max_fan_w * right_ratio).max(min_fan_w)
+        } else {
+            max_fan_w * right_ratio
+        };
+
+        let left_h = if left_pages < 0.5 {
+            0.0
+        } else {
+            (max_total_h * left_ratio).max(left_fan_w / 2.5)
+        };
+        let right_h = if right_pages < 0.5 {
+            0.0
+        } else {
+            (max_total_h * right_ratio).max(right_fan_w / 2.5)
+        };
 
         Self {
             book_scale,
@@ -125,14 +153,14 @@ impl StackMetrics {
             max_fan_w,
             left_ratio,
             right_ratio,
-            left_h: max_total_h * left_ratio,
-            right_h: max_total_h * right_ratio,
-            left_fan_w: max_fan_w * left_ratio,
-            right_fan_w: max_fan_w * right_ratio,
+            left_h,
+            right_h,
+            left_fan_w,
+            right_fan_w,
             left_pages,
             right_pages,
             // Always frame the widest possible fanned stack cleanly inside the leather overhang.
-            cover_pad_x: max_fan_w + page_w * 0.036,
+            cover_pad_x: max_fan_w.max(min_fan_w) + page_w * 0.036,
             cover_pad_z: page_h * 0.035,
         }
     }
@@ -924,11 +952,13 @@ mod tests {
     #[test]
     fn stack_metrics_scales_sublinearly_and_splits_spread() {
         let thin = StackMetrics::compute(1.25, 1.62, 5, 0.0);
-        let thick = StackMetrics::compute(1.25, 1.62, 360, 0.0);
-        assert!((thin.book_scale - 0.18).abs() < 1e-4);
+        let thick = StackMetrics::compute(1.25, 1.62, 317, 0.0);
+        assert!((thin.book_scale - 0.22).abs() < 1e-4);
         assert!((thick.book_scale - 1.0).abs() < 1e-4);
         assert!(thick.max_total_h > thin.max_total_h * 4.0);
         assert!(thick.max_fan_w > thin.max_fan_w * 4.0);
+        assert!((thick.max_fan_w / thick.max_total_h - 2.5).abs() < 1e-4);
+        assert!(thick.max_fan_w / 1.25 > 0.085 && thick.max_fan_w / 1.25 < 0.10);
         assert!(thick.cover_pad_x > thick.max_fan_w);
 
         // Spread 0 (inside front cover): left stack empty, right stack full.
@@ -937,10 +967,19 @@ mod tests {
         assert!((thick.right_ratio - 1.0).abs() < 1e-5);
 
         // Back cover spread: right stack empty, left stack full.
-        let end = StackMetrics::compute(1.25, 1.62, 360, 360.0);
+        let end = StackMetrics::compute(1.25, 1.62, 317, 317.0);
         assert_eq!(end.right_h, 0.0);
         assert_eq!(end.right_fan_w, 0.0);
         assert!((end.left_ratio - 1.0).abs() < 1e-5);
+
+        // Page 84/317: left ~26.5%, right ~2.77x wider than left.
+        let p84 = StackMetrics::compute(1.25, 1.62, 317, 84.0);
+        assert!((p84.right_fan_w / p84.left_fan_w - (233.0 / 84.0)).abs() < 1e-3);
+
+        // Minimum terrace whenever a side has >= 2 pages.
+        let edge = StackMetrics::compute(1.25, 1.62, 400, 2.0);
+        assert!(edge.left_fan_w >= 1.25 * 0.006 - 1e-5);
+        assert!(edge.left_h >= edge.left_fan_w / 2.5 - 1e-5);
 
         // Mid-book split.
         let mid = StackMetrics::compute(1.25, 1.62, 200, 100.0);

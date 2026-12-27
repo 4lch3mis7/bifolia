@@ -1274,7 +1274,7 @@ impl BookRenderer {
         let aspect = self.config.width.max(1) as f32 / self.config.height.max(1) as f32;
         let (camera_pos, target) = frame.camera.view_vectors();
         let view = Mat4::look_at_rh(camera_pos, target, Vec3::Y);
-        let proj = Mat4::perspective_rh(CameraState::FOV_DEG.to_radians(), aspect, 0.1, 40.0);
+        let proj = Mat4::perspective_rh(frame.camera.fov_y_rad(), aspect, 0.1, 40.0);
         let view_proj = proj * view;
         self.last_view_proj = view_proj;
         self.last_page_dims = (page_w, PAGE_HEIGHT, y_left, y_right);
