@@ -1,4 +1,5 @@
-// 3D page-curl shader with finite-difference surface normals and dual-face texture sampling.
+// 3D page-curl shader with physical resting arch, finite-difference normals,
+// dual-face texture sampling, and analytical spine-gutter ambient occlusion.
 
 struct SceneUniform {
     view_proj: mat4x4<f32>,
@@ -12,7 +13,7 @@ struct PageUniform {
     // x: page_width, y: page_height, z: base_y_right, w: base_y_left
     dims: vec4<f32>,
     // x: curl_t in [0.0, 1.0] (0 = flat right, 1 = flat left)
-    // y: curl_strength (0 = static resting page with gentle spine arch, 1 = full turning curl)
+    // y: curl_strength (0 = resting curved page, 1 = full turning curl)
     // z: drag_bias in [-1.0, 1.0] (shifts twist between top and bottom corners)
     // w: spine_arch_height
     curl: vec4<f32>,
@@ -45,6 +46,17 @@ struct VertexOutput {
 
 const PI: f32 = 3.14159265;
 
+// Realistic open-book resting page curve:
+// - Dips into the center spine crevice near u = 0
+// - Rises smoothly across the inner third (peak around u ~ 0.30)
+// - Settles cleanly to 0 at the outer page edge (u = 1) onto the page stack
+fn resting_arch(u: f32, arch_h: f32) -> f32 {
+    let s = clamp(u, 0.0, 1.0);
+    let crest = pow(max(s, 0.0001), 0.58) * pow(max(1.0 - s, 0.0), 1.35) * 3.1;
+    let spine_dip = -0.34 * pow(1.0 - s, 8.0);
+    return (crest + spine_dip) * arch_h;
+}
+
 fn curl_position(u: f32, v: f32) -> vec3<f32> {
     let page_w = page.dims.x;
     let page_h = page.dims.y;
@@ -62,12 +74,12 @@ fn curl_position(u: f32, v: f32) -> vec3<f32> {
     // Base hinge angle: 0 on right (+X), PI on left (-X).
     let base_theta = t * PI;
 
-    // Conical corner twist: when flipping, the dragged corner leads slightly behind/ahead.
+    // Conical corner twist: when flipping, the dragged corner leads smoothly.
     let v_centered = v - 0.5;
     let lift = sin(base_theta) * curl_strength;
-    let corner_twist = drag_bias * v_centered * u * lift * 0.42;
+    let corner_twist = drag_bias * v_centered * u * lift * 0.44;
 
-    // Subtle cylindrical curl wave along u so the middle of the page arches naturally.
+    // Smooth cylindrical curl wave along u so the middle of the page arches naturally.
     let bend = u * u * lift * 0.65;
     let theta = clamp(base_theta - bend + corner_twist, 0.0, PI);
 
@@ -75,12 +87,11 @@ fn curl_position(u: f32, v: f32) -> vec3<f32> {
     let x = cos(theta) * radius;
     var y = base_y + sin(theta) * radius;
 
-    // Resting book gutter curve: pages bow softly upward out of the spine crevice.
-    let resting_arch = sin(clamp(u, 0.0, 1.0) * PI * 0.92) * arch_h * (1.0 - lift * 0.6);
-    y += resting_arch;
+    // Apply exact resting curve at t=0 and t=1 so turning pages match resting stacks with zero pop.
+    y += resting_arch(u, arch_h) * (1.0 - lift * 0.72);
 
-    // Extra billowing lift on turning sheet so it clears the stack cleanly with zero z-fighting.
-    y += lift * (0.015 + 0.045 * u * (1.0 - u));
+    // Extra billowing lift on the active turning sheet so it clears the resting stacks cleanly.
+    y += lift * (0.012 + 0.042 * u * (1.0 - u));
 
     // Tiny longitudinal curl ripple along z proportional to lift.
     let z_base = (v - 0.5) * page_h;
@@ -98,7 +109,6 @@ fn vs_main(in: VertexInput) -> VertexOutput {
 
     let p = curl_position(u, v);
 
-    // One-sided finite differences stay safely inside the domain and avoid boundary flips.
     let p_u = select(
         p - curl_position(u - eps, v),
         curl_position(u + eps, v) - p,
@@ -110,7 +120,6 @@ fn vs_main(in: VertexInput) -> VertexOutput {
         v + eps <= 1.0,
     );
 
-    // For flat right page (t = 0): p_u ≈ (+1, 0, 0), p_v ≈ (0, 0, +1) -> cross(p_v, p_u) ≈ (0, +1, 0).
     let n = normalize(cross(p_v, p_u));
 
     var out: VertexOutput;
@@ -132,7 +141,6 @@ fn fs_main(
     if is_front {
         albedo = textureSample(front_tex, page_sampler, in.uv).rgb;
     } else {
-        // Mirror horizontally so the back face reads left-to-right when turned over to the left stack.
         let back_uv = vec2<f32>(1.0 - in.uv.x, in.uv.y);
         albedo = textureSample(back_tex, page_sampler, back_uv).rgb;
         n = -n;
@@ -140,10 +148,13 @@ fn fs_main(
 
     albedo *= page.paper_tint.rgb;
 
-    // Subtle ambient occlusion darkening in the center spine gutter.
-    let gutter_ao = mix(1.0 - page.paper_tint.w, 1.0, smoothstep(0.0, 0.14, in.uv.x));
+    // Two-scale analytical spine-gutter ambient occlusion:
+    // tight deep crevice shadow + broader curvature occlusion in the inner third.
+    let crease = mix(0.45, 1.0, smoothstep(0.0, 0.045, in.uv.x));
+    let broad_gutter = mix(1.0 - page.paper_tint.w, 1.0, smoothstep(0.0, 0.22, in.uv.x));
+    let gutter_ao = crease * broad_gutter;
     let lift_factor = sin(clamp(page.curl.x, 0.0, 1.0) * PI) * page.curl.y;
-    let ao = mix(gutter_ao, 1.0, lift_factor * 0.55);
+    let ao = mix(gutter_ao, 1.0, lift_factor * 0.65);
 
     let l = normalize(scene.light_dir.xyz);
     let v = normalize(scene.camera_pos.xyz - in.world_pos);
@@ -152,7 +163,7 @@ fn fs_main(
     let ndl = max(dot(n, l), 0.0);
     let ambient = scene.ambient_color.rgb * albedo * ao;
     let diffuse = scene.light_color.rgb * albedo * ndl * ao * 0.90;
-    let spec = scene.light_color.rgb * pow(max(dot(n, h), 0.0), 36.0) * 0.05 * (0.4 + lift_factor * 0.6);
+    let spec = scene.light_color.rgb * pow(max(dot(n, h), 0.0), 36.0) * 0.04 * (0.3 + lift_factor * 0.7);
 
     return vec4<f32>(ambient + diffuse + spec, 1.0);
 }

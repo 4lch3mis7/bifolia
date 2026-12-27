@@ -38,6 +38,13 @@ struct PageUniform {
     paper_tint: [f32; 4],
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+struct PostUniform {
+    /// x: exposure, y: vignette_strength, z: needs_manual_srgb, w: unused
+    params: [f32; 4],
+}
+
 /// Parameters describing the current frame's 3D book state.
 #[derive(Clone, Copy, Debug)]
 pub struct BookFrame {
@@ -72,6 +79,8 @@ pub struct BookRenderer {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     depth_view: wgpu::TextureView,
+    hdr_msaa_view: wgpu::TextureView,
+    hdr_resolve_view: wgpu::TextureView,
 
     scene_uniform_buffer: wgpu::Buffer,
     scene_bind_group: wgpu::BindGroup,
@@ -92,6 +101,12 @@ pub struct BookRenderer {
     slot_right: PageDrawSlot,
     slot_turn: PageDrawSlot,
 
+    post_pipeline: wgpu::RenderPipeline,
+    post_bgl: wgpu::BindGroupLayout,
+    post_sampler: wgpu::Sampler,
+    post_uniform_buffer: wgpu::Buffer,
+    post_bind_group: wgpu::BindGroup,
+
     placeholder_view: wgpu::TextureView,
     blank_paper_view: wgpu::TextureView,
     page_textures: HashMap<usize, PageTexture>,
@@ -101,8 +116,10 @@ pub struct BookRenderer {
 }
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const MSAA_SAMPLES: u32 = 4;
 const PAGE_HEIGHT: f32 = 1.62;
-const COVER_HEIGHT: f32 = 0.028;
+const COVER_HEIGHT: f32 = 0.030;
 const GRID_SUBDIVISIONS: u32 = 48;
 
 impl BookRenderer {
@@ -174,7 +191,9 @@ impl BookRenderer {
         };
         surface.configure(&device, &config);
 
-        let depth_view = create_depth_view(&device, config.width, config.height);
+        let depth_view = create_depth_view(&device, config.width, config.height, MSAA_SAMPLES);
+        let hdr_msaa_view = create_hdr_view(&device, config.width, config.height, MSAA_SAMPLES);
+        let hdr_resolve_view = create_hdr_view(&device, config.width, config.height, 1);
 
         // Shared scene uniform bind group (@group(0)).
         let scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -235,7 +254,7 @@ impl BookRenderer {
                 module: &solid_shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: config.format,
+                    format: HDR_FORMAT,
                     blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -255,7 +274,11 @@ impl BookRenderer {
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample: wgpu::MultisampleState {
+                count: MSAA_SAMPLES,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
             multiview_mask: None,
             cache: None,
         });
@@ -339,7 +362,7 @@ impl BookRenderer {
                 module: &page_shader,
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: config.format,
+                    format: HDR_FORMAT,
                     blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -360,7 +383,11 @@ impl BookRenderer {
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample: wgpu::MultisampleState {
+                count: MSAA_SAMPLES,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
             multiview_mask: None,
             cache: None,
         });
@@ -386,9 +413,105 @@ impl BookRenderer {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            anisotropy_clamp: 8,
+            anisotropy_clamp: 16,
             ..Default::default()
         });
+
+        // Fullscreen ACES Filmic post-processing pipeline (HDR Rgba16Float -> swapchain).
+        let post_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("post_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let post_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("post_process shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/post_process.wgsl").into()),
+        });
+        let post_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("post pipeline layout"),
+            bind_group_layouts: &[Some(&post_bgl)],
+            immediate_size: 0,
+        });
+        let post_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("post_process pipeline"),
+            layout: Some(&post_layout),
+            vertex: wgpu::VertexState {
+                module: &post_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &post_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let post_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("post sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let post_uniform = PostUniform {
+            params: [
+                1.08,
+                0.28,
+                if config.format.is_srgb() { 0.0 } else { 1.0 },
+                0.0,
+            ],
+        };
+        let post_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("post_uniform_buffer"),
+            contents: bytemuck::bytes_of(&post_uniform),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let post_bind_group = create_post_bind_group(
+            &device,
+            &post_bgl,
+            &hdr_resolve_view,
+            &post_sampler,
+            &post_uniform_buffer,
+        );
 
         let slot_left = PageDrawSlot::new(&device, "page_slot_left");
         let slot_right = PageDrawSlot::new(&device, "page_slot_right");
@@ -416,6 +539,8 @@ impl BookRenderer {
             queue,
             config,
             depth_view,
+            hdr_msaa_view,
+            hdr_resolve_view,
             scene_uniform_buffer,
             scene_bind_group,
             solid_pipeline,
@@ -432,6 +557,11 @@ impl BookRenderer {
             slot_left,
             slot_right,
             slot_turn,
+            post_pipeline,
+            post_bgl,
+            post_sampler,
+            post_uniform_buffer,
+            post_bind_group,
             placeholder_view,
             blank_paper_view,
             page_textures: HashMap::new(),
@@ -448,7 +578,16 @@ impl BookRenderer {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
-        self.depth_view = create_depth_view(&self.device, width, height);
+        self.depth_view = create_depth_view(&self.device, width, height, MSAA_SAMPLES);
+        self.hdr_msaa_view = create_hdr_view(&self.device, width, height, MSAA_SAMPLES);
+        self.hdr_resolve_view = create_hdr_view(&self.device, width, height, 1);
+        self.post_bind_group = create_post_bind_group(
+            &self.device,
+            &self.post_bgl,
+            &self.hdr_resolve_view,
+            &self.post_sampler,
+            &self.post_uniform_buffer,
+        );
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -632,7 +771,7 @@ impl BookRenderer {
 
         let tint = frame.settings.paper_tone.tint_rgb();
         let paper_tint = [tint[0], tint[1], tint[2], frame.settings.gutter_shadow];
-        let spine_arch = 0.032;
+        let spine_arch = 0.044;
 
         // Prepare uniform buffers & bind groups for left, right, and optional turning sheet.
         let left_uniform = PageUniform {
@@ -715,20 +854,21 @@ impl BookRenderer {
             &screen_descriptor,
         );
 
+        // 1. Render 3D scene into 4x MSAA HDR Rgba16Float buffer and resolve to `hdr_resolve_view`.
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("book3d pass"),
+                label: Some("book3d hdr msaa pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &color_view,
-                    resolve_target: None,
+                    view: &self.hdr_msaa_view,
+                    resolve_target: Some(&self.hdr_resolve_view),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.032,
-                            g: 0.022,
-                            b: 0.016,
+                            r: 0.018,
+                            g: 0.012,
+                            b: 0.009,
                             a: 1.0,
                         }),
-                        store: wgpu::StoreOp::Store,
+                        store: wgpu::StoreOp::Discard,
                     },
                     depth_slice: None,
                 })],
@@ -736,7 +876,7 @@ impl BookRenderer {
                     view: &self.depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
+                        store: wgpu::StoreOp::Discard,
                     }),
                     stencil_ops: None,
                 }),
@@ -745,14 +885,14 @@ impl BookRenderer {
                 multiview_mask: None,
             });
 
-            // 1. Solid desk, hardcover binding, and stacked page blocks.
+            // Solid desk, hardcover boards + spine, stacked page blocks, and bookmark ribbon.
             pass.set_pipeline(&self.solid_pipeline);
             pass.set_bind_group(0, &self.scene_bind_group, &[]);
             pass.set_vertex_buffer(0, self.solid_vertex_buffer.slice(..));
             pass.set_index_buffer(self.solid_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..self.solid_index_count, 0, 0..1);
 
-            // 2. Open book pages + turning sheet.
+            // Open book pages + turning sheet.
             pass.set_pipeline(&self.page_pipeline);
             pass.set_bind_group(0, &self.scene_bind_group, &[]);
             pass.set_vertex_buffer(0, self.page_grid_vb.slice(..));
@@ -770,6 +910,29 @@ impl BookRenderer {
                 pass.set_bind_group(1, turn_bg, &[]);
                 pass.draw_indexed(0..self.page_grid_index_count, 0, 0..1);
             }
+        }
+
+        // 2. Fullscreen ACES Filmic tone mapping + vignette into swapchain color target.
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("post_process pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.post_pipeline);
+            pass.set_bind_group(0, &self.post_bind_group, &[]);
+            pass.draw(0..3, 0..1);
         }
 
         // 3. Render `egui` HUD overlay on top of the 3D scene.
@@ -821,7 +984,12 @@ impl PageDrawSlot {
     }
 }
 
-fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
+fn create_depth_view(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    sample_count: u32,
+) -> wgpu::TextureView {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("depth_texture"),
         size: wgpu::Extent3d {
@@ -830,13 +998,72 @@ fn create_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Te
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
-        sample_count: 1,
+        sample_count,
         dimension: wgpu::TextureDimension::D2,
         format: DEPTH_FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         view_formats: &[],
     });
     tex.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn create_hdr_view(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    sample_count: u32,
+) -> wgpu::TextureView {
+    let usage = if sample_count > 1 {
+        wgpu::TextureUsages::RENDER_ATTACHMENT
+    } else {
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
+    };
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(if sample_count > 1 {
+            "hdr_msaa_texture"
+        } else {
+            "hdr_resolve_texture"
+        }),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count,
+        dimension: wgpu::TextureDimension::D2,
+        format: HDR_FORMAT,
+        usage,
+        view_formats: &[],
+    });
+    tex.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn create_post_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    hdr_view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+    uniform_buffer: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("post_bind_group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(hdr_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: uniform_buffer.as_entire_binding(),
+            },
+        ],
+    })
 }
 
 fn create_page_view(
