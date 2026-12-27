@@ -1,3 +1,9 @@
+use std::sync::{Mutex, Once, OnceLock};
+
+use cosmic_text::{
+    Align, Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent,
+    Weight, Wrap,
+};
 use image::RgbaImage;
 
 /// Seamless `1024 × 1024` PBR texture set for the horizontal dark walnut desk,
@@ -358,55 +364,40 @@ fn draw_ex_libris_bookplate(img: &mut RgbaImage, title: &str) {
     draw_diamond(img, cx, orn_y + 1.0, 4.5, border_gold);
 
     // Bottom divider rule.
-    let rule_y = (y0 as f32 + card_h * 0.54) as i32;
+    let rule_y = (y0 as f32 + card_h * 0.50) as i32;
     draw_filled_rect(
         img,
-        (cx - card_w * 0.22) as i32,
+        (cx - card_w * 0.24) as i32,
         rule_y,
-        (cx + card_w * 0.22) as i32,
+        (cx + card_w * 0.24) as i32,
         rule_y + 2,
         border_gold,
     );
 
-    // Refined italic/serif "Ex libris" heading + centered title + minimal vintage sunburst fleuron.
-    if let Some((regular, italic)) = load_system_serif_fonts() {
-        let heading_scale = card_h * 0.165;
-        draw_centered_text(
-            img,
-            &italic,
-            "Ex libris",
-            cx,
-            y0 as f32 + card_h * 0.40,
-            heading_scale,
-            [64, 45, 28],
-        );
+    // Minimal symmetric vintage sunburst/fleuron centered below the title.
+    let sun_y = y0 as f32 + card_h * 0.86;
+    let sun_radius = card_h * 0.044;
+    draw_sunburst_ornament(img, cx, sun_y, sun_radius, border_gold, border_dark);
 
-        let clean_title = title.trim();
-        let display = if clean_title.is_empty() {
-            "Personal Library"
-        } else {
-            clean_title
-        };
-        let title_scale = card_h * 0.082;
-        let max_line_px = card_w * 0.78;
-        let lines = wrap_text_lines(&regular, display, title_scale, max_line_px, 2);
-        let start_y = y0 as f32 + card_h * 0.65;
-        for (i, line) in lines.iter().enumerate() {
-            draw_centered_text(
-                img,
-                &regular,
-                line,
-                cx,
-                start_y + i as f32 * (title_scale * 1.28),
-                title_scale,
-                [76, 54, 36],
-            );
-        }
+    // Shaped Unicode bookplate typography via `cosmic-text` (OpenType shaping + system fallback).
+    let inner_pad_x = card_w * 0.11;
+    let text_left = x0 as f32 + inner_pad_x;
+    let text_max_w = (card_w - inner_pad_x * 2.0).max(40.0);
+    let espresso_ink = [0x2B_u8, 0x21, 0x18]; // #2B2118
 
-        // Minimal symmetric vintage sunburst/fleuron centered below the title.
-        let sun_y = y0 as f32 + card_h * 0.855;
-        draw_sunburst_ornament(img, cx, sun_y, card_h * 0.048, border_gold, border_dark);
-    }
+    let display_title = clean_bookplate_title(title);
+    render_bookplate_text(
+        img,
+        &display_title,
+        text_left,
+        text_max_w,
+        orn_y + 16.0,
+        rule_y as f32 - 8.0,
+        rule_y as f32 + 12.0,
+        sun_y - sun_radius - 12.0,
+        card_h,
+        espresso_ink,
+    );
 }
 
 fn draw_sunburst_ornament(
@@ -481,118 +472,292 @@ fn draw_diamond(img: &mut RgbaImage, cx: f32, cy: f32, radius: f32, color: [u8; 
     }
 }
 
-fn load_system_serif_fonts() -> Option<(ab_glyph::FontVec, ab_glyph::FontVec)> {
-    let regular_candidates = [
-        "/usr/share/fonts/noto/NotoSerif-Regular.ttf",
-        "/usr/share/fonts/TTF/DejaVuSerif.ttf",
-        "/usr/share/fonts/liberation/LiberationSerif-Regular.ttf",
-    ];
-    let italic_candidates = [
-        "/usr/share/fonts/noto/NotoSerif-Italic.ttf",
-        "/usr/share/fonts/TTF/DejaVuSerif-Italic.ttf",
-        "/usr/share/fonts/liberation/LiberationSerif-Italic.ttf",
-    ];
-    let reg_bytes = regular_candidates.iter().find_map(|p| std::fs::read(p).ok())?;
-    let italic_bytes = italic_candidates
-        .iter()
-        .find_map(|p| std::fs::read(p).ok())
-        .unwrap_or_else(|| reg_bytes.clone());
-    let reg = ab_glyph::FontVec::try_from_vec(reg_bytes).ok()?;
-    let italic = ab_glyph::FontVec::try_from_vec(italic_bytes).ok()?;
-    Some((reg, italic))
+struct BookplateTextEngine {
+    font_system: FontSystem,
+    swash_cache: SwashCache,
 }
 
-fn measure_text_width(font: &ab_glyph::FontVec, text: &str, scale_px: f32) -> f32 {
-    use ab_glyph::{Font, ScaleFont};
-    let scaled = font.as_scaled(scale_px);
-    let mut width = 0.0_f32;
-    let mut prev: Option<ab_glyph::GlyphId> = None;
-    for ch in text.chars() {
-        let gid = scaled.glyph_id(ch);
-        if let Some(p) = prev {
-            width += scaled.kern(p, gid);
-        }
-        width += scaled.h_advance(gid);
-        prev = Some(gid);
-    }
-    width
+fn text_engine() -> &'static Mutex<BookplateTextEngine> {
+    static ENGINE: OnceLock<Mutex<BookplateTextEngine>> = OnceLock::new();
+    ENGINE.get_or_init(|| {
+        Mutex::new(BookplateTextEngine {
+            font_system: FontSystem::new(),
+            swash_cache: SwashCache::new(),
+        })
+    })
 }
 
-fn wrap_text_lines(
-    font: &ab_glyph::FontVec,
-    text: &str,
-    scale_px: f32,
-    max_width: f32,
-    max_lines: usize,
-) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    for word in text.split_whitespace() {
-        let candidate = if current.is_empty() {
-            word.to_string()
-        } else {
-            format!("{current} {word}")
-        };
-        if measure_text_width(font, &candidate, scale_px) <= max_width || current.is_empty() {
-            current = candidate;
-        } else {
-            lines.push(current);
-            if lines.len() >= max_lines {
-                return lines;
-            }
-            current = word.to_string();
+/// Strip `.pdf` (or any trailing file extension without whitespace) from the bookplate title.
+pub fn clean_bookplate_title(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let mut base = trimmed;
+    if base.len() >= 4 && base.as_bytes()[base.len() - 4..].eq_ignore_ascii_case(b".pdf") {
+        base = base[..base.len() - 4].trim();
+    } else if let Some(dot) = base.rfind('.') {
+        let ext = &base[dot + 1..];
+        let stem = &base[..dot];
+        if !stem.is_empty()
+            && (1..=5).contains(&ext.len())
+            && ext.chars().all(|c| c.is_ascii_alphanumeric())
+            && !stem.ends_with(char::is_whitespace)
+        {
+            base = stem.trim();
         }
     }
-    if !current.is_empty() && lines.len() < max_lines {
-        lines.push(current);
+    if base.is_empty() {
+        "Personal Library".to_string()
+    } else {
+        base.to_string()
     }
-    lines
 }
 
-fn draw_centered_text(
+fn contains_devanagari(s: &str) -> bool {
+    s.chars().any(|c| ('\u{0900}'..='\u{097F}').contains(&c))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_bookplate_text(
     img: &mut RgbaImage,
-    font: &ab_glyph::FontVec,
-    text: &str,
-    cx: f32,
-    baseline_y: f32,
-    scale_px: f32,
-    color: [u8; 3],
+    title: &str,
+    left_x: f32,
+    max_w: f32,
+    heading_top_y: f32,
+    heading_bottom_y: f32,
+    title_top_y: f32,
+    title_bottom_y: f32,
+    card_h: f32,
+    ink_rgb: [u8; 3],
 ) {
-    use ab_glyph::{Font, ScaleFont, point};
-    let scaled = font.as_scaled(scale_px);
-    let total_w = measure_text_width(font, text, scale_px);
-    let mut pen_x = cx - total_w * 0.5;
-    let mut prev: Option<ab_glyph::GlyphId> = None;
-    let (w, h) = img.dimensions();
+    let Ok(mut engine) = text_engine().lock() else {
+        return;
+    };
+    let BookplateTextEngine {
+        font_system,
+        swash_cache,
+    } = &mut *engine;
 
-    for ch in text.chars() {
-        let gid = scaled.glyph_id(ch);
-        if let Some(p) = prev {
-            pen_x += scaled.kern(p, gid);
+    // 1. "Ex libris" heading in italic serif centered above the horizontal rule.
+    let heading_px = (card_h * 0.145).max(16.0);
+    let heading_attrs = Attrs::new()
+        .family(Family::Serif)
+        .style(Style::Italic)
+        .weight(Weight::NORMAL);
+    let mut heading_buf = Buffer::new(font_system, Metrics::new(heading_px, heading_px * 1.15));
+    let heading_h = (heading_bottom_y - heading_top_y).max(heading_px);
+    heading_buf.set_wrap(Wrap::WordOrGlyph);
+    heading_buf.set_size(Some(max_w), Some(heading_h));
+    heading_buf.set_text("Ex libris", &heading_attrs, Shaping::Advanced, Some(Align::Center));
+    heading_buf.shape_until_scroll(font_system, false);
+    draw_buffer_centered(
+        img,
+        font_system,
+        swash_cache,
+        &heading_buf,
+        left_x,
+        heading_top_y,
+        heading_h,
+        ink_rgb,
+    );
+
+    // 2. Shaped book title (`Shaping::Advanced`, `Family::Serif` + automatic system fallback).
+    // Auto-scale font size down for long titles so text never clips or overlaps the ornament.
+    let avail_h = (title_bottom_y - title_top_y).max(20.0);
+    let base_px = (card_h * 0.082).max(14.0);
+    let min_px = (card_h * 0.044).max(10.0);
+    let title_attrs = Attrs::new().family(Family::Serif).weight(Weight::NORMAL);
+
+    let mut chosen_buf: Option<Buffer> = None;
+    let mut size_px = base_px;
+    while size_px >= min_px - 0.1 {
+        let line_h = size_px * 1.38;
+        let mut buf = Buffer::new(font_system, Metrics::new(size_px, line_h));
+        buf.set_wrap(Wrap::WordOrGlyph);
+        buf.set_size(Some(max_w), None);
+        buf.set_text(title, &title_attrs, Shaping::Advanced, Some(Align::Center));
+        buf.shape_until_scroll(font_system, false);
+
+        let run_count = buf.layout_runs().count();
+        let total_h = run_count as f32 * line_h;
+        if total_h <= avail_h || size_px <= min_px + 0.5 {
+            chosen_buf = Some(buf);
+            break;
         }
-        let glyph = gid.with_scale_and_position(scale_px, point(pen_x, baseline_y));
-        if let Some(outlined) = font.outline_glyph(glyph) {
-            let bounds = outlined.px_bounds();
-            outlined.draw(|gx, gy, cov| {
-                let px_x = bounds.min.x as i32 + gx as i32;
-                let px_y = bounds.min.y as i32 + gy as i32;
-                if px_x >= 0 && px_y >= 0 && px_x < w as i32 && px_y < h as i32 {
-                    let px = img.get_pixel_mut(px_x as u32, px_y as u32);
-                    let a = cov.clamp(0.0, 1.0);
-                    for c in 0..3 {
-                        px[c] = (px[c] as f32 * (1.0 - a) + color[c] as f32 * a).round() as u8;
-                    }
-                }
+        size_px = (size_px - 2.0).max(min_px);
+    }
+
+    if let Some(title_buf) = chosen_buf {
+        let missing_glyph = draw_buffer_centered(
+            img,
+            font_system,
+            swash_cache,
+            &title_buf,
+            left_x,
+            title_top_y,
+            avail_h,
+            ink_rgb,
+        );
+        if missing_glyph && contains_devanagari(title) {
+            static WARNED_NO_DEVANAGARI: Once = Once::new();
+            WARNED_NO_DEVANAGARI.call_once(|| {
+                log::warn!(
+                    "no Devanagari font found on system for Ex libris bookplate title '{title}'; \
+                     install Noto Serif Devanagari or Noto Sans Devanagari for shaped rendering"
+                );
             });
         }
-        pen_x += scaled.h_advance(gid);
-        prev = Some(gid);
+    }
+}
+
+/// Composite a shaped `cosmic_text::Buffer` vertically centered inside `[top_y, top_y + avail_h]`.
+/// Returns `true` if any shaped glyph resolved to `.notdef` (glyph_id == 0).
+#[allow(clippy::too_many_arguments)]
+fn draw_buffer_centered(
+    img: &mut RgbaImage,
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    buffer: &Buffer,
+    left_x: f32,
+    top_y: f32,
+    avail_h: f32,
+    ink_rgb: [u8; 3],
+) -> bool {
+    let line_h = buffer.metrics().line_height;
+    let run_count = buffer.layout_runs().count();
+    if run_count == 0 {
+        return false;
+    }
+    let content_h = run_count as f32 * line_h;
+    let origin_y = top_y + (avail_h - content_h) * 0.5;
+    let (img_w, img_h) = img.dimensions();
+    let mut saw_missing = false;
+
+    for run in buffer.layout_runs() {
+        let baseline_y = origin_y + run.line_y;
+        for glyph in run.glyphs {
+            if glyph.glyph_id == 0 {
+                saw_missing = true;
+            }
+            let physical = glyph.physical((left_x, baseline_y), 1.0);
+            let Some(swash_img) = swash_cache.get_image(font_system, physical.cache_key) else {
+                continue;
+            };
+            let gx0 = physical.x + swash_img.placement.left;
+            let gy0 = physical.y - swash_img.placement.top;
+            let gw = swash_img.placement.width as usize;
+            let gh = swash_img.placement.height as usize;
+
+            match swash_img.content {
+                SwashContent::Mask => {
+                    for py in 0..gh {
+                        let dst_y = gy0 + py as i32;
+                        if dst_y < 0 || dst_y >= img_h as i32 {
+                            continue;
+                        }
+                        for px in 0..gw {
+                            let dst_x = gx0 + px as i32;
+                            if dst_x < 0 || dst_x >= img_w as i32 {
+                                continue;
+                            }
+                            let cov = swash_img.data[py * gw + px] as f32 / 255.0;
+                            if cov > 0.001 {
+                                blend_pixel(img, dst_x as u32, dst_y as u32, ink_rgb, cov);
+                            }
+                        }
+                    }
+                }
+                SwashContent::SubpixelMask => {
+                    for py in 0..gh {
+                        let dst_y = gy0 + py as i32;
+                        if dst_y < 0 || dst_y >= img_h as i32 {
+                            continue;
+                        }
+                        for px in 0..gw {
+                            let dst_x = gx0 + px as i32;
+                            if dst_x < 0 || dst_x >= img_w as i32 {
+                                continue;
+                            }
+                            let idx = (py * gw + px) * 3;
+                            let cov = (swash_img.data[idx] as f32
+                                + swash_img.data[idx + 1] as f32
+                                + swash_img.data[idx + 2] as f32)
+                                / (3.0 * 255.0);
+                            if cov > 0.001 {
+                                blend_pixel(img, dst_x as u32, dst_y as u32, ink_rgb, cov);
+                            }
+                        }
+                    }
+                }
+                SwashContent::Color => {
+                    for py in 0..gh {
+                        let dst_y = gy0 + py as i32;
+                        if dst_y < 0 || dst_y >= img_h as i32 {
+                            continue;
+                        }
+                        for px in 0..gw {
+                            let dst_x = gx0 + px as i32;
+                            if dst_x < 0 || dst_x >= img_w as i32 {
+                                continue;
+                            }
+                            let idx = (py * gw + px) * 4;
+                            let a = swash_img.data[idx + 3] as f32 / 255.0;
+                            if a > 0.001 {
+                                let col = [
+                                    swash_img.data[idx],
+                                    swash_img.data[idx + 1],
+                                    swash_img.data[idx + 2],
+                                ];
+                                blend_pixel(img, dst_x as u32, dst_y as u32, col, a);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    saw_missing
+}
+
+#[inline]
+fn blend_pixel(img: &mut RgbaImage, x: u32, y: u32, rgb: [u8; 3], alpha: f32) {
+    let a = alpha.clamp(0.0, 1.0);
+    let px = img.get_pixel_mut(x, y);
+    for c in 0..3 {
+        px[c] = (px[c] as f32 * (1.0 - a) + rgb[c] as f32 * a).round() as u8;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_bookplate_title_strips_extensions_safely() {
+        assert_eq!(clean_bookplate_title("संगीत-विशारद.pdf"), "संगीत-विशारद");
+        assert_eq!(clean_bookplate_title("संगीत"), "संगीत");
+        assert_eq!(clean_bookplate_title("My Book.PDF"), "My Book");
+        assert_eq!(clean_bookplate_title("notes.epub"), "notes");
+        assert_eq!(clean_bookplate_title("Dr. Smith Vol. 2"), "Dr. Smith Vol. 2");
+        assert_eq!(clean_bookplate_title("   .pdf  "), "Personal Library");
+        assert_eq!(clean_bookplate_title(""), "Personal Library");
+    }
+
+    #[test]
+    fn bookplate_renders_devanagari_title_without_panic() {
+        let img = generate_endpaper_texture(512, 680, Some("संगीत-विशारद.pdf"));
+        assert_eq!(img.dimensions(), (512, 680));
+        // Confirm dark espresso ink pixels were drawn in the lower title region of the card.
+        let mut dark_pixels = 0usize;
+        for y in 320..440 {
+            for x in 140..370 {
+                let p = img.get_pixel(x, y);
+                if p[0] < 100 && p[1] < 90 && p[2] < 80 {
+                    dark_pixels += 1;
+                }
+            }
+        }
+        assert!(dark_pixels > 50, "expected shaped title ink pixels, got {dark_pixels}");
+    }
 
     #[test]
     fn walnut_generator_produces_matching_muted_roughness() {
