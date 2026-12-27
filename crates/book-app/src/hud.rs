@@ -1,7 +1,24 @@
-use book_core::{Bookmark, TocEntry};
+use book_core::{AnnotationKind, AnnotationRecord, Bookmark, TocEntry};
 use egui::{Align2, Color32, Context, CornerRadius, FontId, Panel, RichText, Ui, Vec2};
 
 use crate::settings::{CameraState, LampPreset, PaperTone, ReadingSettings};
+
+/// Active interaction tool for mouse clicks/drags on the open book pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolMode {
+    #[default]
+    Read,
+    Highlight,
+    Pen,
+}
+
+/// Curated annotation ink colors.
+pub const INK_PALETTE: [(&str, [u8; 4]); 4] = [
+    ("Amber", [255, 224, 96, 155]),
+    ("Mint", [112, 224, 154, 145]),
+    ("Sky", [110, 186, 255, 145]),
+    ("Coral", [255, 132, 132, 145]),
+];
 
 /// Active collapsible sidebar in the HUD overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +39,13 @@ pub enum HudAction {
         note: String,
     },
     RemoveBookmark(i64),
+    RemoveAnnotation {
+        id: i64,
+        page_index: usize,
+    },
+    ExportJson,
+    ExportMarkdown,
+    ImportJson,
     TogglePin,
     ResetZoom,
     ToggleHud,
@@ -31,6 +55,8 @@ pub enum HudAction {
 pub struct HudState {
     pub visible: bool,
     pub active_panel: Option<HudPanel>,
+    pub tool_mode: ToolMode,
+    pub ink_index: usize,
     pub new_bookmark_label: String,
     pub new_bookmark_note: String,
 }
@@ -40,6 +66,8 @@ impl Default for HudState {
         Self {
             visible: true,
             active_panel: None,
+            tool_mode: ToolMode::Read,
+            ink_index: 0,
             new_bookmark_label: String::new(),
             new_bookmark_note: String::new(),
         }
@@ -47,6 +75,13 @@ impl Default for HudState {
 }
 
 impl HudState {
+    pub fn ink_color(&self) -> [u8; 4] {
+        INK_PALETTE
+            .get(self.ink_index)
+            .map(|(_, c)| *c)
+            .unwrap_or(INK_PALETTE[0].1)
+    }
+
     pub fn toggle_panel(&mut self, panel: HudPanel) {
         if self.active_panel == Some(panel) {
             self.active_panel = None;
@@ -92,11 +127,11 @@ pub fn build_hud(
     peeking: bool,
     toc: &[TocEntry],
     bookmarks: &[Bookmark],
+    annotations: &[AnnotationRecord],
 ) -> Vec<HudAction> {
     let mut actions = Vec::new();
     let ctx = ui.ctx();
 
-    // Always show a subtle pill badge while peeking at the pinned reference page (hold Q).
     if peeking && let Some(pin_idx) = pinned_page {
         egui::Area::new(egui::Id::unique("peek_badge"))
             .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 48.0))
@@ -106,21 +141,26 @@ pub fn build_hud(
                     .fill(Color32::from_rgba_unmultiplied(120, 82, 42, 230))
                     .show(ui, |ui| {
                         ui.label(
-                            RichText::new(format!("Peeking pinned p. {} (release Q to return)", pin_idx + 1))
-                                .color(Color32::from_rgb(255, 245, 224))
-                                .strong(),
+                            RichText::new(format!(
+                                "Peeking pinned p. {} (release Q to return)",
+                                pin_idx + 1
+                            ))
+                            .color(Color32::from_rgb(255, 245, 224))
+                            .strong(),
                         );
                     });
             });
     }
 
     if !hud.visible {
-        // Tiny corner hint so users never get stuck with the HUD hidden.
         egui::Area::new(egui::Id::unique("hud_hidden_hint"))
             .anchor(Align2::RIGHT_TOP, Vec2::new(-12.0, 12.0))
             .show(ctx, |ui| {
                 if ui
-                    .small_button(RichText::new("H · HUD").color(Color32::from_rgba_unmultiplied(235, 225, 205, 170)))
+                    .small_button(
+                        RichText::new("H · HUD")
+                            .color(Color32::from_rgba_unmultiplied(235, 225, 205, 170)),
+                    )
                     .clicked()
                 {
                     actions.push(HudAction::ToggleHud);
@@ -129,7 +169,6 @@ pub fn build_hud(
         return actions;
     }
 
-    // Slim top toolbar.
     Panel::top("hud_toolbar")
         .exact_size(36.0)
         .show(ui, |ui| {
@@ -139,9 +178,33 @@ pub fn build_hud(
                 }
                 ui.separator();
 
+                // Interaction tool selector: Read / Highlight / Pen
+                if ui
+                    .selectable_label(hud.tool_mode == ToolMode::Read, "Read")
+                    .on_hover_text("Drag edges to turn pages")
+                    .clicked()
+                {
+                    hud.tool_mode = ToolMode::Read;
+                }
+                if ui
+                    .selectable_label(hud.tool_mode == ToolMode::Highlight, "Highlight")
+                    .on_hover_text("Click a PDF text box to highlight it")
+                    .clicked()
+                {
+                    hud.tool_mode = ToolMode::Highlight;
+                }
+                if ui
+                    .selectable_label(hud.tool_mode == ToolMode::Pen, "Pen")
+                    .on_hover_text("Draw freehand strokes directly on pages")
+                    .clicked()
+                {
+                    hud.tool_mode = ToolMode::Pen;
+                }
+                ui.separator();
+
                 ui.label(
                     RichText::new(doc_title)
-                        .font(FontId::proportional(13.5))
+                        .font(FontId::proportional(13.0))
                         .color(Color32::from_rgb(240, 228, 208))
                         .strong(),
                 );
@@ -159,7 +222,10 @@ pub fn build_hud(
                     }
                     let bm_active = hud.active_panel == Some(HudPanel::Bookmarks);
                     if ui
-                        .selectable_label(bm_active, format!("Bookmarks ({})", bookmarks.len()))
+                        .selectable_label(
+                            bm_active,
+                            format!("Notes ({})", bookmarks.len() + annotations.len()),
+                        )
                         .clicked()
                     {
                         hud.toggle_panel(HudPanel::Bookmarks);
@@ -193,17 +259,23 @@ pub fn build_hud(
             });
         });
 
-    // Collapsible right sidebar for TOC, Bookmarks, or Settings.
     if let Some(panel) = hud.active_panel {
         Panel::right("hud_sidebar")
             .resizable(true)
-            .default_size(275.0)
-            .min_size(210.0)
+            .default_size(285.0)
+            .min_size(220.0)
             .max_size(420.0)
             .show(ui, |ui| match panel {
                 HudPanel::Toc => draw_toc_panel(ui, toc, &mut actions),
                 HudPanel::Bookmarks => {
-                    draw_bookmarks_panel(ui, hud, current_page, bookmarks, &mut actions);
+                    draw_notes_panel(
+                        ui,
+                        hud,
+                        current_page,
+                        bookmarks,
+                        annotations,
+                        &mut actions,
+                    );
                 }
                 HudPanel::Settings => draw_settings_panel(ui, settings),
             });
@@ -252,14 +324,43 @@ fn draw_toc_entry(
     }
 }
 
-fn draw_bookmarks_panel(
+fn draw_notes_panel(
     ui: &mut egui::Ui,
     hud: &mut HudState,
     current_page: Option<usize>,
     bookmarks: &[Bookmark],
+    annotations: &[AnnotationRecord],
     actions: &mut Vec<HudAction>,
 ) {
-    ui.heading("Bookmarks");
+    ui.heading("Notes & Bookmarks");
+    ui.separator();
+
+    // Ink color swatches for Highlight / Pen modes.
+    ui.horizontal(|ui| {
+        ui.label("Ink:");
+        for (i, (name, rgba)) in INK_PALETTE.iter().enumerate() {
+            let swatch = Color32::from_rgb(rgba[0], rgba[1], rgba[2]);
+            let btn = egui::Button::new(RichText::new(*name).color(Color32::BLACK).small())
+                .fill(swatch)
+                .selected(hud.ink_index == i);
+            if ui.add(btn).clicked() {
+                hud.ink_index = i;
+            }
+        }
+    });
+
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Export JSON").clicked() {
+            actions.push(HudAction::ExportJson);
+        }
+        if ui.button("Export MD").clicked() {
+            actions.push(HudAction::ExportMarkdown);
+        }
+        if ui.button("Import JSON").clicked() {
+            actions.push(HudAction::ImportJson);
+        }
+    });
     ui.separator();
 
     if let Some(page_idx) = current_page {
@@ -284,12 +385,11 @@ fn draw_bookmarks_panel(
         ui.separator();
     }
 
-    if bookmarks.is_empty() {
-        ui.weak("No bookmarks yet. Press B to bookmark the current page.");
-        return;
-    }
-
     egui::ScrollArea::vertical().show(ui, |ui| {
+        ui.label(RichText::new(format!("Bookmarks ({})", bookmarks.len())).strong());
+        if bookmarks.is_empty() {
+            ui.weak("No bookmarks yet (press B).");
+        }
         for bm in bookmarks {
             ui.group(|ui| {
                 ui.horizontal(|ui| {
@@ -309,6 +409,46 @@ fn draw_bookmarks_panel(
                 });
                 if !bm.note.is_empty() {
                     ui.label(RichText::new(&bm.note).small().weak());
+                }
+            });
+        }
+
+        ui.add_space(8.0);
+        ui.label(RichText::new(format!("Annotations ({})", annotations.len())).strong());
+        if annotations.is_empty() {
+            ui.weak("Switch to Highlight or Pen in the toolbar to annotate pages.");
+        }
+        for ann in annotations {
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    let label = match &ann.kind {
+                        AnnotationKind::Highlight { .. } => {
+                            format!("Highlight · p. {}", ann.page_index + 1)
+                        }
+                        AnnotationKind::Stroke { points, .. } => {
+                            format!("Stroke ({} pts) · p. {}", points.len(), ann.page_index + 1)
+                        }
+                    };
+                    if ui.link(label).clicked() {
+                        actions.push(HudAction::JumpToPage(ann.page_index));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("×")
+                            .on_hover_text("Delete annotation")
+                            .clicked()
+                        {
+                            actions.push(HudAction::RemoveAnnotation {
+                                id: ann.id,
+                                page_index: ann.page_index,
+                            });
+                        }
+                    });
+                });
+                if let AnnotationKind::Highlight { text, .. } = &ann.kind
+                    && !text.trim().is_empty()
+                {
+                    ui.label(RichText::new(text.trim()).small().weak());
                 }
             });
         }
@@ -358,16 +498,14 @@ fn draw_settings_panel(ui: &mut egui::Ui, settings: &mut ReadingSettings) {
     });
 
     ui.add_space(10.0);
-    ui.add(
-        egui::Slider::new(&mut settings.gutter_shadow, 0.0..=0.75)
-            .text("Spine Shadow"),
-    );
+    ui.add(egui::Slider::new(&mut settings.gutter_shadow, 0.0..=0.75).text("Spine Shadow"));
 
     ui.add_space(12.0);
     ui.separator();
     ui.label(RichText::new("Shortcuts").strong());
     ui.small("← / → / Space : Turn page");
-    ui.small("Edge drag : Curl page with mouse");
+    ui.small("Edge drag (Read) : Curl page");
+    ui.small("Highlight / Pen : Click/draw on page");
     ui.small("Wheel / + / - / 0 : Zoom & reset");
     ui.small("Right/Middle drag : Pan camera");
     ui.small("B : Quick bookmark current page");

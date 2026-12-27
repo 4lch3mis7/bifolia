@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,7 +8,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use image::RgbaImage;
 use lru::LruCache;
 
-use crate::document::{Document, PageSize, SpreadLayout, TocEntry};
+use crate::document::{Document, PageSize, SpreadLayout, TextBox, TocEntry};
 use crate::error::{CoreError, Result};
 use crate::pdf::{PdfDocument, load_pdfium};
 
@@ -44,7 +44,18 @@ enum WorkerCommand {
         #[allow(dead_code)]
         priority: Priority,
     },
+    ExtractText {
+        index: usize,
+    },
     Shutdown,
+}
+
+enum WorkerEvent {
+    Page(RenderedPage),
+    TextBoxes {
+        index: usize,
+        result: Result<Vec<TextBox>>,
+    },
 }
 
 /// Finished rasterization produced by the background worker thread.
@@ -63,8 +74,10 @@ pub struct PageCache {
     layout: SpreadLayout,
     lru: LruCache<PageKey, Arc<RgbaImage>>,
     in_flight: HashSet<PageKey>,
+    text_boxes: HashMap<usize, Vec<TextBox>>,
+    text_in_flight: HashSet<usize>,
     cmd_tx: Sender<WorkerCommand>,
-    res_rx: Receiver<RenderedPage>,
+    res_rx: Receiver<WorkerEvent>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -74,7 +87,7 @@ impl PageCache {
         let cap = NonZeroUsize::new(capacity.max(8)).unwrap_or(NonZeroUsize::MIN);
         let (init_tx, init_rx) = unbounded::<Result<DocumentMetadata>>();
         let (cmd_tx, cmd_rx) = unbounded::<WorkerCommand>();
-        let (res_tx, res_rx) = unbounded::<RenderedPage>();
+        let (res_tx, res_rx) = unbounded::<WorkerEvent>();
 
         let worker_path = path.clone();
         let worker = thread::Builder::new()
@@ -130,6 +143,8 @@ impl PageCache {
             layout,
             lru: LruCache::new(cap),
             in_flight: HashSet::new(),
+            text_boxes: HashMap::new(),
+            text_in_flight: HashSet::new(),
             cmd_tx,
             res_rx,
             worker: Some(worker),
@@ -223,20 +238,53 @@ impl PageCache {
         }
     }
 
-    /// Drain all finished rasterizations from the worker thread without blocking.
+    /// Request PDFium text boxes for `index` on the background thread (idempotent).
+    pub fn request_text_boxes(&mut self, index: usize) {
+        if index >= self.metadata.page_count
+            || self.text_boxes.contains_key(&index)
+            || self.text_in_flight.contains(&index)
+        {
+            return;
+        }
+        if self.cmd_tx.send(WorkerCommand::ExtractText { index }).is_ok() {
+            self.text_in_flight.insert(index);
+        }
+    }
+
+    /// Return cached text boxes for `index`, if extraction has completed.
+    pub fn text_boxes(&self, index: usize) -> Option<&[TextBox]> {
+        self.text_boxes.get(&index).map(Vec::as_slice)
+    }
+
+    /// Drain all finished rasterizations and text extractions without blocking.
     ///
-    /// Returns the page keys that finished successfully this poll cycle.
+    /// Returns the page keys that finished rasterizing successfully this poll cycle.
     pub fn poll_ready(&mut self) -> Vec<(PageKey, Arc<RgbaImage>)> {
         let mut ready = Vec::new();
-        while let Ok(item) = self.res_rx.try_recv() {
-            self.in_flight.remove(&item.key);
-            match item.result {
-                Ok(img) => {
-                    self.lru.put(item.key, Arc::clone(&img));
-                    ready.push((item.key, img));
+        while let Ok(event) = self.res_rx.try_recv() {
+            match event {
+                WorkerEvent::Page(item) => {
+                    self.in_flight.remove(&item.key);
+                    match item.result {
+                        Ok(img) => {
+                            self.lru.put(item.key, Arc::clone(&img));
+                            ready.push((item.key, img));
+                        }
+                        Err(err) => {
+                            log::error!("failed to rasterize page {}: {err}", item.key.index);
+                        }
+                    }
                 }
-                Err(err) => {
-                    log::error!("failed to rasterize page {}: {err}", item.key.index);
+                WorkerEvent::TextBoxes { index, result } => {
+                    self.text_in_flight.remove(&index);
+                    match result {
+                        Ok(boxes) => {
+                            self.text_boxes.insert(index, boxes);
+                        }
+                        Err(err) => {
+                            log::warn!("failed to extract text boxes for page {index}: {err}");
+                        }
+                    }
                 }
             }
         }
@@ -253,13 +301,18 @@ impl Drop for PageCache {
     }
 }
 
-fn worker_loop(doc: &dyn Document, cmd_rx: &Receiver<WorkerCommand>, res_tx: &Sender<RenderedPage>) {
+fn worker_loop(doc: &dyn Document, cmd_rx: &Receiver<WorkerCommand>, res_tx: &Sender<WorkerEvent>) {
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             WorkerCommand::Render { key, .. } => {
-                // Drain any queued commands briefly so we prioritize visible pages before prefetch.
                 let result = doc.render_page(key.index, key.width, key.height).map(Arc::new);
-                if res_tx.send(RenderedPage { key, result }).is_err() {
+                if res_tx.send(WorkerEvent::Page(RenderedPage { key, result })).is_err() {
+                    break;
+                }
+            }
+            WorkerCommand::ExtractText { index } => {
+                let result = doc.extract_text_boxes(index);
+                if res_tx.send(WorkerEvent::TextBoxes { index, result }).is_err() {
                     break;
                 }
             }

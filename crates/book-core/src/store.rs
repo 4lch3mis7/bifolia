@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+use crate::annotations::{AnnotationKind, AnnotationRecord};
 use crate::error::{CoreError, Result};
 
 /// A saved bookmark for a specific PDF page, keyed by the document's SHA-256 fingerprint.
@@ -183,6 +184,74 @@ impl ReaderStore {
     pub fn remove_bookmark(&self, id: i64) -> Result<()> {
         self.conn
             .execute("DELETE FROM bookmarks WHERE id = ?1", params![id])
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// List all annotations for a document ordered by page index.
+    pub fn list_annotations(&self, sha256: &str) -> Result<Vec<AnnotationRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, sha256, page_index, payload_json, created_at
+                 FROM annotations
+                 WHERE sha256 = ?1
+                 ORDER BY page_index ASC, id ASC",
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![sha256], |r| {
+                let id: i64 = r.get(0)?;
+                let sha: String = r.get(1)?;
+                let page_index: i64 = r.get(2)?;
+                let payload: String = r.get(3)?;
+                let created_at: String = r.get(4)?;
+                Ok((id, sha, page_index, payload, created_at))
+            })
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let mut out = Vec::new();
+        for item in rows {
+            let (id, sha, page_index, payload, created_at) =
+                item.map_err(|e| CoreError::Storage(e.to_string()))?;
+            match serde_json::from_str::<AnnotationKind>(&payload) {
+                Ok(kind) => out.push(AnnotationRecord {
+                    id,
+                    sha256: sha,
+                    page_index: page_index.max(0) as usize,
+                    kind,
+                    created_at,
+                }),
+                Err(err) => {
+                    log::warn!("skipping corrupt annotation id={id}: {err}");
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Insert a new annotation and return its row ID.
+    pub fn add_annotation(
+        &self,
+        sha256: &str,
+        page_index: usize,
+        kind: &AnnotationKind,
+    ) -> Result<i64> {
+        let payload = serde_json::to_string(kind).map_err(|e| CoreError::Storage(e.to_string()))?;
+        self.conn
+            .execute(
+                "INSERT INTO annotations (sha256, page_index, kind, payload_json)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![sha256, page_index as i64, kind.kind_name(), payload],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Delete an annotation by its row ID.
+    pub fn remove_annotation(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM annotations WHERE id = ?1", params![id])
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         Ok(())
     }

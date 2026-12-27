@@ -96,6 +96,8 @@ pub struct BookRenderer {
     blank_paper_view: wgpu::TextureView,
     page_textures: HashMap<usize, PageTexture>,
     egui_renderer: egui_wgpu::Renderer,
+    last_view_proj: Mat4,
+    last_page_dims: (f32, f32, f32, f32),
 }
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -434,6 +436,8 @@ impl BookRenderer {
             blank_paper_view,
             page_textures: HashMap::new(),
             egui_renderer,
+            last_view_proj: Mat4::IDENTITY,
+            last_page_dims: (1.25, PAGE_HEIGHT, COVER_HEIGHT, COVER_HEIGHT),
         })
     }
 
@@ -457,9 +461,11 @@ impl BookRenderer {
     }
 
     /// Upload a rasterized page RGBA buffer to the GPU, replacing any lower-res version.
-    pub fn upload_page(&mut self, page_index: usize, image: &RgbaImage) {
+    /// Set `force = true` when re-uploading a page with updated annotation overlays.
+    pub fn upload_page(&mut self, page_index: usize, image: &RgbaImage, force: bool) {
         let (w, h) = image.dimensions();
-        if let Some(existing) = self.page_textures.get(&page_index)
+        if !force
+            && let Some(existing) = self.page_textures.get(&page_index)
             && existing.width == w
             && existing.height == h
         {
@@ -475,6 +481,12 @@ impl BookRenderer {
                 height: h,
             },
         );
+    }
+
+    /// Latest camera view-projection matrix and `(page_w, page_h, y_left, y_right)` geometry.
+    pub fn raycast_params(&self) -> (Mat4, f32, f32, f32, f32) {
+        let (pw, ph, yl, yr) = self.last_page_dims;
+        (self.last_view_proj, pw, ph, yl, yr)
     }
 
     /// Compute the ideal pixel size for one page in the current viewport and zoom DPI bucket.
@@ -600,6 +612,8 @@ impl BookRenderer {
         let view = Mat4::look_at_rh(camera_pos, target, Vec3::Y);
         let proj = Mat4::perspective_rh(38.0_f32.to_radians(), aspect, 0.1, 40.0);
         let view_proj = proj * view;
+        self.last_view_proj = view_proj;
+        self.last_page_dims = (page_w, PAGE_HEIGHT, y_left, y_right);
 
         let light_dir = frame.settings.light_dir();
         let (light_rgb, ambient_rgb) = frame.settings.lamp_preset.colors();

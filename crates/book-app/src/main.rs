@@ -1,16 +1,23 @@
 mod hud;
 mod mesh;
+mod raycast;
 mod renderer;
 mod settings;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use book_core::{Bookmark, PageCache, ReaderStore, ReadingProgress};
+use book_core::{
+    AnnotationKind, AnnotationRecord, Bookmark, ExportBundle, NormalizedRect, PageCache,
+    ReaderStore, ReadingProgress, composite_annotations,
+};
 use glam::Vec2;
-use hud::{HudAction, HudState, build_hud, configure_theme};
+use hud::{HudAction, HudState, ToolMode, build_hud, configure_theme};
+use image::RgbaImage;
+use raycast::raycast_open_pages;
 use renderer::{BookFrame, BookRenderer, RenderOutcome};
 use settings::{CameraState, ReadingSettings};
 use winit::application::ApplicationHandler;
@@ -124,17 +131,32 @@ impl TurnState {
     }
 }
 
+struct ActiveStroke {
+    page_index: usize,
+    points: Vec<[f32; 2]>,
+    color: [u8; 4],
+}
+
 struct ReaderState {
     cache: PageCache,
     spread_index: usize,
     pinned_page: Option<usize>,
     peeking: bool,
     bookmarks: Vec<Bookmark>,
+    annotations: Vec<AnnotationRecord>,
+    /// Latest un-annotated raster per page index so we can re-composite overlays instantaneously.
+    raw_pages: HashMap<usize, Arc<RgbaImage>>,
+    active_stroke: Option<ActiveStroke>,
     turn: Option<TurnState>,
 }
 
 impl ReaderState {
-    fn new(cache: PageCache, progress: ReadingProgress, bookmarks: Vec<Bookmark>) -> Self {
+    fn new(
+        cache: PageCache,
+        progress: ReadingProgress,
+        bookmarks: Vec<Bookmark>,
+        annotations: Vec<AnnotationRecord>,
+    ) -> Self {
         let clamped_spread = cache.layout().clamp_spread(progress.spread_index);
         let pinned_page = progress
             .pinned_page
@@ -145,8 +167,19 @@ impl ReaderState {
             pinned_page,
             peeking: false,
             bookmarks,
+            annotations,
+            raw_pages: HashMap::new(),
+            active_stroke: None,
             turn: None,
         }
+    }
+
+    fn annotations_for_page(&self, page_index: usize) -> Vec<AnnotationRecord> {
+        self.annotations
+            .iter()
+            .filter(|a| a.page_index == page_index)
+            .cloned()
+            .collect()
     }
 
     fn display_spread_index(&self) -> usize {
@@ -338,25 +371,27 @@ impl BookApp {
         match PageCache::open_pdf(path.clone(), 28) {
             Ok(cache) => {
                 let sha = cache.metadata().sha256.clone();
-                let (progress, bookmarks) = if let Some(store) = self.store.as_ref() {
+                let (progress, bookmarks, annotations) = if let Some(store) = self.store.as_ref() {
                     let p = store.load_progress(&sha).unwrap_or_default();
                     let b = store.list_bookmarks(&sha).unwrap_or_default();
-                    (p, b)
+                    let a = store.list_annotations(&sha).unwrap_or_default();
+                    (p, b, a)
                 } else {
-                    (ReadingProgress::default(), Vec::new())
+                    (ReadingProgress::default(), Vec::new(), Vec::new())
                 };
                 log::info!(
-                    "opened '{}' ({} pages, sha256={}, restored spread={}, bookmarks={})",
+                    "opened '{}' ({} pages, sha256={}, restored spread={}, bookmarks={}, annotations={})",
                     path.display(),
                     cache.metadata().page_count,
                     &sha[..12.min(sha.len())],
                     progress.spread_index,
                     bookmarks.len(),
+                    annotations.len(),
                 );
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.clear_pages();
                 }
-                self.reader = Some(ReaderState::new(cache, progress, bookmarks));
+                self.reader = Some(ReaderState::new(cache, progress, bookmarks, annotations));
                 self.camera.reset();
                 self.request_current_spread();
                 self.update_title();
@@ -417,6 +452,170 @@ impl BookApp {
         self.reload_bookmarks();
     }
 
+    fn reload_annotations(&mut self) {
+        let (Some(store), Some(reader)) = (self.store.as_ref(), self.reader.as_mut()) else {
+            return;
+        };
+        let sha = &reader.cache.metadata().sha256;
+        match store.list_annotations(sha) {
+            Ok(list) => reader.annotations = list,
+            Err(err) => log::warn!("failed to reload annotations: {err}"),
+        }
+    }
+
+    fn reupload_composited_page(&mut self, page_index: usize) {
+        let (Some(renderer), Some(reader)) = (self.renderer.as_mut(), self.reader.as_ref()) else {
+            return;
+        };
+        let Some(base) = reader.raw_pages.get(&page_index) else {
+            return;
+        };
+        let mut anns = reader.annotations_for_page(page_index);
+        if let Some(active) = reader.active_stroke.as_ref()
+            && active.page_index == page_index
+        {
+            anns.push(AnnotationRecord {
+                id: -1,
+                sha256: String::new(),
+                page_index,
+                kind: AnnotationKind::Stroke {
+                    points: active.points.clone(),
+                    color: active.color,
+                    width: 0.0045,
+                },
+                created_at: String::new(),
+            });
+        }
+        let composited = composite_annotations(base, &anns);
+        renderer.upload_page(page_index, &composited, true);
+    }
+
+    fn add_annotation(&mut self, page_index: usize, kind: &AnnotationKind) {
+        let sha = match self.reader.as_ref() {
+            Some(r) => r.cache.metadata().sha256.clone(),
+            None => return,
+        };
+        if let Some(store) = self.store.as_ref()
+            && let Err(err) = store.add_annotation(&sha, page_index, kind)
+        {
+            log::warn!("failed to save annotation: {err}");
+        }
+        self.reload_annotations();
+        self.reupload_composited_page(page_index);
+    }
+
+    fn remove_annotation(&mut self, id: i64, page_index: usize) {
+        if let Some(store) = self.store.as_ref()
+            && let Err(err) = store.remove_annotation(id)
+        {
+            log::warn!("failed to remove annotation: {err}");
+        }
+        self.reload_annotations();
+        self.reupload_composited_page(page_index);
+    }
+
+    fn current_export_bundle(&self) -> Option<ExportBundle> {
+        let r = self.reader.as_ref()?;
+        Some(ExportBundle {
+            sha256: r.cache.metadata().sha256.clone(),
+            title: r.doc_title().to_string(),
+            bookmarks: r.bookmarks.clone(),
+            annotations: r.annotations.clone(),
+        })
+    }
+
+    fn export_json(&self) {
+        let Some(bundle) = self.current_export_bundle() else {
+            return;
+        };
+        let default_name = format!("{}.annotations.json", sanitize_filename(&bundle.title));
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Export Annotations (JSON)")
+            .set_file_name(&default_name)
+            .add_filter("JSON", &["json"])
+            .save_file()
+        else {
+            return;
+        };
+        match bundle.to_json_pretty() {
+            Ok(json) => {
+                if let Err(err) = std::fs::write(&path, json) {
+                    log::error!("failed to write JSON export '{}': {err}", path.display());
+                } else {
+                    log::info!("exported JSON annotations to '{}'", path.display());
+                }
+            }
+            Err(err) => log::error!("failed to serialize export bundle: {err}"),
+        }
+    }
+
+    fn export_markdown(&self) {
+        let Some(bundle) = self.current_export_bundle() else {
+            return;
+        };
+        let default_name = format!("{}.notes.md", sanitize_filename(&bundle.title));
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Export Notes (Markdown)")
+            .set_file_name(&default_name)
+            .add_filter("Markdown", &["md"])
+            .save_file()
+        else {
+            return;
+        };
+        if let Err(err) = std::fs::write(&path, bundle.to_markdown()) {
+            log::error!("failed to write Markdown export '{}': {err}", path.display());
+        } else {
+            log::info!("exported Markdown notes to '{}'", path.display());
+        }
+    }
+
+    fn import_json(&mut self) {
+        let (Some(store), Some(reader)) = (self.store.as_ref(), self.reader.as_ref()) else {
+            return;
+        };
+        let sha = reader.cache.metadata().sha256.clone();
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Import Annotations (JSON)")
+            .add_filter("JSON", &["json"])
+            .pick_file()
+        else {
+            return;
+        };
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(err) => {
+                log::error!("failed to read '{}': {err}", path.display());
+                return;
+            }
+        };
+        let bundle = match ExportBundle::from_json(&raw) {
+            Ok(b) => b,
+            Err(err) => {
+                log::error!("failed to parse JSON bundle '{}': {err}", path.display());
+                return;
+            }
+        };
+        let mut affected_pages = Vec::new();
+        for bm in &bundle.bookmarks {
+            let _ = store.add_bookmark(&sha, bm.page_index, &bm.label, &bm.note);
+        }
+        for ann in &bundle.annotations {
+            if store.add_annotation(&sha, ann.page_index, &ann.kind).is_ok() {
+                affected_pages.push(ann.page_index);
+            }
+        }
+        self.reload_bookmarks();
+        self.reload_annotations();
+        affected_pages.sort_unstable();
+        affected_pages.dedup();
+        for p in affected_pages {
+            self.reupload_composited_page(p);
+        }
+        if let Some(win) = self.window.as_ref() {
+            win.request_redraw();
+        }
+    }
+
     fn toggle_pin(&mut self) {
         if let Some(reader) = self.reader.as_mut() {
             if reader.pinned_page.is_some() {
@@ -467,6 +666,13 @@ impl BookApp {
         reader
             .cache
             .request_spread(reader.display_spread_index(), pw, ph);
+        let (left, right) = reader.cache.layout().pages_for_spread(reader.display_spread_index());
+        if let Some(idx) = left {
+            reader.cache.request_text_boxes(idx);
+        }
+        if let Some(idx) = right {
+            reader.cache.request_text_boxes(idx);
+        }
         if let Some(turn) = reader.turn {
             reader.cache.request_spread(turn.target_spread, pw, ph);
         }
@@ -490,7 +696,14 @@ impl BookApp {
         let ready = reader.cache.poll_ready();
         if !ready.is_empty() {
             for (key, img) in ready {
-                renderer.upload_page(key.index, &img);
+                let anns = reader.annotations_for_page(key.index);
+                reader.raw_pages.insert(key.index, Arc::clone(&img));
+                if anns.is_empty() {
+                    renderer.upload_page(key.index, &img, false);
+                } else {
+                    let composited = composite_annotations(&img, &anns);
+                    renderer.upload_page(key.index, &composited, true);
+                }
             }
             if let Some(win) = self.window.as_ref() {
                 win.request_redraw();
@@ -520,6 +733,12 @@ impl BookApp {
                     note,
                 } => self.add_bookmark(page_index, &label, &note),
                 HudAction::RemoveBookmark(id) => self.remove_bookmark(id),
+                HudAction::RemoveAnnotation { id, page_index } => {
+                    self.remove_annotation(id, page_index);
+                }
+                HudAction::ExportJson => self.export_json(),
+                HudAction::ExportMarkdown => self.export_markdown(),
+                HudAction::ImportJson => self.import_json(),
                 HudAction::TogglePin => self.toggle_pin(),
                 HudAction::ResetZoom => {
                     self.camera.reset();
@@ -532,13 +751,92 @@ impl BookApp {
         }
     }
 
+    fn raycast_cursor(&self, x: f64, y: f64) -> Option<raycast::PageHit> {
+        let (renderer, reader) = (self.renderer.as_ref()?, self.reader.as_ref()?);
+        let (vw, vh) = renderer.size();
+        let (vp, pw, ph, yl, yr) = renderer.raycast_params();
+        let (left, right) = reader.current_pages();
+        raycast_open_pages(
+            x as f32,
+            y as f32,
+            vw as f32,
+            vh as f32,
+            vp,
+            pw,
+            ph,
+            yl,
+            yr,
+            left,
+            right,
+        )
+    }
+
     fn handle_mouse_down(&mut self) {
+        if let Some(reader) = self.reader.as_ref()
+            && (reader.peeking || reader.turn.is_some())
+        {
+            return;
+        }
+
+        match self.hud.tool_mode {
+            ToolMode::Highlight => {
+                if let Some(hit) = self.raycast_cursor(self.cursor_pos.0, self.cursor_pos.1) {
+                    let color = self.hud.ink_color();
+                    let found_box = self.reader.as_ref().and_then(|r| {
+                        r.cache.text_boxes(hit.page_index).and_then(|boxes| {
+                            boxes.iter().find(|tb| {
+                                let r = tb.rect;
+                                hit.u >= r.x0 - 0.01
+                                    && hit.u <= r.x1 + 0.01
+                                    && hit.v >= r.y0 - 0.01
+                                    && hit.v <= r.y1 + 0.01
+                            })
+                        })
+                    });
+                    let (rect, text) = if let Some(tb) = found_box {
+                        (tb.rect, tb.text.clone())
+                    } else {
+                        // Fallback small highlight band centered on click when text boxes aren't present.
+                        (
+                            NormalizedRect {
+                                x0: (hit.u - 0.08).clamp(0.0, 1.0),
+                                y0: (hit.v - 0.015).clamp(0.0, 1.0),
+                                x1: (hit.u + 0.08).clamp(0.0, 1.0),
+                                y1: (hit.v + 0.015).clamp(0.0, 1.0),
+                            },
+                            String::new(),
+                        )
+                    };
+                    self.add_annotation(hit.page_index, &AnnotationKind::Highlight { rect, color, text });
+                    if let Some(win) = self.window.as_ref() {
+                        win.request_redraw();
+                    }
+                }
+                return;
+            }
+            ToolMode::Pen => {
+                if let Some(hit) = self.raycast_cursor(self.cursor_pos.0, self.cursor_pos.1) {
+                    let color = self.hud.ink_color();
+                    if let Some(reader) = self.reader.as_mut() {
+                        reader.active_stroke = Some(ActiveStroke {
+                            page_index: hit.page_index,
+                            points: vec![[hit.u, hit.v]],
+                            color,
+                        });
+                    }
+                    self.reupload_composited_page(hit.page_index);
+                    if let Some(win) = self.window.as_ref() {
+                        win.request_redraw();
+                    }
+                }
+                return;
+            }
+            ToolMode::Read => {}
+        }
+
         let (Some(renderer), Some(reader)) = (self.renderer.as_ref(), self.reader.as_mut()) else {
             return;
         };
-        if reader.peeking || reader.turn.is_some() {
-            return;
-        }
         let (vw, vh) = renderer.size();
         if vw == 0 || vh == 0 {
             return;
@@ -575,6 +873,34 @@ impl BookApp {
     fn handle_mouse_move(&mut self, x: f64, y: f64) {
         let prev = self.cursor_pos;
         self.cursor_pos = (x, y);
+
+        if self.reader.as_ref().is_some_and(|r| r.active_stroke.is_some()) {
+            if let Some(hit) = self.raycast_cursor(x, y) {
+                let mut changed_page = None;
+                if let Some(reader) = self.reader.as_mut()
+                    && let Some(active) = reader.active_stroke.as_mut()
+                    && active.page_index == hit.page_index
+                {
+                    let should_push = active.points.last().is_none_or(|p| {
+                        let dx = p[0] - hit.u;
+                        let dy = p[1] - hit.v;
+                        dx * dx + dy * dy > 0.000016
+                    });
+                    if should_push {
+                        active.points.push([hit.u, hit.v]);
+                        changed_page = Some(hit.page_index);
+                    }
+                }
+                if let Some(p) = changed_page {
+                    self.reupload_composited_page(p);
+                    if let Some(win) = self.window.as_ref() {
+                        win.request_redraw();
+                    }
+                }
+            }
+            return;
+        }
+
         let (Some(renderer), Some(reader)) = (self.renderer.as_ref(), self.reader.as_mut()) else {
             return;
         };
@@ -609,6 +935,18 @@ impl BookApp {
     }
 
     fn handle_mouse_up(&mut self) {
+        if let Some(stroke) = self.reader.as_mut().and_then(|r| r.active_stroke.take()) {
+            let kind = AnnotationKind::Stroke {
+                points: stroke.points,
+                color: stroke.color,
+                width: 0.0045,
+            };
+            self.add_annotation(stroke.page_index, &kind);
+            if let Some(win) = self.window.as_ref() {
+                win.request_redraw();
+            }
+            return;
+        }
         if let Some(reader) = self.reader.as_mut()
             && let Some(turn) = reader.turn.as_mut()
             && turn.dragging
@@ -928,27 +1266,37 @@ impl ApplicationHandler for BookApp {
                     {
                         let raw_input = egui_state.take_egui_input(win.as_ref());
                         let mut actions = Vec::new();
-                        let (doc_title, page_label, current_page, pinned_page, peeking, toc, bookmarks) =
-                            match self.reader.as_ref() {
-                                Some(r) => (
-                                    r.doc_title().to_string(),
-                                    r.page_label(),
-                                    r.primary_page(),
-                                    r.pinned_page,
-                                    r.peeking,
-                                    r.cache.metadata().toc.clone(),
-                                    r.bookmarks.clone(),
-                                ),
-                                None => (
-                                    "No PDF Open".to_string(),
-                                    "—".to_string(),
-                                    None,
-                                    None,
-                                    false,
-                                    Vec::new(),
-                                    Vec::new(),
-                                ),
-                            };
+                        let (
+                            doc_title,
+                            page_label,
+                            current_page,
+                            pinned_page,
+                            peeking,
+                            toc,
+                            bookmarks,
+                            annotations,
+                        ) = match self.reader.as_ref() {
+                            Some(r) => (
+                                r.doc_title().to_string(),
+                                r.page_label(),
+                                r.primary_page(),
+                                r.pinned_page,
+                                r.peeking,
+                                r.cache.metadata().toc.clone(),
+                                r.bookmarks.clone(),
+                                r.annotations.clone(),
+                            ),
+                            None => (
+                                "No PDF Open".to_string(),
+                                "—".to_string(),
+                                None,
+                                None,
+                                false,
+                                Vec::new(),
+                                Vec::new(),
+                                Vec::new(),
+                            ),
+                        };
                         let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
                             actions = build_hud(
                                 ui,
@@ -962,6 +1310,7 @@ impl ApplicationHandler for BookApp {
                                 peeking,
                                 &toc,
                                 &bookmarks,
+                                &annotations,
                             );
                         });
                         egui_state.handle_platform_output(win.as_ref(), full_output.platform_output);
@@ -1023,6 +1372,24 @@ impl ApplicationHandler for BookApp {
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }
+    }
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.trim_matches('_').is_empty() {
+        "book".to_string()
+    } else {
+        cleaned.trim_matches('_').to_string()
     }
 }
 
