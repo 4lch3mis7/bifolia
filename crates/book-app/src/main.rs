@@ -1139,6 +1139,18 @@ impl ApplicationHandler for BookApp {
                             }
                         }
                     }
+                    Key::Named(NamedKey::ArrowUp) => {
+                        self.camera.adjust_tilt(-4.0);
+                        if let Some(win) = self.window.as_ref() {
+                            win.request_redraw();
+                        }
+                    }
+                    Key::Named(NamedKey::ArrowDown) => {
+                        self.camera.adjust_tilt(4.0);
+                        if let Some(win) = self.window.as_ref() {
+                            win.request_redraw();
+                        }
+                    }
                     Key::Named(NamedKey::Home) => self.jump_to_page(0),
                     Key::Named(NamedKey::End) => {
                         if let Some(last) = self
@@ -1302,7 +1314,7 @@ impl ApplicationHandler for BookApp {
                                 ui,
                                 &mut self.hud,
                                 &mut self.settings,
-                                &self.camera,
+                                &mut self.camera,
                                 &doc_title,
                                 &page_label,
                                 current_page,

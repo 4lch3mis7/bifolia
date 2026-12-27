@@ -119,7 +119,7 @@ pub fn build_hud(
     ui: &mut Ui,
     hud: &mut HudState,
     settings: &mut ReadingSettings,
-    camera: &CameraState,
+    camera: &mut CameraState,
     doc_title: &str,
     page_label: &str,
     current_page: Option<usize>,
@@ -277,7 +277,7 @@ pub fn build_hud(
                         &mut actions,
                     );
                 }
-                HudPanel::Settings => draw_settings_panel(ui, settings),
+                HudPanel::Settings => draw_settings_panel(ui, settings, camera),
             });
     }
 
@@ -455,8 +455,25 @@ fn draw_notes_panel(
     });
 }
 
-fn draw_settings_panel(ui: &mut egui::Ui, settings: &mut ReadingSettings) {
+fn draw_settings_panel(
+    ui: &mut egui::Ui,
+    settings: &mut ReadingSettings,
+    camera: &mut CameraState,
+) {
     ui.heading("Reading Environment");
+    ui.separator();
+
+    ui.label(RichText::new("Camera View (↑ / ↓)").strong());
+    ui.add(
+        egui::Slider::new(
+            &mut camera.target_tilt_deg,
+            CameraState::MIN_TILT_DEG..=CameraState::MAX_TILT_DEG,
+        )
+        .text("Tilt")
+        .suffix("°"),
+    );
+    ui.small("0° = flat top-down · 16° = gentle · 35°+ = angled desk");
+    ui.add_space(10.0);
     ui.separator();
 
     ui.label(RichText::new("Desk Lamp Preset (L)").strong());
@@ -504,6 +521,7 @@ fn draw_settings_panel(ui: &mut egui::Ui, settings: &mut ReadingSettings) {
     ui.separator();
     ui.label(RichText::new("Shortcuts").strong());
     ui.small("← / → / Space : Turn page");
+    ui.small("↑ / ↓ : Adjust camera tilt");
     ui.small("Edge drag (Read) : Curl page");
     ui.small("Highlight / Pen : Click/draw on page");
     ui.small("Wheel / + / - / 0 : Zoom & reset");

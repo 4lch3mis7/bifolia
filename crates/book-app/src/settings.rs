@@ -133,13 +133,16 @@ impl ReadingSettings {
     }
 }
 
-/// Smooth perspective camera zoom and pan controller.
+/// Smooth perspective camera zoom, tilt, and pan controller.
 #[derive(Debug, Clone, Copy)]
 pub struct CameraState {
     pub zoom: f32,
     pub target_zoom: f32,
     pub pan: Vec2,
     pub target_pan: Vec2,
+    /// Camera tilt backward from straight overhead in degrees (`0°` = flat top-down, `55°` = angled desk).
+    pub tilt_deg: f32,
+    pub target_tilt_deg: f32,
 }
 
 impl Default for CameraState {
@@ -149,6 +152,8 @@ impl Default for CameraState {
             target_zoom: 1.0,
             pan: Vec2::ZERO,
             target_pan: Vec2::ZERO,
+            tilt_deg: Self::DEFAULT_TILT_DEG,
+            target_tilt_deg: Self::DEFAULT_TILT_DEG,
         }
     }
 }
@@ -156,10 +161,18 @@ impl Default for CameraState {
 impl CameraState {
     pub const MIN_ZOOM: f32 = 0.75;
     pub const MAX_ZOOM: f32 = 3.2;
+    pub const MIN_TILT_DEG: f32 = 0.0;
+    pub const MAX_TILT_DEG: f32 = 55.0;
+    pub const DEFAULT_TILT_DEG: f32 = 16.0;
 
     pub fn adjust_zoom(&mut self, factor: f32) {
         self.target_zoom = (self.target_zoom * factor).clamp(Self::MIN_ZOOM, Self::MAX_ZOOM);
         self.clamp_pan();
+    }
+
+    pub fn adjust_tilt(&mut self, delta_deg: f32) {
+        self.target_tilt_deg =
+            (self.target_tilt_deg + delta_deg).clamp(Self::MIN_TILT_DEG, Self::MAX_TILT_DEG);
     }
 
     pub fn add_pan(&mut self, delta: Vec2) {
@@ -170,15 +183,20 @@ impl CameraState {
     pub fn reset(&mut self) {
         self.target_zoom = 1.0;
         self.target_pan = Vec2::ZERO;
+        self.target_tilt_deg = Self::DEFAULT_TILT_DEG;
     }
 
     pub fn is_default(&self) -> bool {
-        (self.target_zoom - 1.0).abs() < 0.01 && self.target_pan.length() < 0.01
+        (self.target_zoom - 1.0).abs() < 0.01
+            && self.target_pan.length() < 0.01
+            && (self.target_tilt_deg - Self::DEFAULT_TILT_DEG).abs() < 0.5
     }
 
     /// Returns `true` if the camera is still interpolating toward its target.
     pub fn is_animating(&self) -> bool {
-        (self.zoom - self.target_zoom).abs() > 0.001 || (self.pan - self.target_pan).length() > 0.001
+        (self.zoom - self.target_zoom).abs() > 0.001
+            || (self.pan - self.target_pan).length() > 0.001
+            || (self.tilt_deg - self.target_tilt_deg).abs() > 0.05
     }
 
     /// Advance smooth exponential interpolation by `dt` seconds.
@@ -186,8 +204,10 @@ impl CameraState {
         let alpha = 1.0 - (-12.0 * dt.clamp(0.0, 0.1)).exp();
         let before_z = self.zoom;
         let before_p = self.pan;
+        let before_t = self.tilt_deg;
         self.zoom += (self.target_zoom - self.zoom) * alpha;
         self.pan += (self.target_pan - self.pan) * alpha;
+        self.tilt_deg += (self.target_tilt_deg - self.tilt_deg) * alpha;
 
         if (self.zoom - self.target_zoom).abs() <= 0.001 {
             self.zoom = self.target_zoom;
@@ -195,16 +215,30 @@ impl CameraState {
         if (self.pan - self.target_pan).length() <= 0.001 {
             self.pan = self.target_pan;
         }
-        (self.zoom - before_z).abs() > 0.0001 || (self.pan - before_p).length() > 0.0001
+        if (self.tilt_deg - self.target_tilt_deg).abs() <= 0.05 {
+            self.tilt_deg = self.target_tilt_deg;
+        }
+        (self.zoom - before_z).abs() > 0.0001
+            || (self.pan - before_p).length() > 0.0001
+            || (self.tilt_deg - before_t).abs() > 0.01
     }
 
-    /// Compute `(camera_pos, look_target)` for the current zoom and pan.
+    /// Compute `(camera_pos, look_target)` for the current zoom, tilt, and pan.
     pub fn view_vectors(&self) -> (Vec3, Vec3) {
-        let base_eye = Vec3::new(0.0, 2.75, 1.72);
-        let base_target = Vec3::new(0.0, 0.06, 0.04);
-        let offset = (base_eye - base_target) / self.zoom.max(0.5);
+        let base_target = Vec3::new(0.0, 0.06, 0.02);
+        let distance = 3.18 / self.zoom.max(0.5);
+        let tilt = self
+            .tilt_deg
+            .clamp(Self::MIN_TILT_DEG, Self::MAX_TILT_DEG)
+            .to_radians();
+        // Keep a tiny z component at 0° so `look_at_rh` with `Vec3::Y` stays non-singular.
+        let z_offset = (distance * tilt.sin()).max(0.02);
+        let y_offset = distance * tilt.cos();
         let pan_3d = Vec3::new(self.pan.x, 0.0, self.pan.y);
-        (base_target + pan_3d + offset, base_target + pan_3d)
+        (
+            base_target + pan_3d + Vec3::new(0.0, y_offset, z_offset),
+            base_target + pan_3d,
+        )
     }
 
     /// Quantized DPI multiplier for rasterizing visible pages when zoomed in.
