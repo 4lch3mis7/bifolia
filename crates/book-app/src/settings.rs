@@ -108,6 +108,8 @@ pub struct ReadingSettings {
     pub paper_tone: PaperTone,
     /// Ambient occlusion darkening inside the spine gutter `[0.0, 0.75]`.
     pub gutter_shadow: f32,
+    /// Invert horizontal two-finger touchpad swipe direction for natural scroll configs.
+    pub invert_touchpad_swipe: bool,
 }
 
 impl Default for ReadingSettings {
@@ -119,6 +121,7 @@ impl Default for ReadingSettings {
             lamp_elevation_deg: 54.0,
             paper_tone: PaperTone::NaturalCream,
             gutter_shadow: 0.48,
+            invert_touchpad_swipe: false,
         }
     }
 }

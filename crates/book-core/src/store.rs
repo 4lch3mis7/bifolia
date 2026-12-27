@@ -86,7 +86,11 @@ impl ReaderStore {
                      payload_json TEXT NOT NULL,
                      created_at TEXT NOT NULL DEFAULT (datetime('now'))
                  );
-                 CREATE INDEX IF NOT EXISTS idx_annotations_sha ON annotations (sha256, page_index);",
+                 CREATE INDEX IF NOT EXISTS idx_annotations_sha ON annotations (sha256, page_index);
+                 CREATE TABLE IF NOT EXISTS app_settings (
+                     key TEXT PRIMARY KEY,
+                     value TEXT NOT NULL
+                 );",
             )
             .map_err(|e| CoreError::Storage(e.to_string()))
     }
@@ -273,6 +277,30 @@ impl ReaderStore {
     pub fn remove_annotation(&self, id: i64) -> Result<()> {
         self.conn
             .execute("DELETE FROM annotations WHERE id = ?1", params![id])
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Read a persisted global app setting value by key.
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| CoreError::Storage(e.to_string()))
+    }
+
+    /// Write a persisted global app setting value by key.
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         Ok(())
     }

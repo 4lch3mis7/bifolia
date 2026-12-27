@@ -1,3 +1,4 @@
+mod gesture;
 mod hud;
 mod mesh;
 mod overlay;
@@ -15,6 +16,7 @@ use book_core::{
     AnnotationAction, AnnotationHistory, AnnotationKind, AnnotationRecord, Bookmark, ExportBundle,
     NormalizedRect, PageCache, ReaderStore, ReadingProgress,
 };
+use gesture::{GestureAction, SwipeDirection, TouchpadGesture};
 use glam::Vec2;
 use hud::{HudAction, HudState, ToolMode, build_hud, configure_theme};
 use overlay::{
@@ -89,18 +91,26 @@ impl TurnState {
     }
 
     fn release_drag(&mut self) {
+        let commit = match self.direction {
+            TurnDirection::Forward => self.curl_t >= 0.38,
+            TurnDirection::Backward => self.curl_t <= 0.62,
+        };
+        self.release_with_commit(commit);
+    }
+
+    fn release_with_commit(&mut self, commit: bool) {
         self.dragging = false;
         self.anim_from = self.curl_t;
         self.anim_to = match self.direction {
             TurnDirection::Forward => {
-                if self.curl_t >= 0.38 {
+                if commit {
                     1.0
                 } else {
                     0.0
                 }
             }
             TurnDirection::Backward => {
-                if self.curl_t <= 0.62 {
+                if commit {
                     0.0
                 } else {
                     1.0
@@ -480,6 +490,7 @@ struct BookApp {
     reader: Option<ReaderState>,
     settings: ReadingSettings,
     camera: CameraState,
+    gesture: TouchpadGesture,
     active_dpi_tier: u32,
     zoom_debounce_deadline: Option<Instant>,
     last_frame_time: Instant,
@@ -498,6 +509,12 @@ impl BookApp {
                 None
             }
         };
+        let mut settings = ReadingSettings::default();
+        if let Some(s) = store.as_ref()
+            && let Ok(Some(val)) = s.get_setting("invert_touchpad_swipe")
+        {
+            settings.invert_touchpad_swipe = val == "1" || val.eq_ignore_ascii_case("true");
+        }
         let egui_ctx = egui::Context::default();
         configure_theme(&egui_ctx);
 
@@ -510,8 +527,9 @@ impl BookApp {
             hud: HudState::default(),
             store,
             reader: None,
-            settings: ReadingSettings::default(),
+            settings,
             camera: CameraState::default(),
+            gesture: TouchpadGesture::new(),
             active_dpi_tier: 1600,
             zoom_debounce_deadline: None,
             last_frame_time: Instant::now(),
@@ -777,6 +795,101 @@ impl BookApp {
             self.apply_action_forward(&act);
             if let Some(win) = self.window.as_ref() {
                 win.request_redraw();
+            }
+        }
+    }
+
+    fn zoom_at_cursor(&mut self, factor: f32) {
+        if let Some(renderer) = self.renderer.as_ref() {
+            let (vw, vh) = renderer.size();
+            let (_, pw, ph, yl, yr, _) = renderer.raycast_params();
+            self.camera.set_frustum_context(
+                pw * 1.036,
+                ph * 0.535,
+                vw.max(1) as f32 / vh.max(1) as f32,
+            );
+            let ndc = Vec2::new(
+                (self.cursor_pos.0 as f32 / vw.max(1) as f32) * 2.0 - 1.0,
+                1.0 - (self.cursor_pos.1 as f32 / vh.max(1) as f32) * 2.0,
+            );
+            let plane_y = (yl + yr) * 0.5;
+            self.camera.zoom_toward_world_anchor(factor, ndc, plane_y);
+        } else {
+            self.camera.adjust_zoom(factor);
+        }
+        self.schedule_dpi_debounce();
+        if let Some(win) = self.window.as_ref() {
+            win.request_redraw();
+        }
+    }
+
+    fn apply_gesture_action(&mut self, action: GestureAction) {
+        match action {
+            GestureAction::None => {}
+            GestureAction::VerticalZoom { delta_y } => {
+                let step = (delta_y * 0.01).clamp(-0.35, 0.35);
+                if step.abs() > 0.0005 {
+                    let factor = (1.0 + step).clamp(0.75, 1.35);
+                    self.zoom_at_cursor(factor);
+                }
+            }
+            GestureAction::SwipeUpdate {
+                direction,
+                progress,
+            } => {
+                let mut need_prefetch = false;
+                if let Some(reader) = self.reader.as_mut()
+                    && !reader.peeking
+                {
+                    let want_dir = match direction {
+                        SwipeDirection::Next => TurnDirection::Forward,
+                        SwipeDirection::Prev => TurnDirection::Backward,
+                    };
+                    if let Some(turn) = reader.turn.as_mut()
+                        && turn.dragging
+                        && turn.direction == want_dir
+                    {
+                        turn.curl_t = match want_dir {
+                            TurnDirection::Forward => progress.clamp(0.0, 1.0),
+                            TurnDirection::Backward => (1.0 - progress).clamp(0.0, 1.0),
+                        };
+                    } else if reader.turn.is_none() {
+                        match want_dir {
+                            TurnDirection::Forward if reader.can_turn_forward() => {
+                                let mut t =
+                                    TurnState::start_drag(want_dir, reader.spread_index + 1, 0.16);
+                                t.curl_t = progress.clamp(0.0, 1.0);
+                                reader.turn = Some(t);
+                                need_prefetch = true;
+                            }
+                            TurnDirection::Backward if reader.can_turn_backward() => {
+                                let mut t =
+                                    TurnState::start_drag(want_dir, reader.spread_index - 1, 0.16);
+                                t.curl_t = (1.0 - progress).clamp(0.0, 1.0);
+                                reader.turn = Some(t);
+                                need_prefetch = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if need_prefetch {
+                    self.request_current_spread();
+                }
+                if let Some(win) = self.window.as_ref() {
+                    win.request_redraw();
+                }
+            }
+            GestureAction::SwipeRelease { commit } => {
+                if let Some(reader) = self.reader.as_mut()
+                    && let Some(turn) = reader.turn.as_mut()
+                    && turn.dragging
+                {
+                    turn.release_with_commit(commit);
+                    if let Some(win) = self.window.as_ref() {
+                        win.request_redraw();
+                    }
+                }
             }
         }
     }
@@ -1500,43 +1613,69 @@ impl ApplicationHandler for BookApp {
                     self.cursor_pos = (position.x, position.y);
                 }
             }
-            WindowEvent::MouseWheel { delta, .. } => {
+            WindowEvent::MouseWheel { delta, phase, .. } => {
+                // Always respect `egui` pointer/scroll focus first (e.g. scrolling TOC or Notes).
                 if egui_consumed || self.egui_ctx.egui_wants_pointer_input() {
                     return;
                 }
-                // Sanitize Wayland touchpad PixelDelta vs discrete LineDelta separately.
-                let step = match delta {
+                match delta {
                     MouseScrollDelta::LineDelta(_, y) if y.is_finite() => {
-                        y.clamp(-4.0, 4.0) * 0.12
+                        let step = y.clamp(-4.0, 4.0) * 0.12;
+                        if step.abs() > 0.0005 {
+                            let factor = (1.0 + step).clamp(0.75, 1.35);
+                            self.zoom_at_cursor(factor);
+                        }
                     }
-                    MouseScrollDelta::PixelDelta(pos) if pos.y.is_finite() => {
-                        (pos.y as f32 * 0.01).clamp(-0.35, 0.35)
+                    MouseScrollDelta::PixelDelta(pos)
+                        if pos.x.is_finite() && pos.y.is_finite() =>
+                    {
+                        // When zoomed in (> 1.05), pan smoothly across the spread instead of turning pages.
+                        if self.camera.target_zoom > 1.05 {
+                            self.gesture.reset();
+                            let vh = self
+                                .renderer
+                                .as_ref()
+                                .map(|r| r.size().1.max(1) as f32)
+                                .unwrap_or(800.0);
+                            let scale = 2.6 / (self.camera.zoom.max(0.8) * vh);
+                            let dx = if self.settings.invert_touchpad_swipe {
+                                pos.x as f32
+                            } else {
+                                -pos.x as f32
+                            };
+                            self.camera.add_pan(Vec2::new(dx * scale, -pos.y as f32 * scale));
+                            if let Some(win) = self.window.as_ref() {
+                                win.request_redraw();
+                            }
+                        } else {
+                            let scale_factor = self
+                                .window
+                                .as_ref()
+                                .map(|w| w.scale_factor() as f32)
+                                .unwrap_or(1.0);
+                            let action = self.gesture.handle_pixel_delta(
+                                pos.x as f32,
+                                pos.y as f32,
+                                phase,
+                                scale_factor,
+                                self.settings.invert_touchpad_swipe,
+                                Instant::now(),
+                            );
+                            self.apply_gesture_action(action);
+                        }
                     }
-                    _ => 0.0,
-                };
-                if step.abs() > 0.0005 {
-                    let factor = (1.0 + step).clamp(0.75, 1.35);
-                    if let Some(renderer) = self.renderer.as_ref() {
-                        let (vw, vh) = renderer.size();
-                        let (_, pw, ph, yl, yr, _) = renderer.raycast_params();
-                        self.camera.set_frustum_context(
-                            pw * 1.036,
-                            ph * 0.535,
-                            vw.max(1) as f32 / vh.max(1) as f32,
-                        );
-                        let ndc = Vec2::new(
-                            (self.cursor_pos.0 as f32 / vw.max(1) as f32) * 2.0 - 1.0,
-                            1.0 - (self.cursor_pos.1 as f32 / vh.max(1) as f32) * 2.0,
-                        );
-                        let plane_y = (yl + yr) * 0.5;
-                        self.camera.zoom_toward_world_anchor(factor, ndc, plane_y);
-                    } else {
-                        self.camera.adjust_zoom(factor);
-                    }
-                    self.schedule_dpi_debounce();
-                    if let Some(win) = self.window.as_ref() {
-                        win.request_redraw();
-                    }
+                    _ => {}
+                }
+            }
+            WindowEvent::PinchGesture { delta, .. } => {
+                // Respect `egui` pointer focus before pinching the 3D book.
+                if egui_consumed || self.egui_ctx.egui_wants_pointer_input() {
+                    return;
+                }
+                if delta.is_finite() && delta.abs() > 0.0001 {
+                    let factor = (1.0 + delta as f32).clamp(0.75, 1.35);
+                    self.gesture.reset();
+                    self.zoom_at_cursor(factor);
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -1871,6 +2010,7 @@ impl ApplicationHandler for BookApp {
                             ),
                         };
                         let prev_target_zoom = self.camera.target_zoom;
+                        let prev_invert = self.settings.invert_touchpad_swipe;
                         let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
                             actions = build_hud(
                                 ui,
@@ -1893,6 +2033,16 @@ impl ApplicationHandler for BookApp {
                         if (self.camera.target_zoom - prev_target_zoom).abs() > 0.001 {
                             self.zoom_debounce_deadline =
                                 Some(Instant::now() + Duration::from_millis(250));
+                        }
+                        if self.settings.invert_touchpad_swipe != prev_invert
+                            && let Some(store) = self.store.as_ref()
+                        {
+                            let val = if self.settings.invert_touchpad_swipe {
+                                "1"
+                            } else {
+                                "0"
+                            };
+                            let _ = store.set_setting("invert_touchpad_swipe", val);
                         }
                         egui_state.handle_platform_output(win.as_ref(), full_output.platform_output);
                         let ppp = full_output.pixels_per_point;
@@ -1943,6 +2093,11 @@ impl ApplicationHandler for BookApp {
         let now = Instant::now();
         self.poll_zoom_debounce(now);
 
+        let gesture_action = self.gesture.poll_idle(now);
+        if gesture_action != GestureAction::None {
+            self.apply_gesture_action(gesture_action);
+        }
+
         let animating_turn = self
             .reader
             .as_ref()
@@ -1952,18 +2107,25 @@ impl ApplicationHandler for BookApp {
             .reader
             .as_ref()
             .is_some_and(|r| r.cache.has_pending_uploads());
-
         let has_in_flight = self
             .reader
             .as_ref()
             .is_some_and(|r| r.cache.has_in_flight());
+
+        let mut earliest_deadline = self.zoom_debounce_deadline;
+        if let Some(gd) = self.gesture.next_deadline() {
+            earliest_deadline = Some(match earliest_deadline {
+                Some(d) => d.min(gd),
+                None => gd,
+            });
+        }
 
         if animating_turn || self.camera.is_animating() || has_queued_upload {
             event_loop.set_control_flow(ControlFlow::Poll);
             if let Some(win) = self.window.as_ref() {
                 win.request_redraw();
             }
-        } else if let Some(deadline) = self.zoom_debounce_deadline {
+        } else if let Some(deadline) = earliest_deadline {
             event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
         } else if has_in_flight {
             // Wake periodically to check for finished worker pages without busy-spinning.

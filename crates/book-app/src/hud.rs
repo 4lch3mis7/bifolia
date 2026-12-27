@@ -525,7 +525,7 @@ pub fn build_hud(
                                 &mut actions,
                             );
                         }
-                        HudPanel::Settings => draw_view_panel(ui, camera),
+                        HudPanel::Settings => draw_view_panel(ui, camera, settings),
                     }
                 });
             });
@@ -904,7 +904,11 @@ fn draw_notes_panel(
     });
 }
 
-fn draw_view_panel(ui: &mut egui::Ui, camera: &mut CameraState) {
+fn draw_view_panel(
+    ui: &mut egui::Ui,
+    camera: &mut CameraState,
+    settings: &mut ReadingSettings,
+) {
     ui.heading("Camera & Shortcuts");
     ui.separator();
 
@@ -925,6 +929,12 @@ fn draw_view_panel(ui: &mut egui::Ui, camera: &mut CameraState) {
         .suffix("×"),
     );
     ui.small("0° = overhead · 14° = classic reading · 35°+ = angled desk");
+    ui.add_space(6.0);
+    ui.checkbox(
+        &mut settings.invert_touchpad_swipe,
+        "Invert touchpad swipe",
+    )
+    .on_hover_text("Flip two-finger horizontal swipe direction for Wayland natural scroll");
 
     ui.add_space(10.0);
     ui.separator();
