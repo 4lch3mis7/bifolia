@@ -40,3 +40,7 @@ update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
 - `Wheel` / `Pinch` / `+` / `-` / `0` — Optical zoom & reset
 - `B` — Quick bookmark · `F` / hold `Q` — Pin & peek
 - `L` / `[` / `]` — Lamp preset & angle · `T` — Paper stock · `F1` — Toggle HUD
+
+## Fonts & Third-Party Licenses
+
+- **Noto Serif Devanagari** (`assets/fonts/NotoSerifDevanagari-Regular.ttf`, Copyright 2022 The Noto Project Authors) is bundled for offline Devanagari shaping and UI rendering under the **SIL Open Font License 1.1** — see [assets/fonts/OFL.txt](assets/fonts/OFL.txt).

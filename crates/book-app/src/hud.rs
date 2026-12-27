@@ -127,18 +127,26 @@ impl HudState {
     }
 }
 
-/// Load available system Unicode / Devanagari fallback fonts into `egui` so non-Latin PDF
-/// filenames and table-of-contents entries render cleanly instead of missing-glyph boxes.
+/// Register the bundled Noto Serif Devanagari fallback font directly into `egui` so
+/// Devanagari titles, bookmarks, and TOC entries always render out of the box, with
+/// optional system fallbacks for other Unicode scripts (CJK, Arabic, etc.).
 pub fn configure_fonts(ctx: &Context) {
-    let candidates = [
-        (
-            "noto-devanagari",
-            &[
-                "/usr/share/fonts/noto/NotoSansDevanagari-Regular.ttf",
-                "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
-                "/usr/share/fonts/google-noto/NotoSansDevanagari-Regular.ttf",
-            ][..],
-        ),
+    let mut fonts = egui::FontDefinitions::default();
+
+    // Bundled Devanagari serif fallback (always available offline on every system).
+    fonts.font_data.insert(
+        "noto-serif-devanagari".to_string(),
+        egui::FontData::from_static(crate::textures::DEVANAGARI_FONT_BYTES).into(),
+    );
+    if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+        list.push("noto-serif-devanagari".to_string());
+    }
+    if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+        list.push("noto-serif-devanagari".to_string());
+    }
+
+    // Optional extra system fallbacks for other scripts (never required or fatal if absent).
+    let extra_candidates = [
         (
             "noto-sans",
             &[
@@ -156,10 +164,8 @@ pub fn configure_fonts(ctx: &Context) {
         ),
     ];
 
-    let mut fonts = egui::FontDefinitions::default();
-    let mut loaded = 0usize;
-
-    for (name, paths) in candidates {
+    let mut extra_loaded = 0usize;
+    for (name, paths) in extra_candidates {
         let Some(bytes) = paths.iter().find_map(|p| std::fs::read(p).ok()) else {
             continue;
         };
@@ -172,13 +178,13 @@ pub fn configure_fonts(ctx: &Context) {
         if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
             list.push(name.to_string());
         }
-        loaded += 1;
+        extra_loaded += 1;
     }
 
-    if loaded > 0 {
-        log::info!("registered {loaded} system Unicode/Devanagari fallback font(s) in egui");
-        ctx.set_fonts(fonts);
-    }
+    log::info!(
+        "registered bundled Noto Serif Devanagari font (+{extra_loaded} optional system fallback(s)) in egui"
+    );
+    ctx.set_fonts(fonts);
 }
 
 /// Apply a minimal dark-glass theme with crisp contrast for drawers and text inputs.

@@ -8,6 +8,11 @@ use image::RgbaImage;
 
 const EX_LIBRIS_EMBLEM_PNG: &[u8] = include_bytes!("../../../assets/ex-libris-emblem.png");
 
+/// Bundled Noto Serif Devanagari Regular font (SIL OFL 1.1) shared by `cosmic-text`
+/// and `egui` so Devanagari mottos, titles, and bookmarks always render out of the box.
+pub const DEVANAGARI_FONT_BYTES: &[u8] =
+    include_bytes!("../../../assets/fonts/NotoSerifDevanagari-Regular.ttf");
+
 fn embedded_emblem_cropped() -> Option<&'static RgbaImage> {
     static EMBLEM: OnceLock<Option<RgbaImage>> = OnceLock::new();
     EMBLEM
@@ -581,8 +586,13 @@ struct BookplateTextEngine {
 fn text_engine() -> &'static Mutex<BookplateTextEngine> {
     static ENGINE: OnceLock<Mutex<BookplateTextEngine>> = OnceLock::new();
     ENGINE.get_or_init(|| {
+        let mut font_system = FontSystem::new();
+        // Always register the bundled Noto Serif Devanagari font alongside system fonts.
+        font_system
+            .db_mut()
+            .load_font_data(DEVANAGARI_FONT_BYTES.to_vec());
         Mutex::new(BookplateTextEngine {
-            font_system: FontSystem::new(),
+            font_system,
             swash_cache: SwashCache::new(),
         })
     })
