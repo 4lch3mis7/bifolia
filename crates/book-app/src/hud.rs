@@ -1227,6 +1227,8 @@ fn draw_settings_panel(
     ui.small("L : Cycle reading mood");
     ui.small("Wheel / Pinch / + / - / 0 : Zoom");
     ui.small("F1 : Lock / unlock HUD");
+    ui.small("Esc : Cancel / close / reset zoom");
+    ui.small("Ctrl+Q : Quit");
 }
 
 fn draw_recent_books_modal(

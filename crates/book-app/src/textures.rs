@@ -261,10 +261,10 @@ impl Default for BookplateData<'_> {
     }
 }
 
-/// Generate a classic **Turkish/Ebru comb-marbled endpaper** texture (`width × height`) in sRGB.
+/// Generate a calm, organic **antique stone / shell marbled endpaper** texture (`width × height`) in sRGB.
 ///
-/// Uses alternating horizontal pigment bands displaced by multi-frequency sinusoidal
-/// comb-rake teeth and a secondary perpendicular wave warp for crisp flowing veins.
+/// Uses smooth low-frequency domain-warped fBm swirls and gentle feathered veins in cohesive,
+/// low-contrast heirloom shades that recede gracefully behind the cream bookplate.
 pub fn generate_endpaper_texture(
     width: u32,
     height: u32,
@@ -274,65 +274,83 @@ pub fn generate_endpaper_texture(
     let h = height.max(64) as usize;
     let mut img = RgbaImage::new(w as u32, h as u32);
 
-    // Classic vintage Ebru palette: slate-teal, warm ochre, olive green, cream, dark espresso.
-    let slate_teal = [0.173_f32, 0.290, 0.294]; // #2C4A4B
-    let ochre = [0.651_f32, 0.482, 0.235]; // #A67B3C
-    let olive = [0.290_f32, 0.329, 0.208]; // #4A5435
-    let cream = [0.851_f32, 0.773, 0.627]; // #D9C5A0
-    let espresso = [0.137_f32, 0.106, 0.086]; // #231B16
-    let palette = [
-        slate_teal, espresso, ochre, cream, olive, espresso, slate_teal, cream, ochre, olive,
-    ];
-    let num_bands = palette.len() as f32;
+    // Low-contrast heirloom palette harmonized with dark walnut & cream rag paper.
+    let slate_pine = [
+        srgb_u8_to_f32(0x2A),
+        srgb_u8_to_f32(0x36),
+        srgb_u8_to_f32(0x36),
+    ]; // #2A3636
+    let warm_umber = [
+        srgb_u8_to_f32(0x47),
+        srgb_u8_to_f32(0x37),
+        srgb_u8_to_f32(0x2B),
+    ]; // #47372B
+    let aged_ochre = [
+        srgb_u8_to_f32(0x8A),
+        srgb_u8_to_f32(0x6D),
+        srgb_u8_to_f32(0x48),
+    ]; // #8A6D48
+    let dusty_parchment = [
+        srgb_u8_to_f32(0xBF),
+        srgb_u8_to_f32(0xA9),
+        srgb_u8_to_f32(0x8A),
+    ]; // #BFA98A
 
     let inv_w = 1.0 / w as f32;
     let inv_h = 1.0 / h as f32;
-    let tau = std::f32::consts::TAU;
 
     for y in 0..h {
         let v = y as f32 * inv_h;
         for x in 0..w {
             let u = x as f32 * inv_w;
 
-            // Step 1: Fine sinusoidal comb-rake displacement along Y (classic nonpareil comb).
-            let organic = (periodic_fbm(u, v, 3, 4, 41) - 0.5) * 0.16;
-            let comb_primary = (u * 13.0 * tau).sin() * 0.055;
-            let comb_teeth = (u * 29.0 * tau + v * 1.4).sin() * 0.020;
-            let comb_fine = (u * 53.0 * tau - v * 2.2).sin() * 0.008;
-            let y_raked = v + comb_primary + comb_teeth + comb_fine + organic;
+            // Two-stage smooth domain-warped fBm for calm, fluid antique stone/shell swirls.
+            let qx = periodic_fbm(u, v, 2, 2, 41);
+            let qy = periodic_fbm(u + 0.37, v + 0.19, 2, 2, 73);
+            let rx = periodic_fbm(u + qx * 0.48, v + qy * 0.48, 3, 3, 109);
+            let ry = periodic_fbm(u + qy * 0.44 + 0.13, v + qx * 0.44 + 0.29, 3, 3, 151);
 
-            // Step 2: Secondary perpendicular wave warp (flowing bouquet curl).
-            let u_warp =
-                u + (y_raked * 3.5 * tau).sin() * 0.085 + (y_raked * 7.0 * tau).cos() * 0.032;
-            let v_final = y_raked + (u_warp * 5.0 * tau).sin() * 0.048;
+            let swirl = periodic_fbm(u + rx * 0.42, v + ry * 0.42, 2, 3, 199);
+            let secondary = periodic_fbm(u + ry * 0.30 + 0.51, v + rx * 0.30 + 0.23, 3, 2, 257);
 
-            // Sample alternating horizontal pigment bands sharply with crisp vein edges.
-            let repeat_pos = (v_final * 2.2).rem_euclid(1.0) * num_bands;
-            let idx0 = (repeat_pos.floor() as usize) % palette.len();
-            let idx1 = (idx0 + 1) % palette.len();
-            let frac = repeat_pos.fract();
-            // Crisp pigment transition edge with a tiny soft anti-aliased feather.
-            let blend = smoothstep(0.38, 0.62, frac);
-            let mut col = lerp_rgb(palette[idx0], palette[idx1], blend);
+            // Smooth, low-contrast blend across the 4 heirloom shades (no harsh stripes).
+            let tone = (swirl * 0.72 + secondary * 0.28).clamp(0.0, 1.0);
+            let mut col = lerp_rgb(slate_pine, warm_umber, smoothstep(0.18, 0.46, tone));
+            col = lerp_rgb(col, aged_ochre, smoothstep(0.42, 0.68, tone));
+            col = lerp_rgb(col, dusty_parchment, smoothstep(0.64, 0.90, tone));
 
-            // Hairline dark espresso vein outline tracing band boundaries.
-            let boundary_dist = (frac - 0.5).abs();
-            let vein = (1.0 - boundary_dist / 0.055).clamp(0.0, 1.0);
-            col = lerp_rgb(col, espresso, vein * 0.34);
+            // Gentle feathered stone veins (soft wide falloff, no sharp spikes or pure black).
+            let ridge_a = ((rx * 2.0 - 1.0).abs() - 0.015).max(0.0);
+            let vein_dark = (1.0 - smoothstep(0.0, 0.15, ridge_a)) * 0.22;
+            col = lerp_rgb(col, warm_umber, vein_dark);
 
-            // Subtle fine rag-paper texture + soft leather-rim contact darkening.
-            let grain = (periodic_noise(u, v, 110, 140, 311) - 0.5) * 0.035;
-            let edge_x = smoothstep(0.0, 0.055, u) * smoothstep(0.0, 0.055, 1.0 - u);
-            let edge_y = smoothstep(0.0, 0.045, v) * smoothstep(0.0, 0.045, 1.0 - v);
-            let rim_ao = 0.72 + 0.28 * edge_x * edge_y;
+            let ridge_b = ((secondary * 2.0 - 1.0).abs() - 0.02).max(0.0);
+            let vein_light = (1.0 - smoothstep(0.0, 0.13, ridge_b)) * 0.16;
+            col = lerp_rgb(col, dusty_parchment, vein_light);
+
+            // Subtle fine rag-paper fiber grain layered across the marbled wash.
+            let fiber_h = periodic_noise(u, v, 96, 180, 311) - 0.5;
+            let fiber_v = periodic_noise(u, v, 160, 88, 419) - 0.5;
+            let fiber_fine = periodic_noise(u, v, 210, 210, 521) - 0.5;
+            let grain = (fiber_h * 0.40 + fiber_v * 0.35 + fiber_fine * 0.25) * 0.042;
+
+            // Soft ambient vignette around outer cover edges and deeper toward the spine gutter
+            // so the marbling recedes gracefully behind the cream bookplate card.
+            let edge_x = smoothstep(0.0, 0.16, u) * smoothstep(0.0, 0.16, 1.0 - u);
+            let edge_y = smoothstep(0.0, 0.14, v) * smoothstep(0.0, 0.14, 1.0 - v);
+            let radial_dx = (u - 0.5) * 2.0;
+            let radial_dy = (v - 0.48) * 2.0;
+            let radial = (radial_dx * radial_dx + radial_dy * radial_dy).sqrt();
+            let corner_vig = 1.0 - smoothstep(0.45, 1.38, radial) * 0.22;
+            let edge_ao = (0.70 + 0.30 * edge_x * edge_y) * corner_vig;
 
             img.put_pixel(
                 x as u32,
                 y as u32,
                 image::Rgba([
-                    (((col[0] + grain) * rim_ao).clamp(0.0, 1.0) * 255.0).round() as u8,
-                    (((col[1] + grain) * rim_ao).clamp(0.0, 1.0) * 255.0).round() as u8,
-                    (((col[2] + grain) * rim_ao).clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (((col[0] + grain) * edge_ao).clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (((col[1] + grain) * edge_ao).clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (((col[2] + grain) * edge_ao).clamp(0.0, 1.0) * 255.0).round() as u8,
                     255,
                 ]),
             );

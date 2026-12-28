@@ -1353,38 +1353,49 @@ impl ApplicationHandler for BookApp {
                 let ctrl =
                     self.modifiers.state().control_key() || self.modifiers.state().super_key();
 
-                // Global `Ctrl+F` shortcut opens & focuses the floating search bar.
-                if ctrl
-                    && let Key::Character(ref ch) = event.logical_key
-                    && ch.eq_ignore_ascii_case("f")
-                {
-                    self.hud.open_find();
-                    if let Some(win) = self.window.as_ref() {
-                        win.request_redraw();
+                // Global `Ctrl+Q` quits cleanly; `Ctrl+F` opens & focuses the floating search bar.
+                if ctrl && let Key::Character(ref ch) = event.logical_key {
+                    if ch.eq_ignore_ascii_case("q") {
+                        event_loop.exit();
+                        return;
                     }
-                    return;
+                    if ch.eq_ignore_ascii_case("f") {
+                        self.hud.open_find();
+                        if let Some(win) = self.window.as_ref() {
+                            win.request_redraw();
+                        }
+                        return;
+                    }
                 }
 
-                // `Esc` dismisses active find/popover/drawer even when an input box has focus.
+                // `Esc` is strictly non-destructive:
+                // 1) cancel active drag/page-turn, 2) close open overlay/input,
+                // 3) reset zoom/pan to 100%, 4) otherwise do nothing.
                 if event.logical_key == Key::Named(NamedKey::Escape) {
-                    if self.hud.has_any_overlay() {
+                    let has_active_turn = self.reader.as_ref().is_some_and(|r| r.turn.is_some());
+                    if self.panning || has_active_turn {
+                        self.panning = false;
+                        self.gesture.reset();
+                        if let Some(reader) = self.reader.as_mut() {
+                            reader.turn = None;
+                        }
+                        if let Some(win) = self.window.as_ref() {
+                            win.request_redraw();
+                        }
+                    } else if self.hud.has_any_overlay() {
                         if let Some(HudAction::SearchClose) = self.hud.close_top_overlay() {
                             self.clear_search();
                         } else if let Some(win) = self.window.as_ref() {
                             win.request_redraw();
                         }
-                        return;
                     } else if !self.camera.is_default() {
                         self.camera.reset();
                         self.schedule_dpi_debounce();
                         if let Some(win) = self.window.as_ref() {
                             win.request_redraw();
                         }
-                        return;
-                    } else {
-                        event_loop.exit();
-                        return;
                     }
+                    return;
                 }
 
                 if self.egui_ctx.egui_wants_keyboard_input() {

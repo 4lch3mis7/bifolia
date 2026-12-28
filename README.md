@@ -11,7 +11,7 @@ A local-only, privacy-first 3D PDF book reader written in Rust (`wgpu` + `egui` 
 - **Instant full-PDF search (`Ctrl+F`):** Background multi-page text search with live match counter (`3 / 14`), `Enter` / `Shift+Enter` stepping, and warm translucent match highlights rendered directly on the curved 3D pages.
 - **Direct ToC & Bookmarks popovers:** Dedicated `ToC` (highlighting the active chapter) and `Bookmarks` (double-click to edit short labels) panels alongside a persistent Recent Books launcher and one-click vector bookmark ribbon toggle (`B`).
 - **Wayland touchpad gestures:** Axis-locked two-finger horizontal page scrubbing with inertia guard, native pinch-to-zoom, and optical FOV zoom (zero parallax clipping of outer page edges).
-- **Customizable Unicode / देवनागरी bookplate:** Marbled Turkish/Ebru endpapers with an embedded letterpress emblem and OpenType-shaped bookplate (`cosmic-text` + bundled `Noto Serif Devanagari`).
+- **Customizable Unicode / देवनागरी bookplate:** Antique stone/shell marbled endpapers with an embedded letterpress emblem and OpenType-shaped bookplate (`cosmic-text` + bundled `Noto Serif Devanagari`).
 - **Local SQLite persistence:** Reading progress, bookmarks, and recent books history are keyed by each PDF's SHA-256 fingerprint under standard OS user data directories.
 
 ## Install
@@ -106,7 +106,8 @@ update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
 | `L` | Cycle `ReadingMood` (`Warm Study` / `Evening Lamp` / `Daylight`) |
 | `O` | Open PDF |
 | `F1` | Lock / unlock auto-hiding HUD |
-| `Esc` | Close Find / overlay / reset zoom / quit |
+| `Esc` | Cancel drag/turn, close overlay, or reset zoom |
+| `Ctrl+Q` | Quit |
 
 ## Security & Privacy Guarantee
 
