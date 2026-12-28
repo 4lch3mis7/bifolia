@@ -56,6 +56,8 @@ pub struct HudState {
     pub focus_bookmark_edit: bool,
     /// Non-blocking toast message with expiry timestamp (e.g. missing recent PDF).
     pub status_message: Option<(String, Instant)>,
+    /// Active book-switching loader label (renders a centered rotating spinner pill).
+    pub loading_label: Option<String>,
 }
 
 impl Default for HudState {
@@ -74,6 +76,7 @@ impl Default for HudState {
             editing_bookmark_text: String::new(),
             focus_bookmark_edit: false,
             status_message: None,
+            loading_label: None,
         }
     }
 }
@@ -292,6 +295,27 @@ fn draw_close_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
         [Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)],
         stroke,
     );
+}
+
+/// Draw a smooth rotating antique-brass arc spinner.
+fn draw_spinner(painter: &egui::Painter, center: Pos2, radius: f32, time_s: f64, color: Color32) {
+    painter.circle_stroke(
+        center,
+        radius,
+        Stroke::new(2.0, Color32::from_rgba_unmultiplied(235, 218, 188, 44)),
+    );
+    let start_angle = (time_s * 5.2) as f32;
+    let arc_len = std::f32::consts::PI * 0.65;
+    let segs = 18usize;
+    let mut pts = Vec::with_capacity(segs + 1);
+    for i in 0..=segs {
+        let a = start_angle + arc_len * (i as f32 / segs as f32);
+        pts.push(Pos2::new(
+            center.x + a.cos() * radius,
+            center.y + a.sin() * radius,
+        ));
+    }
+    painter.add(egui::epaint::PathShape::line(pts, Stroke::new(2.2, color)));
 }
 
 fn icon_button(
@@ -559,6 +583,47 @@ pub fn build_hud(
                                 .font(FontId::proportional(13.5))
                                 .color(Color32::from_rgb(248, 232, 218)),
                         );
+                    });
+            });
+    }
+
+    if let Some(ref loading_name) = hud.loading_label {
+        let time_s = ctx.input(|i| i.time);
+        ctx.request_repaint();
+        egui::Area::new(egui::Id::unique("hud_loading_pill"))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .interactable(false)
+            .order(egui::Order::Foreground)
+            .show(&ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(20, 17, 15, 238))
+                    .stroke(Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(228, 192, 136, 115),
+                    ))
+                    .corner_radius(CornerRadius::same(18))
+                    .inner_margin(egui::Margin::symmetric(18, 11))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 11.0;
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::new(20.0, 20.0), Sense::hover());
+                            draw_spinner(
+                                ui.painter(),
+                                rect.center(),
+                                8.0,
+                                time_s,
+                                Color32::from_rgb(220, 184, 128),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "Opening {}...",
+                                    truncate_label(loading_name, 34)
+                                ))
+                                .font(FontId::proportional(14.5))
+                                .color(Color32::from_rgb(246, 236, 218)),
+                            );
+                        });
                     });
             });
     }

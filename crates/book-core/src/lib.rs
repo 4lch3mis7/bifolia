@@ -10,8 +10,8 @@ pub mod pdf;
 pub mod store;
 
 pub use cache::{
-    DocumentMetadata, MipChain, MipLevel, PageCache, PageKey, Priority, RenderedPage, SearchUpdate,
-    build_mip_chain_box,
+    DocumentMetadata, MipChain, MipLevel, PageCache, PageKey, PendingSwitch, Priority,
+    RenderedPage, SearchUpdate, build_mip_chain_box,
 };
 pub use document::{
     CharBox, Document, NormalizedRect, PageSize, PageTextLayer, SearchMatch, SpreadLayout, TextBox,

@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use book_core::{
-    AppConfig, Bookmark, PageCache, ReaderStore, ReadingProgress, RecentBook, SearchMatch,
-    default_config_path,
+    AppConfig, Bookmark, PageCache, PendingSwitch, ReaderStore, ReadingProgress, RecentBook,
+    SearchMatch, default_config_path,
 };
 use gesture::{GestureAction, SwipeDirection, TouchpadGesture};
 use glam::Vec2;
@@ -384,6 +384,12 @@ fn print_help() {
     );
 }
 
+struct PendingOpen {
+    path: PathBuf,
+    start_page: Option<usize>,
+    pending: PendingSwitch,
+}
+
 struct BookApp {
     initial_pdf: Option<PathBuf>,
     initial_page: Option<usize>,
@@ -397,6 +403,8 @@ struct BookApp {
     recent_books: Vec<RecentBook>,
     hovered_drop_file: Option<PathBuf>,
     reader: Option<ReaderState>,
+    pending_open: Option<PendingOpen>,
+    awaiting_first_spread: Option<Instant>,
     settings: ReadingSettings,
     camera: CameraState,
     gesture: TouchpadGesture,
@@ -455,6 +463,8 @@ impl BookApp {
             recent_books,
             hovered_drop_file: None,
             reader: None,
+            pending_open: None,
+            awaiting_first_spread: None,
             settings,
             camera: CameraState::default(),
             gesture: TouchpadGesture::new(),
@@ -473,92 +483,44 @@ impl BookApp {
     }
 
     fn open_pdf(&mut self, path: PathBuf, start_page: Option<usize>) {
-        // Reuse the existing single PDFium worker thread when switching books so we never
-        // re-initialize PDFium's global library bindings and keep the current book open on error.
-        let open_result = if let Some(mut existing) = self.reader.take() {
-            match existing.cache.switch_pdf(path.clone()) {
-                Ok(_) => Ok(existing.cache),
-                Err(err) => {
-                    self.reader = Some(existing);
-                    Err(err)
-                }
-            }
-        } else {
-            PageCache::open_pdf(path.clone(), 28)
-        };
-
-        match open_result {
-            Ok(cache) => {
-                let sha = cache.metadata().sha256.clone();
-                let (mut progress, bookmarks) = if let Some(store) = self.store.as_ref() {
-                    let p = store.load_progress(&sha).unwrap_or_default();
-                    let b = store.list_bookmarks(&sha).unwrap_or_default();
-                    (p, b)
-                } else {
-                    (ReadingProgress::default(), Vec::new())
-                };
-                if let Some(target_page) = start_page {
-                    let clamped_page =
-                        target_page.min(cache.metadata().page_count.saturating_sub(1));
-                    progress.spread_index = cache.layout().spread_for_page(clamped_page);
-                }
-                log::info!(
-                    "opened '{}' ({} pages, sha256={}, restored spread={}, bookmarks={})",
-                    path.display(),
-                    cache.metadata().page_count,
-                    &sha[..12.min(sha.len())],
-                    progress.spread_index,
-                    bookmarks.len(),
-                );
-                let title_for_bookplate = cache
-                    .metadata()
-                    .title
-                    .as_deref()
-                    .or_else(|| path.file_stem().and_then(|n| n.to_str()))
-                    .unwrap_or("Personal Library")
-                    .to_string();
-                let mut reader = ReaderState::new(cache, progress, bookmarks);
-                let last_page = reader.primary_page().unwrap_or(0);
-                let page_count = reader.cache.metadata().page_count;
-                if let Some(store) = self.store.as_ref() {
-                    let _ = store.record_recent_book(
-                        &path,
-                        &sha,
-                        &title_for_bookplate,
-                        last_page,
-                        page_count,
-                    );
-                    if let Ok(list) = store.list_recent_books(10) {
-                        self.recent_books = list;
+        // When a book is already open, switch asynchronously on the existing single PDFium
+        // worker thread so the UI never freezes and displays a smooth rotating loader pill.
+        if let Some(reader) = self.reader.as_ref() {
+            match reader.cache.begin_switch_pdf(path.clone()) {
+                Ok(pending) => {
+                    let display_name = path
+                        .file_stem()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("PDF")
+                        .to_string();
+                    self.pending_open = Some(PendingOpen {
+                        path,
+                        start_page,
+                        pending,
+                    });
+                    self.awaiting_first_spread = None;
+                    self.hud.loading_label = Some(display_name);
+                    self.hud.close_overlay(hud::ActiveOverlay::Recent);
+                    self.hud.close_find();
+                    if let Some(win) = self.window.as_ref() {
+                        win.request_redraw();
                     }
                 }
-                if let Some(renderer) = self.renderer.as_mut() {
-                    renderer.clear_pages();
-                    renderer.clear_search_highlights();
-                    let plate = textures::BookplateData {
-                        heading: &self.app_config.bookplate_heading,
-                        subheading: &self.app_config.bookplate_subheading,
-                        book_title: Some(&title_for_bookplate),
-                        show_book_title: self.app_config.ex_libris_show_book_title,
-                    };
-                    renderer.set_bookplate(&plate);
-                }
-                self.bookplate_debounce_deadline = None;
-                self.search_debounce_deadline = None;
-                self.hovered_drop_file = None;
-                self.hud.close_find();
-                self.hud.close_overlay(hud::ActiveOverlay::Recent);
-                self.hud.note_pointer_activity(Instant::now());
-                reader.turn = None;
-                self.reader = Some(reader);
-                self.camera.reset();
-                self.request_current_spread();
-                self.persist_progress();
-                self.update_title();
-                if let Some(win) = self.window.as_ref() {
-                    win.request_redraw();
+                Err(err) => {
+                    log::error!("failed to queue PDF switch '{}': {err}", path.display());
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("PDF");
+                    self.hud
+                        .set_status(format!("Could not open {name}"), Instant::now());
+                    if let Some(win) = self.window.as_ref() {
+                        win.request_redraw();
+                    }
                 }
             }
+            return;
+        }
+
+        match PageCache::open_pdf(path.clone(), 28) {
+            Ok(cache) => self.finalize_opened_book(cache, path, start_page),
             Err(err) => {
                 log::error!("failed to open PDF '{}': {err}", path.display());
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("PDF");
@@ -568,6 +530,110 @@ impl BookApp {
                     win.request_redraw();
                 }
             }
+        }
+    }
+
+    fn poll_pending_open(&mut self) {
+        let result = self
+            .pending_open
+            .as_ref()
+            .and_then(|p| p.pending.try_recv());
+        let Some(res) = result else {
+            return;
+        };
+        let Some(req) = self.pending_open.take() else {
+            return;
+        };
+
+        match res {
+            Ok(metadata) => {
+                if let Some(mut existing) = self.reader.take() {
+                    existing.cache.finish_switch_pdf(metadata);
+                    self.awaiting_first_spread = Some(Instant::now());
+                    self.finalize_opened_book(existing.cache, req.path, req.start_page);
+                }
+            }
+            Err(err) => {
+                log::error!("failed to open PDF '{}': {err}", req.path.display());
+                self.hud.loading_label = None;
+                self.awaiting_first_spread = None;
+                let name = req
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("PDF");
+                self.hud
+                    .set_status(format!("Could not open {name}"), Instant::now());
+                if let Some(win) = self.window.as_ref() {
+                    win.request_redraw();
+                }
+            }
+        }
+    }
+
+    fn finalize_opened_book(&mut self, cache: PageCache, path: PathBuf, start_page: Option<usize>) {
+        let sha = cache.metadata().sha256.clone();
+        let (mut progress, bookmarks) = if let Some(store) = self.store.as_ref() {
+            let p = store.load_progress(&sha).unwrap_or_default();
+            let b = store.list_bookmarks(&sha).unwrap_or_default();
+            (p, b)
+        } else {
+            (ReadingProgress::default(), Vec::new())
+        };
+        if let Some(target_page) = start_page {
+            let clamped_page = target_page.min(cache.metadata().page_count.saturating_sub(1));
+            progress.spread_index = cache.layout().spread_for_page(clamped_page);
+        }
+        log::info!(
+            "opened '{}' ({} pages, sha256={}, restored spread={}, bookmarks={})",
+            path.display(),
+            cache.metadata().page_count,
+            &sha[..12.min(sha.len())],
+            progress.spread_index,
+            bookmarks.len(),
+        );
+        let title_for_bookplate = cache
+            .metadata()
+            .title
+            .as_deref()
+            .or_else(|| path.file_stem().and_then(|n| n.to_str()))
+            .unwrap_or("Personal Library")
+            .to_string();
+        let mut reader = ReaderState::new(cache, progress, bookmarks);
+        let last_page = reader.primary_page().unwrap_or(0);
+        let page_count = reader.cache.metadata().page_count;
+        if let Some(store) = self.store.as_ref() {
+            let _ =
+                store.record_recent_book(&path, &sha, &title_for_bookplate, last_page, page_count);
+            if let Ok(list) = store.list_recent_books(10) {
+                self.recent_books = list;
+            }
+        }
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.clear_pages();
+            renderer.clear_search_highlights();
+            let plate = textures::BookplateData {
+                heading: &self.app_config.bookplate_heading,
+                subheading: &self.app_config.bookplate_subheading,
+                book_title: Some(&title_for_bookplate),
+                show_book_title: self.app_config.ex_libris_show_book_title,
+            };
+            renderer.set_bookplate(&plate);
+        }
+        self.bookplate_debounce_deadline = None;
+        self.search_debounce_deadline = None;
+        self.hovered_drop_file = None;
+        self.hud.close_find();
+        self.hud.close_overlay(hud::ActiveOverlay::Recent);
+        self.hud.note_pointer_activity(Instant::now());
+        reader.turn = None;
+        self.reader = Some(reader);
+        self.camera.reset();
+        self.request_current_spread();
+        self.persist_progress();
+        self.update_title();
+        if let Some(win) = self.window.as_ref() {
+            win.request_redraw();
         }
     }
 
@@ -939,6 +1005,17 @@ impl BookApp {
             if let Some(win) = self.window.as_ref() {
                 win.request_redraw();
             }
+        }
+
+        let has_in_flight = self
+            .reader
+            .as_ref()
+            .is_some_and(|r| r.cache.has_in_flight());
+        if let Some(started) = self.awaiting_first_spread
+            && (uploaded || !has_in_flight || started.elapsed() >= Duration::from_millis(1500))
+        {
+            self.awaiting_first_spread = None;
+            self.hud.loading_label = None;
         }
 
         uploaded
@@ -1640,6 +1717,7 @@ impl ApplicationHandler for BookApp {
                 let dt = now.duration_since(self.last_frame_time).as_secs_f32();
                 self.last_frame_time = now;
 
+                self.poll_pending_open();
                 self.poll_zoom_debounce(now);
                 self.poll_bookplate_debounce(now);
                 self.poll_search_debounce(now);
@@ -1876,6 +1954,7 @@ impl ApplicationHandler for BookApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        self.poll_pending_open();
         self.poll_zoom_debounce(now);
         self.poll_bookplate_debounce(now);
         self.poll_search_debounce(now);
@@ -1932,7 +2011,13 @@ impl ApplicationHandler for BookApp {
             });
         }
 
-        if animating_turn || self.camera.is_animating() || has_queued_upload || hud_animating {
+        let loading_active = self.pending_open.is_some() || self.awaiting_first_spread.is_some();
+        if animating_turn
+            || self.camera.is_animating()
+            || has_queued_upload
+            || hud_animating
+            || loading_active
+        {
             event_loop.set_control_flow(ControlFlow::Poll);
             if let Some(win) = self.window.as_ref() {
                 win.request_redraw();

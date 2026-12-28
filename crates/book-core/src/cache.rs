@@ -157,6 +157,25 @@ pub struct RenderedPage {
     pub result: Result<(Arc<RgbaImage>, MipChain)>,
 }
 
+/// Handle for an in-flight background PDF switch requested via [`PageCache::begin_switch_pdf`].
+pub struct PendingSwitch {
+    reply_rx: Receiver<Result<DocumentMetadata>>,
+}
+
+impl PendingSwitch {
+    /// Poll non-blockingly for the switched document's metadata.
+    /// Returns `None` while the worker thread is still opening the PDF.
+    pub fn try_recv(&self) -> Option<Result<DocumentMetadata>> {
+        match self.reply_rx.try_recv() {
+            Ok(res) => Some(res),
+            Err(crossbeam_channel::TryRecvError::Empty) => None,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                Some(Err(CoreError::CacheChannelClosed))
+            }
+        }
+    }
+}
+
 /// Non-blocking LRU page cache backed by a dedicated background rasterization thread.
 ///
 /// Supports generation-based coalescing ("latest wins") so rapid zooming or page turning
@@ -232,11 +251,11 @@ impl PageCache {
         })
     }
 
-    /// Switch to a different PDF on the existing single PDFium worker thread.
+    /// Begin switching to a different PDF asynchronously on the existing single PDFium worker thread.
     ///
-    /// Keeps the current document open and intact if opening `path` fails, and avoids
-    /// re-initializing PDFium's process-global library bindings.
-    pub fn switch_pdf(&mut self, path: PathBuf) -> Result<DocumentMetadata> {
+    /// Poll the returned [`PendingSwitch`] and pass any `Ok(metadata)` to [`Self::finish_switch_pdf`].
+    /// If opening fails, the previous document remains open and intact.
+    pub fn begin_switch_pdf(&self, path: PathBuf) -> Result<PendingSwitch> {
         let (reply_tx, reply_rx) = unbounded::<Result<DocumentMetadata>>();
         self.cmd_tx
             .send(WorkerCommand::Open {
@@ -244,10 +263,11 @@ impl PageCache {
                 reply: reply_tx,
             })
             .map_err(|_| CoreError::CacheChannelClosed)?;
-        let metadata = reply_rx
-            .recv()
-            .map_err(|_| CoreError::CacheChannelClosed)??;
+        Ok(PendingSwitch { reply_rx })
+    }
 
+    /// Commit metadata from a completed [`PendingSwitch`], clearing caches and stale events.
+    pub fn finish_switch_pdf(&mut self, metadata: DocumentMetadata) {
         // Drain any stale events queued from the previous document.
         while self.res_rx.try_recv().is_ok() {}
         self.metadata = metadata.clone();
@@ -259,6 +279,19 @@ impl PageCache {
         self.search_in_flight = false;
         self.generation = self.generation.wrapping_add(1);
         self.search_generation = self.search_generation.wrapping_add(1);
+    }
+
+    /// Switch to a different PDF synchronously on the existing single PDFium worker thread.
+    ///
+    /// Keeps the current document open and intact if opening `path` fails, and avoids
+    /// re-initializing PDFium's process-global library bindings.
+    pub fn switch_pdf(&mut self, path: PathBuf) -> Result<DocumentMetadata> {
+        let pending = self.begin_switch_pdf(path)?;
+        let metadata = pending
+            .reply_rx
+            .recv()
+            .map_err(|_| CoreError::CacheChannelClosed)??;
+        self.finish_switch_pdf(metadata.clone());
         Ok(metadata)
     }
 
