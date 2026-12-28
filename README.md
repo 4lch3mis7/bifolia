@@ -19,31 +19,31 @@ Prebuilt **Linux** and **Windows** releases (with `libpdfium.so` / `pdfium.dll` 
 ### Linux — AppImage (Universal)
 
 ```bash
-curl -LO https://github.com/4lch3mis7/bifolia/releases/download/v0.2.0/bifolia-v0.2.0-x86_64.AppImage
-chmod +x bifolia-v0.2.0-x86_64.AppImage
-./bifolia-v0.2.0-x86_64.AppImage
+curl -LO https://github.com/4lch3mis7/bifolia/releases/download/v0.2.1/bifolia-v0.2.1-x86_64.AppImage
+chmod +x bifolia-v0.2.1-x86_64.AppImage
+./bifolia-v0.2.1-x86_64.AppImage
 ```
 
 ### Linux — Debian / Ubuntu (`.deb`)
 
 ```bash
-curl -LO https://github.com/4lch3mis7/bifolia/releases/download/v0.2.0/bifolia_0.2.0-1_amd64.deb
-sudo apt install ./bifolia_0.2.0-1_amd64.deb
+curl -LO https://github.com/4lch3mis7/bifolia/releases/download/v0.2.1/bifolia_0.2.1-1_amd64.deb
+sudo apt install ./bifolia_0.2.1-1_amd64.deb
 ```
 
 ### Linux — Fedora / RHEL (`.rpm`)
 
 ```bash
-curl -LO https://github.com/4lch3mis7/bifolia/releases/download/v0.2.0/bifolia-0.2.0-1.x86_64.rpm
-sudo dnf install ./bifolia-0.2.0-1.x86_64.rpm
+curl -LO https://github.com/4lch3mis7/bifolia/releases/download/v0.2.1/bifolia-0.2.1-1.x86_64.rpm
+sudo dnf install ./bifolia-0.2.1-1.x86_64.rpm
 ```
 
 ### Linux — Portable Archive (`.tar.gz`)
 
 ```bash
-curl -LO https://github.com/4lch3mis7/bifolia/releases/download/v0.2.0/bifolia-v0.2.0-x86_64-linux.tar.gz
-tar -xzf bifolia-v0.2.0-x86_64-linux.tar.gz
-cd bifolia-v0.2.0-x86_64-linux
+curl -LO https://github.com/4lch3mis7/bifolia/releases/download/v0.2.1/bifolia-v0.2.1-x86_64-linux.tar.gz
+tar -xzf bifolia-v0.2.1-x86_64-linux.tar.gz
+cd bifolia-v0.2.1-x86_64-linux
 ./install.sh
 ```
 
@@ -55,8 +55,8 @@ xdg-mime default bifolia.desktop application/pdf
 
 ### Windows (`x86_64`)
 
-- **Installer (recommended):** Download and run `bifolia-v0.2.0-x86_64-windows-setup.exe` for Start Menu integration and optional `.pdf` "Open with" registration (supports per-user installation without admin privileges).
-- **Portable:** Download and extract `bifolia-v0.2.0-x86_64-windows.zip`, then launch `bifolia.exe` (keep `pdfium.dll` in the same folder).
+- **Installer (recommended):** Download and run `bifolia-v0.2.1-x86_64-windows-setup.exe` for Start Menu integration and optional `.pdf` "Open with" registration (supports per-user installation without admin privileges).
+- **Portable:** Download and extract `bifolia-v0.2.1-x86_64-windows.zip`, then launch `bifolia.exe` (keep `pdfium.dll` in the same folder).
 
 > **SmartScreen note:** Unsigned Windows releases may trigger a Defender SmartScreen warning on first launch (*More info → Run anyway*). You can verify any download against `SHA256SUMS.txt` on the Releases page.
 

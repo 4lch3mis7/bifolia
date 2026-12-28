@@ -1,6 +1,6 @@
 # Maintainer: Bifolia Contributors
 pkgname=bifolia-bin
-pkgver=0.1.0
+pkgver=0.2.1
 pkgrel=1
 pkgdesc="Local-only, privacy-first 3D PDF book reader written in Rust"
 arch=('x86_64')
