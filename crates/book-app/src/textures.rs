@@ -392,9 +392,9 @@ fn draw_ex_libris_bookplate(img: &mut RgbaImage, plate: &BookplateData<'_>) {
         }
     }
 
-    // Aged cream cotton-rag card body (#EDE0C4) with fine laid grain, subtle edge patina,
-    // and faint 1–2px paper-thickness bevel catching upper-left lamp light.
-    let card_base = [237.0_f32, 224.0, 196.0];
+    // Warm aged cream cotton-rag card body (#F0DBB2) compensating for the endpaper's
+    // neutral-balanced tint while keeping the botanical background faithful.
+    let card_base = [240.0_f32, 219.0, 178.0];
     let cy0 = y0.max(0);
     let cy1 = y1.min(h as i32);
     let cx0 = x0.max(0);
