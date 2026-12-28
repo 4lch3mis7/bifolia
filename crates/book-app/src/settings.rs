@@ -358,20 +358,6 @@ impl CameraState {
         (book_hw + margin_x - half_vis_w).max(0.0)
     }
 
-    /// Remaining horizontal pan slack `(left_slack, right_slack)` in world units.
-    pub fn horizontal_pan_slack(&self) -> (f32, f32) {
-        let max_x = self.max_pan_x();
-        if max_x <= 0.0 {
-            return (0.0, 0.0);
-        }
-        let x = if self.target_pan.x.is_finite() {
-            self.target_pan.x
-        } else {
-            0.0
-        };
-        ((x + max_x).max(0.0), (max_x - x).max(0.0))
-    }
-
     /// Compute asymmetric HUD-aware pan bounds directly from the live camera frustum.
     fn clamp_pan(&mut self) {
         let z = if self.target_zoom.is_finite() {
@@ -478,24 +464,19 @@ mod tests {
     }
 
     #[test]
-    fn horizontal_pan_slack_reports_edges_and_full_fit() {
+    fn max_pan_x_clamps_on_full_fit_and_opens_when_zoomed() {
         let mut cam = CameraState::default();
         cam.set_frustum_context(1.30, 0.87, 1.6);
         assert_eq!(cam.max_pan_x(), 0.0);
-        assert_eq!(cam.horizontal_pan_slack(), (0.0, 0.0));
 
-        // Moderate zoom on a widescreen viewport still fits horizontally.
         cam.target_zoom = 1.25;
         assert_eq!(cam.max_pan_x(), 0.0);
 
-        // Deep zoom enables horizontal pan slack and clamps cleanly at edges.
         cam.target_zoom = 2.5;
         let max_x = cam.max_pan_x();
         assert!(max_x > 0.1);
         cam.add_pan(Vec2::new(10.0, 0.0));
-        let (left_s, right_s) = cam.horizontal_pan_slack();
-        assert!(right_s <= 0.001);
-        assert!(left_s > max_x);
+        assert!((cam.target_pan.x - max_x).abs() < 0.001);
     }
 
     #[test]

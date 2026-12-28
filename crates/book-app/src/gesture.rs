@@ -117,16 +117,6 @@ impl TouchpadGesture {
         }
     }
 
-    /// Returns `true` when actively tracking a locked horizontal page-curl scrub.
-    pub fn is_scrubbing_page(&self) -> bool {
-        self.phase == GesturePhase::Tracking && self.axis == GestureAxis::Horizontal
-    }
-
-    /// Returns `true` when inside an active gesture tracking or momentum cooldown state.
-    pub fn is_active(&self) -> bool {
-        self.phase != GesturePhase::Idle
-    }
-
     /// Return the next idle timer deadline (release fallback or cooldown expiry), if active.
     pub fn next_deadline(&self) -> Option<Instant> {
         let last = self.last_event?;
@@ -173,6 +163,18 @@ impl TouchpadGesture {
         GestureAction::None
     }
 
+    /// Default horizontal sign adjustment for `LineDelta` events.
+    /// `winit` negates Win32 `WM_MOUSEHWHEEL` assuming wheel-tilt polarity, which is
+    /// opposite to Wayland's `PixelDelta.x` on default Windows Precision Touchpad settings.
+    #[inline]
+    pub const fn default_line_dx_sign() -> f32 {
+        if cfg!(target_os = "windows") {
+            -1.0
+        } else {
+            1.0
+        }
+    }
+
     /// Feed a `MouseScrollDelta::LineDelta` event (Windows Precision Touchpad) scaled into
     /// equivalent pixel space with longer idle release and inertia cooldown guards.
     pub fn handle_line_delta(
@@ -184,10 +186,32 @@ impl TouchpadGesture {
         invert_swipe: bool,
         now: Instant,
     ) -> GestureAction {
+        self.handle_line_delta_with_sign(
+            raw_lx,
+            raw_ly,
+            Self::default_line_dx_sign(),
+            touch_phase,
+            scale_factor,
+            invert_swipe,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_line_delta_with_sign(
+        &mut self,
+        raw_lx: f32,
+        raw_ly: f32,
+        dx_sign: f32,
+        touch_phase: TouchPhase,
+        scale_factor: f32,
+        invert_swipe: bool,
+        now: Instant,
+    ) -> GestureAction {
         let scale = scale_factor.clamp(0.5, 4.0);
         let px_per_line = Self::PIXELS_PER_LINE * scale;
         self.handle_scroll_inner(
-            raw_lx * px_per_line,
+            raw_lx * dx_sign * px_per_line,
             raw_ly * px_per_line,
             touch_phase,
             scale,
@@ -515,6 +539,22 @@ mod tests {
             next,
             GestureAction::SwipeUpdate {
                 direction: SwipeDirection::Prev,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn windows_line_dx_sign_matches_wayland_direction() {
+        let mut g = TouchpadGesture::new();
+        let t0 = Instant::now();
+        // On Windows default Precision Touchpad, swiping LEFT emits `+1.0` after winit's negation;
+        // applying Windows dx_sign (-1.0) maps it to Next spread (matching Wayland PixelDelta < 0).
+        let a = g.handle_line_delta_with_sign(0.8, 0.0, -1.0, TouchPhase::Moved, 1.0, false, t0);
+        assert!(matches!(
+            a,
+            GestureAction::SwipeUpdate {
+                direction: SwipeDirection::Next,
                 ..
             }
         ));

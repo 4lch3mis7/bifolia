@@ -73,9 +73,10 @@ xdg-mime default bifolia.desktop application/pdf
 | Input | Action |
 | --- | --- |
 | `←` / `→` / `Space` / `Shift+Space` / `PageUp` / `PageDown` | Turn spread |
-| Two-finger horizontal swipe (touchpad) | Scrub & turn 3D page (also works zoomed in at edges or full-width fit) |
+| Two-finger horizontal swipe (touchpad) | Scrub & turn 3D page (always, even when zoomed in) |
+| Two-finger vertical swipe (touchpad) | Pan vertically when zoomed in (no-op at 100%) |
 | Click left / right fanned fore-edge | Jump proportionally into the book |
-| `Pinch` / `Mouse wheel` / `+` / `-` / `0` | Optical FOV zoom toward cursor & reset |
+| `Pinch` / `Ctrl+Wheel` / `+` / `-` / `0` | Optical FOV zoom toward cursor & reset |
 | Drag / Right or Middle drag (when zoomed) | Pan across zoomed spread |
 | `Ctrl+F` (`Enter` / `Shift+Enter`) | Find text in book & step through matches |
 | `Ctrl+G` | Go to page number |

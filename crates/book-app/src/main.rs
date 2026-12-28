@@ -11,6 +11,8 @@ mod raycast;
 mod renderer;
 mod settings;
 mod textures;
+#[cfg(target_os = "linux")]
+mod wayland_pinch;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -393,6 +395,9 @@ struct PendingOpen {
 struct BookApp {
     initial_pdf: Option<PathBuf>,
     initial_page: Option<usize>,
+    // Field order matters: `wayland_pinch` borrows `window`'s `wl_display*` and must drop first.
+    #[cfg(target_os = "linux")]
+    wayland_pinch: Option<wayland_pinch::WaylandPinchListener>,
     window: Option<Arc<Window>>,
     renderer: Option<BookRenderer>,
     egui_ctx: egui::Context,
@@ -408,7 +413,6 @@ struct BookApp {
     settings: ReadingSettings,
     camera: CameraState,
     gesture: TouchpadGesture,
-    last_pan_event: Option<Instant>,
     active_dpi_tier: u32,
     zoom_debounce_deadline: Option<Instant>,
     bookplate_debounce_deadline: Option<Instant>,
@@ -453,6 +457,8 @@ impl BookApp {
         Self {
             initial_pdf,
             initial_page,
+            #[cfg(target_os = "linux")]
+            wayland_pinch: None,
             window: None,
             renderer: None,
             egui_ctx,
@@ -468,7 +474,6 @@ impl BookApp {
             settings,
             camera: CameraState::default(),
             gesture: TouchpadGesture::new(),
-            last_pan_event: None,
             active_dpi_tier: 1600,
             zoom_debounce_deadline: None,
             bookplate_debounce_deadline: None,
@@ -1141,92 +1146,63 @@ impl BookApp {
             .map(|r| r.size().1.max(1) as f32)
             .unwrap_or(800.0);
         let pan_scale = 2.6 / (self.camera.zoom.max(0.8) * vh);
-        let px_per_line = TouchpadGesture::PIXELS_PER_LINE * scale_factor.clamp(0.5, 4.0);
-        let eff_dx = if is_line_delta {
-            raw_dx * px_per_line
-        } else {
-            raw_dx
-        };
-        let eff_dy = if is_line_delta {
-            raw_dy * px_per_line
-        } else {
-            raw_dy
-        };
-        let pan_dx = if self.settings.invert_touchpad_swipe {
-            eff_dx
-        } else {
-            -eff_dx
-        };
 
-        let feed_gesture = |gesture: &mut TouchpadGesture| {
-            if is_line_delta {
-                gesture.handle_line_delta(
-                    raw_dx,
-                    raw_dy,
-                    phase,
-                    scale_factor,
-                    self.settings.invert_touchpad_swipe,
-                    now,
-                )
-            } else {
-                gesture.handle_pixel_delta(
-                    raw_dx,
-                    raw_dy,
-                    phase,
-                    scale_factor,
-                    self.settings.invert_touchpad_swipe,
-                    now,
-                )
-            }
+        let action = if is_line_delta {
+            self.gesture.handle_line_delta(
+                raw_dx,
+                raw_dy,
+                phase,
+                scale_factor,
+                self.settings.invert_touchpad_swipe,
+                now,
+            )
+        } else {
+            self.gesture.handle_pixel_delta(
+                raw_dx,
+                raw_dy,
+                phase,
+                scale_factor,
+                self.settings.invert_touchpad_swipe,
+                now,
+            )
         };
 
-        if self.camera.target_zoom <= 1.05 {
-            self.last_pan_event = None;
-            let action = feed_gesture(&mut self.gesture);
-            self.apply_gesture_action(action);
-        } else {
-            let (left_slack, right_slack) = self.camera.horizontal_pan_slack();
-            let no_horiz_pan = self.camera.max_pan_x() <= 0.005;
-            let at_edge_for_dir =
-                (pan_dx > 0.0 && right_slack <= 0.002) || (pan_dx < 0.0 && left_slack <= 0.002);
-            let fresh_after_pan = phase == winit::event::TouchPhase::Started
-                || self.last_pan_event.is_none_or(|t| {
-                    now.saturating_duration_since(t) >= TouchpadGesture::NEW_GESTURE_GAP
-                });
-            let mostly_horiz = eff_dx.abs() > eff_dy.abs() * 1.25;
-
-            let route_to_gesture = self.gesture.is_active()
-                || (no_horiz_pan && mostly_horiz)
-                || (at_edge_for_dir && mostly_horiz && fresh_after_pan);
-
-            if route_to_gesture {
-                let action = feed_gesture(&mut self.gesture);
-                match action {
-                    // When zoomed in, vertical swipes pan up/down instead of zooming.
-                    GestureAction::VerticalZoom { delta_y } => {
-                        self.gesture.reset();
-                        self.last_pan_event = Some(now);
-                        self.camera.add_pan(Vec2::new(0.0, -delta_y * pan_scale));
-                        if let Some(win) = self.window.as_ref() {
-                            win.request_redraw();
-                        }
+        // Consistent cross-platform two-finger gesture model:
+        // - Horizontal swipe ALWAYS turns the 3D page (at 100%, 125%, 200%, etc.).
+        // - Plain vertical swipe (no Ctrl) does nothing at 100% zoom, and pans vertically when zoomed in.
+        // - Zooming is explicit via pinch-to-zoom, Ctrl+wheel, or +/-/0.
+        match action {
+            GestureAction::VerticalZoom { delta_y } => {
+                if self.camera.target_zoom > 1.05 {
+                    self.camera.add_pan(Vec2::new(0.0, -delta_y * pan_scale));
+                    if let Some(win) = self.window.as_ref() {
+                        win.request_redraw();
                     }
-                    other => self.apply_gesture_action(other),
-                }
-            } else {
-                self.gesture.reset();
-                self.last_pan_event = Some(now);
-                self.camera
-                    .add_pan(Vec2::new(pan_dx * pan_scale, -eff_dy * pan_scale));
-                if let Some(win) = self.window.as_ref() {
-                    win.request_redraw();
                 }
             }
+            other => self.apply_gesture_action(other),
         }
 
         if let Some(deadline) = self.gesture.next_deadline() {
             self.egui_ctx
                 .request_repaint_after(deadline.saturating_duration_since(now));
+        }
+    }
+
+    fn poll_wayland_pinch(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            let factors = self
+                .wayland_pinch
+                .as_mut()
+                .map(|p| p.poll_factors())
+                .unwrap_or_default();
+            if !self.egui_ctx.egui_wants_pointer_input() {
+                for factor in factors {
+                    self.gesture.reset();
+                    self.zoom_at_cursor(factor);
+                }
+            }
         }
     }
 
@@ -1410,6 +1386,11 @@ impl ApplicationHandler for BookApp {
             None,
         );
 
+        #[cfg(target_os = "linux")]
+        {
+            self.wayland_pinch = wayland_pinch::WaylandPinchListener::try_new(window.as_ref());
+        }
+
         self.egui_state = Some(egui_state);
         self.window = Some(window);
         self.renderer = Some(renderer);
@@ -1496,23 +1477,39 @@ impl ApplicationHandler for BookApp {
                 if egui_consumed || self.egui_ctx.egui_wants_pointer_input() {
                     return;
                 }
+                let ctrl =
+                    self.modifiers.state().control_key() || self.modifiers.state().super_key();
                 let now = Instant::now();
                 match delta {
                     MouseScrollDelta::LineDelta(x, y) if x.is_finite() && y.is_finite() => {
-                        // Windows Precision Touchpads emit fractional `LineDelta(x, y)` with
-                        // `TouchPhase::Moved`. Pure vertical wheel ticks keep instant zoom.
-                        if x.abs() > 0.0005 || self.gesture.is_scrubbing_page() {
-                            self.handle_touchpad_scroll(x, y, phase, true, now);
-                        } else {
-                            let step = y.clamp(-4.0, 4.0) * 0.12;
+                        if ctrl {
+                            // Windows Precision Touchpad pinch sends Ctrl+WM_MOUSEWHEEL, and
+                            // Ctrl+wheel zooms smoothly on both Linux and Windows.
+                            let step = (y.clamp(-4.0, 4.0) * 0.12).clamp(-0.35, 0.35);
                             if step.abs() > 0.0005 {
-                                let factor = (1.0 + step).clamp(0.75, 1.35);
-                                self.zoom_at_cursor(factor);
+                                self.gesture.reset();
+                                self.zoom_at_cursor((1.0 + step).clamp(0.75, 1.35));
                             }
+                        } else {
+                            self.handle_touchpad_scroll(x, y, phase, true, now);
                         }
                     }
                     MouseScrollDelta::PixelDelta(pos) if pos.x.is_finite() && pos.y.is_finite() => {
-                        self.handle_touchpad_scroll(pos.x as f32, pos.y as f32, phase, false, now);
+                        if ctrl {
+                            let step = (pos.y as f32 * 0.008).clamp(-0.35, 0.35);
+                            if step.abs() > 0.0005 {
+                                self.gesture.reset();
+                                self.zoom_at_cursor((1.0 + step).clamp(0.75, 1.35));
+                            }
+                        } else {
+                            self.handle_touchpad_scroll(
+                                pos.x as f32,
+                                pos.y as f32,
+                                phase,
+                                false,
+                                now,
+                            );
+                        }
                     }
                     _ => {}
                 }
@@ -1732,6 +1729,7 @@ impl ApplicationHandler for BookApp {
                 self.last_frame_time = now;
 
                 self.poll_pending_open();
+                self.poll_wayland_pinch();
                 self.poll_zoom_debounce(now);
                 self.poll_bookplate_debounce(now);
                 self.poll_search_debounce(now);
@@ -1969,6 +1967,7 @@ impl ApplicationHandler for BookApp {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         self.poll_pending_open();
+        self.poll_wayland_pinch();
         self.poll_zoom_debounce(now);
         self.poll_bookplate_debounce(now);
         self.poll_search_debounce(now);
