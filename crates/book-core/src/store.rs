@@ -495,7 +495,7 @@ pub fn default_data_dir() -> PathBuf {
                 .join("Local")
                 .join("bifolia");
         }
-        return PathBuf::from("bifolia");
+        PathBuf::from("bifolia")
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -536,7 +536,7 @@ pub fn default_config_dir() -> PathBuf {
                 .join("Roaming")
                 .join("bifolia");
         }
-        return PathBuf::from("bifolia");
+        PathBuf::from("bifolia")
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -576,7 +576,7 @@ pub fn legacy_db_path() -> PathBuf {
                 .join("3d_book_reader")
                 .join("reader.db");
         }
-        return PathBuf::from("reader.db");
+        PathBuf::from("reader.db")
     }
 
     #[cfg(not(target_os = "windows"))]
