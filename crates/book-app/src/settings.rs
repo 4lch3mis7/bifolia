@@ -338,6 +338,40 @@ impl CameraState {
         }
     }
 
+    /// Maximum horizontal pan offset (world units) allowed at the current target zoom.
+    /// Returns `0.0` when the full open-book width fits inside the viewport.
+    pub fn max_pan_x(&self) -> f32 {
+        let z = if self.target_zoom.is_finite() {
+            self.target_zoom.clamp(Self::MIN_ZOOM, Self::MAX_ZOOM)
+        } else {
+            Self::MIN_ZOOM
+        };
+        if z <= Self::MIN_ZOOM + 0.005 {
+            return 0.0;
+        }
+        let distance = Self::BASE_DISTANCE;
+        let half_vis_h = distance * (Self::fov_y_for(z) * 0.5).tan();
+        let half_vis_w = half_vis_h * self.viewport_aspect.max(0.4);
+        let book_hw = self.book_half_extents.x;
+        let margin_fade = smoothstep_f32(1.0, 1.15, z);
+        let margin_x = book_hw * 0.04 * margin_fade;
+        (book_hw + margin_x - half_vis_w).max(0.0)
+    }
+
+    /// Remaining horizontal pan slack `(left_slack, right_slack)` in world units.
+    pub fn horizontal_pan_slack(&self) -> (f32, f32) {
+        let max_x = self.max_pan_x();
+        if max_x <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let x = if self.target_pan.x.is_finite() {
+            self.target_pan.x
+        } else {
+            0.0
+        };
+        ((x + max_x).max(0.0), (max_x - x).max(0.0))
+    }
+
     /// Compute asymmetric HUD-aware pan bounds directly from the live camera frustum.
     fn clamp_pan(&mut self) {
         let z = if self.target_zoom.is_finite() {
@@ -359,23 +393,20 @@ impl CameraState {
 
         let distance = Self::BASE_DISTANCE;
         let half_vis_h = distance * (Self::fov_y_for(z) * 0.5).tan();
-        let half_vis_w = half_vis_h * self.viewport_aspect.max(0.4);
         let half_vis_z = half_vis_h / tilt.cos().max(0.35);
 
-        let book_hw = self.book_half_extents.x;
         let book_hh = self.book_half_extents.y;
 
         // Extra top/bottom clearance (~6% of book height) when zoomed in so the very top
         // and bottom lines can always clear the floating top and bottom HUD bars.
         let margin_fade = smoothstep_f32(1.0, 1.15, z);
         let margin_z = book_hh * 0.12 * margin_fade;
-        let margin_x = book_hw * 0.04 * margin_fade;
 
         let offset_factor = 1.0 - smoothstep_f32(1.0, 1.35, z);
         let framing_z =
             Self::FRAMING_Z_OFFSET * offset_factor - 0.024 * tilt.sin() * (1.0 - offset_factor);
 
-        let max_pan_x = (book_hw + margin_x - half_vis_w).max(0.0);
+        let max_pan_x = self.max_pan_x();
         // Asymmetric Z bounds relative to framing_z so top and bottom edges both reach HUD clearance.
         let min_pan_z = (-book_hh - margin_z + half_vis_z - framing_z).min(0.0);
         let max_pan_z = (book_hh + margin_z - half_vis_z - framing_z).max(0.0);
@@ -444,6 +475,27 @@ mod tests {
         cam.target_zoom = 1.4;
         let (_, t2) = cam.view_vectors();
         assert!(t2.z.abs() < 0.02); // faded cleanly to geometric book center
+    }
+
+    #[test]
+    fn horizontal_pan_slack_reports_edges_and_full_fit() {
+        let mut cam = CameraState::default();
+        cam.set_frustum_context(1.30, 0.87, 1.6);
+        assert_eq!(cam.max_pan_x(), 0.0);
+        assert_eq!(cam.horizontal_pan_slack(), (0.0, 0.0));
+
+        // Moderate zoom on a widescreen viewport still fits horizontally.
+        cam.target_zoom = 1.25;
+        assert_eq!(cam.max_pan_x(), 0.0);
+
+        // Deep zoom enables horizontal pan slack and clamps cleanly at edges.
+        cam.target_zoom = 2.5;
+        let max_x = cam.max_pan_x();
+        assert!(max_x > 0.1);
+        cam.add_pan(Vec2::new(10.0, 0.0));
+        let (left_s, right_s) = cam.horizontal_pan_slack();
+        assert!(right_s <= 0.001);
+        assert!(left_s > max_x);
     }
 
     #[test]

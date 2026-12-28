@@ -400,6 +400,7 @@ struct BookApp {
     settings: ReadingSettings,
     camera: CameraState,
     gesture: TouchpadGesture,
+    last_pan_event: Option<Instant>,
     active_dpi_tier: u32,
     zoom_debounce_deadline: Option<Instant>,
     bookplate_debounce_deadline: Option<Instant>,
@@ -457,6 +458,7 @@ impl BookApp {
             settings,
             camera: CameraState::default(),
             gesture: TouchpadGesture::new(),
+            last_pan_event: None,
             active_dpi_tier: 1600,
             zoom_debounce_deadline: None,
             bookplate_debounce_deadline: None,
@@ -1270,39 +1272,85 @@ impl ApplicationHandler for BookApp {
                         }
                     }
                     MouseScrollDelta::PixelDelta(pos) if pos.x.is_finite() && pos.y.is_finite() => {
-                        if self.camera.target_zoom > 1.05 {
-                            self.gesture.reset();
-                            let vh = self
-                                .renderer
-                                .as_ref()
-                                .map(|r| r.size().1.max(1) as f32)
-                                .unwrap_or(800.0);
-                            let scale = 2.6 / (self.camera.zoom.max(0.8) * vh);
-                            let dx = if self.settings.invert_touchpad_swipe {
-                                pos.x as f32
-                            } else {
-                                -pos.x as f32
-                            };
-                            self.camera
-                                .add_pan(Vec2::new(dx * scale, -pos.y as f32 * scale));
-                            if let Some(win) = self.window.as_ref() {
-                                win.request_redraw();
-                            }
+                        let now = Instant::now();
+                        let scale_factor = self
+                            .window
+                            .as_ref()
+                            .map(|w| w.scale_factor() as f32)
+                            .unwrap_or(1.0);
+                        let vh = self
+                            .renderer
+                            .as_ref()
+                            .map(|r| r.size().1.max(1) as f32)
+                            .unwrap_or(800.0);
+                        let pan_scale = 2.6 / (self.camera.zoom.max(0.8) * vh);
+                        let raw_dx = pos.x as f32;
+                        let raw_dy = pos.y as f32;
+                        let pan_dx = if self.settings.invert_touchpad_swipe {
+                            raw_dx
                         } else {
-                            let scale_factor = self
-                                .window
-                                .as_ref()
-                                .map(|w| w.scale_factor() as f32)
-                                .unwrap_or(1.0);
+                            -raw_dx
+                        };
+
+                        if self.camera.target_zoom <= 1.05 {
+                            self.last_pan_event = None;
                             let action = self.gesture.handle_pixel_delta(
-                                pos.x as f32,
-                                pos.y as f32,
+                                raw_dx,
+                                raw_dy,
                                 phase,
                                 scale_factor,
                                 self.settings.invert_touchpad_swipe,
-                                Instant::now(),
+                                now,
                             );
                             self.apply_gesture_action(action);
+                        } else {
+                            let (left_slack, right_slack) = self.camera.horizontal_pan_slack();
+                            let no_horiz_pan = self.camera.max_pan_x() <= 0.005;
+                            let at_edge_for_dir = (pan_dx > 0.0 && right_slack <= 0.002)
+                                || (pan_dx < 0.0 && left_slack <= 0.002);
+                            let fresh_after_pan = phase == winit::event::TouchPhase::Started
+                                || self.last_pan_event.is_none_or(|t| {
+                                    now.saturating_duration_since(t)
+                                        >= TouchpadGesture::NEW_GESTURE_GAP
+                                });
+                            let mostly_horiz = raw_dx.abs() > raw_dy.abs() * 1.25;
+
+                            let route_to_gesture = self.gesture.is_active()
+                                || (no_horiz_pan && mostly_horiz)
+                                || (at_edge_for_dir && mostly_horiz && fresh_after_pan);
+
+                            if route_to_gesture {
+                                let action = self.gesture.handle_pixel_delta(
+                                    raw_dx,
+                                    raw_dy,
+                                    phase,
+                                    scale_factor,
+                                    self.settings.invert_touchpad_swipe,
+                                    now,
+                                );
+                                match action {
+                                    // When zoomed in, vertical swipes pan up/down instead of zooming.
+                                    GestureAction::VerticalZoom { delta_y } => {
+                                        self.gesture.reset();
+                                        self.last_pan_event = Some(now);
+                                        self.camera.add_pan(Vec2::new(0.0, -delta_y * pan_scale));
+                                        if let Some(win) = self.window.as_ref() {
+                                            win.request_redraw();
+                                        }
+                                    }
+                                    other => self.apply_gesture_action(other),
+                                }
+                            } else {
+                                if !self.gesture.is_scrubbing_page() {
+                                    self.gesture.reset();
+                                }
+                                self.last_pan_event = Some(now);
+                                self.camera
+                                    .add_pan(Vec2::new(pan_dx * pan_scale, -raw_dy * pan_scale));
+                                if let Some(win) = self.window.as_ref() {
+                                    win.request_redraw();
+                                }
+                            }
                         }
                     }
                     _ => {}

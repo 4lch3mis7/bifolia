@@ -52,6 +52,7 @@ pub struct TouchpadGesture {
     velocity_px_s: f32,
     direction: Option<SwipeDirection>,
     last_event: Option<Instant>,
+    last_swipe_dist: f32,
 }
 
 impl Default for TouchpadGesture {
@@ -86,7 +87,18 @@ impl TouchpadGesture {
             velocity_px_s: 0.0,
             direction: None,
             last_event: None,
+            last_swipe_dist: Self::SWIPE_DISTANCE_PX,
         }
+    }
+
+    /// Returns `true` when actively tracking a locked horizontal page-curl scrub.
+    pub fn is_scrubbing_page(&self) -> bool {
+        self.phase == GesturePhase::Tracking && self.axis == GestureAxis::Horizontal
+    }
+
+    /// Returns `true` when inside an active gesture tracking or momentum cooldown state.
+    pub fn is_active(&self) -> bool {
+        self.phase != GesturePhase::Idle
     }
 
     /// Return the next idle timer deadline (release fallback or cooldown expiry), if active.
@@ -149,6 +161,7 @@ impl TouchpadGesture {
         }
         let scale = scale_factor.clamp(0.5, 4.0);
         let swipe_dist = (Self::SWIPE_DISTANCE_PX * scale).max(120.0);
+        self.last_swipe_dist = swipe_dist;
         let deadzone = Self::DEADZONE_PX * scale;
 
         // Track elapsed time before updating `last_event`.
@@ -268,7 +281,7 @@ impl TouchpadGesture {
             SwipeDirection::Next => (-self.cum_x).max(0.0),
             SwipeDirection::Prev => self.cum_x.max(0.0),
         };
-        let progress = (dir_cum / Self::SWIPE_DISTANCE_PX).clamp(0.0, 1.0);
+        let progress = (dir_cum / self.last_swipe_dist.max(120.0)).clamp(0.0, 1.0);
         let commit =
             progress >= Self::COMMIT_PROGRESS || self.velocity_px_s >= Self::FLICK_VELOCITY_PX_S;
 
