@@ -1,141 +1,72 @@
+use book_core::ReadingMood;
 use glam::{Vec2, Vec3};
 
-/// Desk lamp lighting presets with distinct warmth and contrast.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum LampPreset {
-    #[default]
-    WarmDesk,
-    Daylight,
-    CoolStudy,
-    CandleNight,
-}
-
-impl LampPreset {
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub const ALL: [LampPreset; 4] = [
-        LampPreset::WarmDesk,
-        LampPreset::Daylight,
-        LampPreset::CoolStudy,
-        LampPreset::CandleNight,
-    ];
-
-    pub fn next(self) -> Self {
-        match self {
-            Self::WarmDesk => Self::Daylight,
-            Self::Daylight => Self::CoolStudy,
-            Self::CoolStudy => Self::CandleNight,
-            Self::CandleNight => Self::WarmDesk,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::WarmDesk => "Warm Desk",
-            Self::Daylight => "Daylight",
-            Self::CoolStudy => "Cool Study",
-            Self::CandleNight => "Night Lamp",
-        }
-    }
-
-    /// `(light_color, ambient_color)` HDR linear RGB triples calibrated for warm paper & ACES.
-    pub fn colors(self) -> ([f32; 3], [f32; 3]) {
-        match self {
-            // Warm tungsten key (#FFE2BA linear ~[1.0, 0.76, 0.49]) + cool-neutral fill (#2A2E38)
-            Self::WarmDesk => ([2.85, 2.17, 1.40], [0.22, 0.25, 0.33]),
-            Self::Daylight => ([2.75, 2.70, 2.60], [0.34, 0.38, 0.44]),
-            Self::CoolStudy => ([2.25, 2.52, 2.95], [0.22, 0.28, 0.38]),
-            Self::CandleNight => ([2.65, 1.82, 1.05], [0.14, 0.16, 0.22]),
-        }
-    }
-}
-
-/// Paper tint options to reduce eye strain or match physical stock.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PaperTone {
-    CrispWhite,
-    #[default]
-    NaturalCream,
-    WarmSepia,
-    SoftMatte,
-}
-
-impl PaperTone {
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub const ALL: [PaperTone; 4] = [
-        PaperTone::CrispWhite,
-        PaperTone::NaturalCream,
-        PaperTone::WarmSepia,
-        PaperTone::SoftMatte,
-    ];
-
-    pub fn next(self) -> Self {
-        match self {
-            Self::CrispWhite => Self::NaturalCream,
-            Self::NaturalCream => Self::WarmSepia,
-            Self::WarmSepia => Self::SoftMatte,
-            Self::SoftMatte => Self::CrispWhite,
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::CrispWhite => "Crisp White",
-            Self::NaturalCream => "Cream",
-            Self::WarmSepia => "Sepia",
-            Self::SoftMatte => "Soft Matte",
-        }
-    }
-
-    /// Linear-space paper base albedo (NaturalCream matches `#E6D3B3` in linear RGB).
-    pub fn tint_rgb(self) -> [f32; 3] {
-        match self {
-            Self::CrispWhite => [0.92, 0.90, 0.86],
-            Self::NaturalCream => [0.797, 0.658, 0.459], // #E6D3B3 linear
-            Self::WarmSepia => [0.74, 0.56, 0.36],
-            Self::SoftMatte => [0.68, 0.67, 0.61],
-        }
-    }
-}
-
-/// Adjustable reading environment settings (lamp + paper + spine shadow).
+/// Coordinated lighting, paper stock, and exposure profile for a [`ReadingMood`].
 #[derive(Debug, Clone, Copy)]
-pub struct ReadingSettings {
-    pub lamp_preset: LampPreset,
-    /// Azimuth angle in degrees (`0°` = front, `+90°` = right, `-90°` = left).
+pub struct MoodLighting {
+    pub light_color: [f32; 3],
+    pub ambient_color: [f32; 3],
     pub lamp_angle_deg: f32,
-    /// Elevation angle above the desk plane in degrees.
     pub lamp_elevation_deg: f32,
-    pub paper_tone: PaperTone,
-    /// Ambient occlusion darkening inside the spine gutter `[0.0, 0.75]`.
+    pub paper_tint: [f32; 3],
     pub gutter_shadow: f32,
+    pub exposure: f32,
+}
+
+pub fn mood_lighting(mood: ReadingMood) -> MoodLighting {
+    match mood {
+        ReadingMood::WarmStudy => MoodLighting {
+            // Warm tungsten key (#FFE2BA linear ~[1.0, 0.76, 0.49]) + subtle cool fill
+            light_color: [2.85, 2.17, 1.40],
+            ambient_color: [0.22, 0.25, 0.33],
+            lamp_angle_deg: -36.0,
+            lamp_elevation_deg: 54.0,
+            paper_tint: [0.797, 0.658, 0.459], // #E6D3B3 subtle parchment warmth
+            gutter_shadow: 0.48,
+            exposure: 1.06,
+        },
+        ReadingMood::EveningLamp => MoodLighting {
+            // Deeper dim study ambiance with softer page luminance for night reading
+            light_color: [1.92, 1.38, 0.84],
+            ambient_color: [0.11, 0.13, 0.18],
+            lamp_angle_deg: -28.0,
+            lamp_elevation_deg: 46.0,
+            paper_tint: [0.72, 0.59, 0.41],
+            gutter_shadow: 0.52,
+            exposure: 0.94,
+        },
+        ReadingMood::Daylight => MoodLighting {
+            // Crisp neutral natural light with clean archival paper tone
+            light_color: [2.75, 2.70, 2.60],
+            ambient_color: [0.34, 0.38, 0.44],
+            lamp_angle_deg: -42.0,
+            lamp_elevation_deg: 62.0,
+            paper_tint: [0.90, 0.88, 0.84],
+            gutter_shadow: 0.44,
+            exposure: 1.08,
+        },
+    }
+}
+
+/// Active reading environment settings (crafted mood + touchpad swipe polarity).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReadingSettings {
+    pub mood: ReadingMood,
     /// Invert horizontal two-finger touchpad swipe direction for natural scroll configs.
     pub invert_touchpad_swipe: bool,
 }
 
-impl Default for ReadingSettings {
-    fn default() -> Self {
-        Self {
-            lamp_preset: LampPreset::WarmDesk,
-            // Positioned upper-left/above the book so warm tungsten light sweeps across the spine.
-            lamp_angle_deg: -36.0,
-            lamp_elevation_deg: 54.0,
-            paper_tone: PaperTone::NaturalCream,
-            gutter_shadow: 0.48,
-            invert_touchpad_swipe: false,
-        }
-    }
-}
-
 impl ReadingSettings {
+    pub fn lighting(&self) -> MoodLighting {
+        mood_lighting(self.mood)
+    }
+
     pub fn light_dir(&self) -> Vec3 {
-        let az = self.lamp_angle_deg.to_radians();
-        let el = self.lamp_elevation_deg.clamp(15.0, 85.0).to_radians();
+        let l = self.lighting();
+        let az = l.lamp_angle_deg.to_radians();
+        let el = l.lamp_elevation_deg.clamp(15.0, 85.0).to_radians();
         let cos_el = el.cos();
         Vec3::new(az.sin() * cos_el, el.sin(), az.cos() * cos_el).normalize()
-    }
-
-    pub fn adjust_lamp_angle(&mut self, delta_deg: f32) {
-        self.lamp_angle_deg = (self.lamp_angle_deg + delta_deg).clamp(-120.0, 120.0);
     }
 }
 
@@ -469,29 +400,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lamp_preset_cycles_full_loop() {
-        let mut preset = LampPreset::WarmDesk;
-        for _ in 0..LampPreset::ALL.len() {
-            preset = preset.next();
+    fn reading_mood_cycles_full_loop() {
+        let mut mood = ReadingMood::WarmStudy;
+        for _ in 0..ReadingMood::ALL.len() {
+            mood = mood.next();
         }
-        assert_eq!(preset, LampPreset::WarmDesk);
-    }
-
-    #[test]
-    fn paper_tone_cycles_full_loop() {
-        let mut tone = PaperTone::NaturalCream;
-        for _ in 0..PaperTone::ALL.len() {
-            tone = tone.next();
-        }
-        assert_eq!(tone, PaperTone::NaturalCream);
+        assert_eq!(mood, ReadingMood::WarmStudy);
     }
 
     #[test]
     fn light_dir_is_normalized_and_above_desk() {
-        let settings = ReadingSettings::default();
-        let dir = settings.light_dir();
-        assert!((dir.length() - 1.0).abs() < 1e-5);
-        assert!(dir.y > 0.2);
+        for mood in ReadingMood::ALL {
+            let settings = ReadingSettings {
+                mood,
+                ..ReadingSettings::default()
+            };
+            let dir = settings.light_dir();
+            assert!((dir.length() - 1.0).abs() < 1e-5);
+            assert!(dir.y > 0.2);
+        }
     }
 
     #[test]

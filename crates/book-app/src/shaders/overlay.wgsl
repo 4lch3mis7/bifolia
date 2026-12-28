@@ -1,5 +1,5 @@
-// Tiny GPU 2D vector shader rendering highlights and smoothed pen ribbons
-// into per-page `1024x1440` `Rgba8Unorm` overlay textures.
+// Tiny GPU 2D pass rendering warm translucent search-match highlights into
+// per-page `1024x1440` `Rgba8Unorm` multiply textures.
 
 struct VertexInput {
     @location(0) uv: vec2<f32>,

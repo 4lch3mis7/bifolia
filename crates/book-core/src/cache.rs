@@ -8,7 +8,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use image::RgbaImage;
 use lru::LruCache;
 
-use crate::document::{Document, PageSize, PageTextLayer, SpreadLayout, TocEntry};
+use crate::document::{Document, PageSize, PageTextLayer, SearchMatch, SpreadLayout, TocEntry};
 use crate::error::{CoreError, Result};
 use crate::pdf::{PdfDocument, load_pdfium};
 
@@ -125,18 +125,24 @@ enum WorkerCommand {
         priority: Priority,
         generation: u64,
     },
-    ExtractText {
-        index: usize,
+    Search {
+        search_id: u64,
+        query: String,
     },
     Shutdown,
 }
 
 enum WorkerEvent {
     Page(RenderedPage),
-    TextLayer {
-        index: usize,
-        result: Result<PageTextLayer>,
-    },
+    SearchResults(SearchUpdate),
+}
+
+/// Search results returned asynchronously by the background PDF worker.
+#[derive(Debug, Clone)]
+pub struct SearchUpdate {
+    pub search_id: u64,
+    pub query: String,
+    pub matches: Vec<SearchMatch>,
 }
 
 /// Finished rasterization produced by the background worker thread.
@@ -157,8 +163,9 @@ pub struct PageCache {
     lru: LruCache<PageKey, (Arc<RgbaImage>, MipChain)>,
     in_flight: HashSet<PageKey>,
     ready_queue: VecDeque<(PageKey, Arc<RgbaImage>, MipChain)>,
-    text_layers: HashMap<usize, PageTextLayer>,
-    text_in_flight: HashSet<usize>,
+    search_generation: u64,
+    search_in_flight: bool,
+    latest_search: Option<SearchUpdate>,
     generation: u64,
     cmd_tx: Sender<WorkerCommand>,
     res_rx: Receiver<WorkerEvent>,
@@ -228,8 +235,9 @@ impl PageCache {
             lru: LruCache::new(cap),
             in_flight: HashSet::new(),
             ready_queue: VecDeque::new(),
-            text_layers: HashMap::new(),
-            text_in_flight: HashSet::new(),
+            search_generation: 0,
+            search_in_flight: false,
+            latest_search: None,
             generation: 0,
             cmd_tx,
             res_rx,
@@ -255,9 +263,9 @@ impl PageCache {
         !self.ready_queue.is_empty() || !self.res_rx.is_empty()
     }
 
-    /// Whether the background worker still has active render jobs for this generation.
+    /// Whether the background worker still has active render or search jobs.
     pub fn has_in_flight(&self) -> bool {
-        !self.in_flight.is_empty()
+        !self.in_flight.is_empty() || self.search_in_flight
     }
 
     /// Return the exact cached image for `index` at `width`/`height`, or the highest-resolution
@@ -363,26 +371,36 @@ impl PageCache {
         }
     }
 
-    /// Request PDFium reading-order char/word text layer for `index` on the background thread.
-    pub fn request_text_layer(&mut self, index: usize) {
-        if index >= self.metadata.page_count
-            || self.text_layers.contains_key(&index)
-            || self.text_in_flight.contains(&index)
-        {
-            return;
+    /// Start an asynchronous full-document case-insensitive search on the background worker.
+    /// Returns the new monotonic `search_id`.
+    pub fn request_search(&mut self, query: &str) -> u64 {
+        self.search_generation = self.search_generation.wrapping_add(1);
+        let search_id = self.search_generation;
+        if query.trim().is_empty() {
+            self.search_in_flight = false;
+            self.latest_search = Some(SearchUpdate {
+                search_id,
+                query: query.to_string(),
+                matches: Vec::new(),
+            });
+            return search_id;
         }
         if self
             .cmd_tx
-            .send(WorkerCommand::ExtractText { index })
+            .send(WorkerCommand::Search {
+                search_id,
+                query: query.to_string(),
+            })
             .is_ok()
         {
-            self.text_in_flight.insert(index);
+            self.search_in_flight = true;
         }
+        search_id
     }
 
-    /// Return the cached reading-order text layer for `index`, if extraction completed.
-    pub fn text_layer(&self, index: usize) -> Option<&PageTextLayer> {
-        self.text_layers.get(&index)
+    /// Return the most recent completed search result if its `search_id` matches the active query.
+    pub fn take_search_update(&mut self) -> Option<SearchUpdate> {
+        self.latest_search.take()
     }
 
     /// Non-blockingly drain finished worker events, discarding obsolete generations,
@@ -407,15 +425,10 @@ impl PageCache {
                         }
                     }
                 }
-                WorkerEvent::TextLayer { index, result } => {
-                    self.text_in_flight.remove(&index);
-                    match result {
-                        Ok(layer) => {
-                            self.text_layers.insert(index, layer);
-                        }
-                        Err(err) => {
-                            log::warn!("failed to extract text layer for page {index}: {err}");
-                        }
+                WorkerEvent::SearchResults(update) => {
+                    if update.search_id == self.search_generation {
+                        self.search_in_flight = false;
+                        self.latest_search = Some(update);
                     }
                 }
             }
@@ -435,19 +448,22 @@ impl Drop for PageCache {
 
 fn worker_loop(doc: &dyn Document, cmd_rx: &Receiver<WorkerCommand>, res_tx: &Sender<WorkerEvent>) {
     let mut latest_gen: u64 = 0;
+    let mut latest_search_id: u64 = 0;
     let mut pending_renders: Vec<(PageKey, Priority, u64)> = Vec::new();
-    let mut pending_texts: VecDeque<usize> = VecDeque::new();
+    let mut pending_search: Option<(u64, String)> = None;
+    let mut text_cache: HashMap<usize, PageTextLayer> = HashMap::new();
 
     loop {
         // Block only when completely idle; otherwise drain immediately to coalesce latest wins.
-        if pending_renders.is_empty() && pending_texts.is_empty() {
+        if pending_renders.is_empty() && pending_search.is_none() {
             match cmd_rx.recv() {
                 Ok(cmd) => {
                     if !enqueue_worker_cmd(
                         cmd,
                         &mut latest_gen,
+                        &mut latest_search_id,
                         &mut pending_renders,
-                        &mut pending_texts,
+                        &mut pending_search,
                     ) {
                         break;
                     }
@@ -460,8 +476,9 @@ fn worker_loop(doc: &dyn Document, cmd_rx: &Receiver<WorkerCommand>, res_tx: &Se
             if !enqueue_worker_cmd(
                 cmd,
                 &mut latest_gen,
+                &mut latest_search_id,
                 &mut pending_renders,
-                &mut pending_texts,
+                &mut pending_search,
             ) {
                 return;
             }
@@ -470,7 +487,7 @@ fn worker_loop(doc: &dyn Document, cmd_rx: &Receiver<WorkerCommand>, res_tx: &Se
         // Drop all stale render requests from earlier generations before starting rasterization.
         pending_renders.retain(|&(_, _, g)| g == latest_gen);
 
-        // Prioritize visible pages before prefetch, then text boxes.
+        // Prioritize visible/prefetch page renders before full-document search so page turns never hitch.
         if let Some(pos) = pending_renders
             .iter()
             .position(|&(_, p, _)| p == Priority::Visible)
@@ -493,11 +510,54 @@ fn worker_loop(doc: &dyn Document, cmd_rx: &Receiver<WorkerCommand>, res_tx: &Se
             {
                 break;
             }
-        } else if let Some(index) = pending_texts.pop_front() {
-            let result = doc.extract_text_layer(index);
-            if res_tx
-                .send(WorkerEvent::TextLayer { index, result })
-                .is_err()
+        } else if let Some((search_id, query)) = pending_search.take() {
+            if search_id != latest_search_id {
+                continue;
+            }
+            let page_count = doc.page_count();
+            let mut all_matches = Vec::new();
+            let mut superseded = false;
+
+            for page_idx in 0..page_count {
+                // Check for newer search keystrokes or urgent render requests mid-scan.
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    if !enqueue_worker_cmd(
+                        cmd,
+                        &mut latest_gen,
+                        &mut latest_search_id,
+                        &mut pending_renders,
+                        &mut pending_search,
+                    ) {
+                        return;
+                    }
+                }
+                if search_id != latest_search_id || !pending_renders.is_empty() {
+                    if search_id == latest_search_id && pending_search.is_none() {
+                        pending_search = Some((search_id, query.clone()));
+                    }
+                    superseded = true;
+                    break;
+                }
+
+                let layer = text_cache
+                    .entry(page_idx)
+                    .or_insert_with(|| doc.extract_text_layer(page_idx).unwrap_or_default());
+                for rects in layer.find_matches(&query) {
+                    all_matches.push(SearchMatch {
+                        page_index: page_idx,
+                        rects,
+                    });
+                }
+            }
+
+            if !superseded
+                && res_tx
+                    .send(WorkerEvent::SearchResults(SearchUpdate {
+                        search_id,
+                        query,
+                        matches: all_matches,
+                    }))
+                    .is_err()
             {
                 break;
             }
@@ -508,8 +568,9 @@ fn worker_loop(doc: &dyn Document, cmd_rx: &Receiver<WorkerCommand>, res_tx: &Se
 fn enqueue_worker_cmd(
     cmd: WorkerCommand,
     latest_gen: &mut u64,
+    latest_search_id: &mut u64,
     pending_renders: &mut Vec<(PageKey, Priority, u64)>,
-    pending_texts: &mut VecDeque<usize>,
+    pending_search: &mut Option<(u64, String)>,
 ) -> bool {
     match cmd {
         WorkerCommand::Render {
@@ -522,8 +583,6 @@ fn enqueue_worker_cmd(
                 pending_renders.clear();
             }
             if generation == *latest_gen {
-                // Coalesce duplicate requests for the same page index inside this generation,
-                // keeping the latest size and highest priority.
                 if let Some(existing) = pending_renders
                     .iter_mut()
                     .find(|(k, _, _)| k.index == key.index)
@@ -536,9 +595,10 @@ fn enqueue_worker_cmd(
             }
             true
         }
-        WorkerCommand::ExtractText { index } => {
-            if !pending_texts.contains(&index) {
-                pending_texts.push_back(index);
+        WorkerCommand::Search { search_id, query } => {
+            if search_id >= *latest_search_id {
+                *latest_search_id = search_id;
+                *pending_search = Some((search_id, query));
             }
             true
         }

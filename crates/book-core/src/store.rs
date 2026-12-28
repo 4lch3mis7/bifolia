@@ -3,8 +3,41 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::annotations::{AnnotationKind, AnnotationRecord};
 use crate::error::{CoreError, Result};
+
+/// Crafted visual reading moods coordinating desk lamp warmth, intensity,
+/// ambient fill, and paper stock tone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ReadingMood {
+    #[default]
+    WarmStudy,
+    EveningLamp,
+    Daylight,
+}
+
+impl ReadingMood {
+    pub const ALL: [ReadingMood; 3] = [
+        ReadingMood::WarmStudy,
+        ReadingMood::EveningLamp,
+        ReadingMood::Daylight,
+    ];
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::WarmStudy => Self::EveningLamp,
+            Self::EveningLamp => Self::Daylight,
+            Self::Daylight => Self::WarmStudy,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WarmStudy => "Warm Study",
+            Self::EveningLamp => "Evening Lamp",
+            Self::Daylight => "Daylight",
+        }
+    }
+}
 
 /// A saved bookmark for a specific PDF page, keyed by the document's SHA-256 fingerprint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,21 +46,19 @@ pub struct Bookmark {
     pub sha256: String,
     pub page_index: usize,
     pub label: String,
-    pub note: String,
     pub created_at: String,
 }
 
-/// Persisted reading state for a single PDF document.
+/// Persisted reading progress for a single PDF document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ReadingProgress {
     pub spread_index: usize,
-    pub pinned_page: Option<usize>,
 }
 
-/// Local-only SQLite store residing in the XDG data directory.
+/// Local-only SQLite store residing in the user data directory.
 ///
 /// All records are keyed by the PDF's SHA-256 fingerprint so moving or renaming a file
-/// never loses reading progress, bookmarks, or annotations.
+/// never loses reading progress or bookmarks.
 pub struct ReaderStore {
     conn: Connection,
 }
@@ -42,13 +73,14 @@ pub struct RecentBook {
     pub opened_at: String,
 }
 
-/// Persisted user preferences stored under `$XDG_CONFIG_HOME/bifolia/config.json`.
+/// Persisted user preferences stored under `$XDG_CONFIG_HOME/bifolia/config.json` (or `%APPDATA%\bifolia`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub bookplate_heading: String,
     pub bookplate_subheading: String,
     pub ex_libris_show_book_title: bool,
+    pub reading_mood: ReadingMood,
     pub invert_touchpad_swipe: bool,
     pub auto_reopen_last_book: bool,
 }
@@ -59,6 +91,7 @@ impl Default for AppConfig {
             bookplate_heading: "सा विद्या या विमुक्तये".to_string(),
             bookplate_subheading: "Knowledge is that which liberates.".to_string(),
             ex_libris_show_book_title: true,
+            reading_mood: ReadingMood::WarmStudy,
             invert_touchpad_swipe: false,
             auto_reopen_last_book: false,
         }
@@ -137,13 +170,14 @@ impl ReaderStore {
     }
 
     fn init_schema(&self) -> Result<()> {
+        // Keep schema backward-compatible with older `reader.db` files (leave any legacy
+        // `annotations` table or `pinned_page`/`note` columns untouched rather than failing).
         self.conn
             .execute_batch(
                 "PRAGMA foreign_keys = ON;
                  CREATE TABLE IF NOT EXISTS reading_progress (
                      sha256 TEXT PRIMARY KEY,
                      spread_index INTEGER NOT NULL DEFAULT 0,
-                     pinned_page INTEGER,
                      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
                  );
                  CREATE TABLE IF NOT EXISTS bookmarks (
@@ -151,19 +185,9 @@ impl ReaderStore {
                      sha256 TEXT NOT NULL,
                      page_index INTEGER NOT NULL,
                      label TEXT NOT NULL DEFAULT '',
-                     note TEXT NOT NULL DEFAULT '',
                      created_at TEXT NOT NULL DEFAULT (datetime('now'))
                  );
                  CREATE INDEX IF NOT EXISTS idx_bookmarks_sha ON bookmarks (sha256, page_index);
-                 CREATE TABLE IF NOT EXISTS annotations (
-                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                     sha256 TEXT NOT NULL,
-                     page_index INTEGER NOT NULL,
-                     kind TEXT NOT NULL,
-                     payload_json TEXT NOT NULL,
-                     created_at TEXT NOT NULL DEFAULT (datetime('now'))
-                 );
-                 CREATE INDEX IF NOT EXISTS idx_annotations_sha ON annotations (sha256, page_index);
                  CREATE TABLE IF NOT EXISTS app_settings (
                      key TEXT PRIMARY KEY,
                      value TEXT NOT NULL
@@ -186,14 +210,12 @@ impl ReaderStore {
         let row = self
             .conn
             .query_row(
-                "SELECT spread_index, pinned_page FROM reading_progress WHERE sha256 = ?1",
+                "SELECT spread_index FROM reading_progress WHERE sha256 = ?1",
                 params![sha256],
                 |r| {
                     let spread: i64 = r.get(0)?;
-                    let pinned: Option<i64> = r.get(1)?;
                     Ok(ReadingProgress {
                         spread_index: spread.max(0) as usize,
-                        pinned_page: pinned.map(|p| p.max(0) as usize),
                     })
                 },
             )
@@ -202,19 +224,17 @@ impl ReaderStore {
         Ok(row.unwrap_or_default())
     }
 
-    /// Save reading progress (`spread_index` and optional `pinned_page`).
+    /// Save reading progress (`spread_index`).
     pub fn save_progress(&self, sha256: &str, progress: ReadingProgress) -> Result<()> {
         let spread = progress.spread_index as i64;
-        let pinned = progress.pinned_page.map(|p| p as i64);
         self.conn
             .execute(
-                "INSERT INTO reading_progress (sha256, spread_index, pinned_page, updated_at)
-                 VALUES (?1, ?2, ?3, datetime('now'))
+                "INSERT INTO reading_progress (sha256, spread_index, updated_at)
+                 VALUES (?1, ?2, datetime('now'))
                  ON CONFLICT(sha256) DO UPDATE SET
                      spread_index = excluded.spread_index,
-                     pinned_page = excluded.pinned_page,
                      updated_at = datetime('now')",
-                params![sha256, spread, pinned],
+                params![sha256, spread],
             )
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         Ok(())
@@ -225,7 +245,7 @@ impl ReaderStore {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, sha256, page_index, label, note, created_at
+                "SELECT id, sha256, page_index, label, created_at
                  FROM bookmarks
                  WHERE sha256 = ?1
                  ORDER BY page_index ASC, id ASC",
@@ -239,8 +259,7 @@ impl ReaderStore {
                     sha256: r.get(1)?,
                     page_index: page_index.max(0) as usize,
                     label: r.get(3)?,
-                    note: r.get(4)?,
-                    created_at: r.get(5)?,
+                    created_at: r.get(4)?,
                 })
             })
             .map_err(|e| CoreError::Storage(e.to_string()))?;
@@ -253,116 +272,32 @@ impl ReaderStore {
     }
 
     /// Add a bookmark for `page_index` and return the inserted row ID.
-    pub fn add_bookmark(
-        &self,
-        sha256: &str,
-        page_index: usize,
-        label: &str,
-        note: &str,
-    ) -> Result<i64> {
+    pub fn add_bookmark(&self, sha256: &str, page_index: usize, label: &str) -> Result<i64> {
         self.conn
             .execute(
-                "INSERT INTO bookmarks (sha256, page_index, label, note)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![sha256, page_index as i64, label, note],
+                "INSERT INTO bookmarks (sha256, page_index, label)
+                 VALUES (?1, ?2, ?3)",
+                params![sha256, page_index as i64, label],
             )
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Update a bookmark's short label by its row ID.
+    pub fn update_bookmark_label(&self, id: i64, label: &str) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE bookmarks SET label = ?2 WHERE id = ?1",
+                params![id, label],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
     }
 
     /// Delete a bookmark by its row ID.
     pub fn remove_bookmark(&self, id: i64) -> Result<()> {
         self.conn
             .execute("DELETE FROM bookmarks WHERE id = ?1", params![id])
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-        Ok(())
-    }
-
-    /// List all annotations for a document ordered by page index.
-    pub fn list_annotations(&self, sha256: &str) -> Result<Vec<AnnotationRecord>> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT id, sha256, page_index, payload_json, created_at
-                 FROM annotations
-                 WHERE sha256 = ?1
-                 ORDER BY page_index ASC, id ASC",
-            )
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-        let rows = stmt
-            .query_map(params![sha256], |r| {
-                let id: i64 = r.get(0)?;
-                let sha: String = r.get(1)?;
-                let page_index: i64 = r.get(2)?;
-                let payload: String = r.get(3)?;
-                let created_at: String = r.get(4)?;
-                Ok((id, sha, page_index, payload, created_at))
-            })
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-
-        let mut out = Vec::new();
-        for item in rows {
-            let (id, sha, page_index, payload, created_at) =
-                item.map_err(|e| CoreError::Storage(e.to_string()))?;
-            match serde_json::from_str::<AnnotationKind>(&payload) {
-                Ok(kind) => out.push(AnnotationRecord {
-                    id,
-                    sha256: sha,
-                    page_index: page_index.max(0) as usize,
-                    kind,
-                    created_at,
-                }),
-                Err(err) => {
-                    log::warn!("skipping corrupt annotation id={id}: {err}");
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    /// Insert a new annotation and return its row ID.
-    pub fn add_annotation(
-        &self,
-        sha256: &str,
-        page_index: usize,
-        kind: &AnnotationKind,
-    ) -> Result<i64> {
-        let payload = serde_json::to_string(kind).map_err(|e| CoreError::Storage(e.to_string()))?;
-        self.conn
-            .execute(
-                "INSERT INTO annotations (sha256, page_index, kind, payload_json)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![sha256, page_index as i64, kind.kind_name(), payload],
-            )
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-        Ok(self.conn.last_insert_rowid())
-    }
-
-    /// Insert an annotation preserving its exact ID (used by Undo/Redo).
-    pub fn insert_annotation_with_id(&self, record: &AnnotationRecord) -> Result<()> {
-        let payload =
-            serde_json::to_string(&record.kind).map_err(|e| CoreError::Storage(e.to_string()))?;
-        self.conn
-            .execute(
-                "INSERT OR REPLACE INTO annotations (id, sha256, page_index, kind, payload_json, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    record.id,
-                    record.sha256,
-                    record.page_index as i64,
-                    record.kind.kind_name(),
-                    payload,
-                    record.created_at
-                ],
-            )
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-        Ok(())
-    }
-
-    /// Delete an annotation by its row ID.
-    pub fn remove_annotation(&self, id: i64) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM annotations WHERE id = ?1", params![id])
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         Ok(())
     }
@@ -648,10 +583,7 @@ mod tests {
             ReadingProgress::default()
         );
 
-        let prog_a = ReadingProgress {
-            spread_index: 7,
-            pinned_page: Some(3),
-        };
+        let prog_a = ReadingProgress { spread_index: 7 };
         store.save_progress("doc_a", prog_a).unwrap();
         assert_eq!(store.load_progress("doc_a").unwrap(), prog_a);
         assert_eq!(
@@ -659,34 +591,69 @@ mod tests {
             ReadingProgress::default()
         );
 
-        let updated = ReadingProgress {
-            spread_index: 12,
-            pinned_page: None,
-        };
+        let updated = ReadingProgress { spread_index: 12 };
         store.save_progress("doc_a", updated).unwrap();
         assert_eq!(store.load_progress("doc_a").unwrap(), updated);
     }
 
     #[test]
-    fn bookmarks_add_list_remove() {
+    fn bookmarks_add_update_list_remove() {
         let store = ReaderStore::open_in_memory().unwrap();
-        let id1 = store
-            .add_bookmark("sha_1", 10, "Chapter 2", "Key diagram")
-            .unwrap();
-        let _id2 = store.add_bookmark("sha_1", 2, "Intro", "").unwrap();
-        let _other = store.add_bookmark("sha_2", 5, "Other book", "").unwrap();
+        let id1 = store.add_bookmark("sha_1", 10, "Chapter 2").unwrap();
+        let _id2 = store.add_bookmark("sha_1", 2, "Intro").unwrap();
+        let _other = store.add_bookmark("sha_2", 5, "Other book").unwrap();
 
         let list = store.list_bookmarks("sha_1").unwrap();
         assert_eq!(list.len(), 2);
         // Ordered by page_index ascending.
         assert_eq!(list[0].page_index, 2);
         assert_eq!(list[1].page_index, 10);
-        assert_eq!(list[1].note, "Key diagram");
+        assert_eq!(list[1].label, "Chapter 2");
+
+        store.update_bookmark_label(id1, "Key diagram").unwrap();
+        let list_edited = store.list_bookmarks("sha_1").unwrap();
+        assert_eq!(list_edited[1].label, "Key diagram");
 
         store.remove_bookmark(id1).unwrap();
         let list_after = store.list_bookmarks("sha_1").unwrap();
         assert_eq!(list_after.len(), 1);
         assert_eq!(list_after[0].page_index, 2);
+    }
+
+    #[test]
+    fn legacy_db_with_annotations_opens_safely() {
+        let store = ReaderStore::open_in_memory().unwrap();
+        store
+            .conn
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS legacy_annotations (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     sha256 TEXT NOT NULL,
+                     page_index INTEGER NOT NULL
+                 );
+                 ALTER TABLE reading_progress ADD COLUMN pinned_page INTEGER;
+                 ALTER TABLE bookmarks ADD COLUMN note TEXT NOT NULL DEFAULT '';",
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO reading_progress (sha256, spread_index, pinned_page) VALUES ('sha_old', 5, 2)",
+                [],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO bookmarks (sha256, page_index, label, note) VALUES ('sha_old', 3, 'Old mark', 'Legacy note')",
+                [],
+            )
+            .unwrap();
+
+        assert_eq!(store.load_progress("sha_old").unwrap().spread_index, 5);
+        let bms = store.list_bookmarks("sha_old").unwrap();
+        assert_eq!(bms.len(), 1);
+        assert_eq!(bms[0].label, "Old mark");
     }
 
     #[test]
@@ -697,9 +664,7 @@ mod tests {
         let old_db = base.join("3d_book_reader").join("reader.db");
         let new_db = base.join("bifolia").join("reader.db");
         let old_store = ReaderStore::open_at(&old_db).unwrap();
-        old_store
-            .add_bookmark("sha_mig", 4, "Kept", "Should survive migration")
-            .unwrap();
+        old_store.add_bookmark("sha_mig", 4, "Kept").unwrap();
         drop(old_store);
 
         assert!(migrate_legacy_db_if_needed(&new_db, &old_db));
@@ -721,6 +686,7 @@ mod tests {
             bookplate_heading: "सा विद्या या विमुक्तये".to_string(),
             bookplate_subheading: "Knowledge is that which liberates.".to_string(),
             ex_libris_show_book_title: false,
+            reading_mood: ReadingMood::EveningLamp,
             invert_touchpad_swipe: true,
             auto_reopen_last_book: true,
         };

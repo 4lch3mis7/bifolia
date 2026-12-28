@@ -6,11 +6,13 @@ A local-only, privacy-first 3D PDF book reader written in Rust (`wgpu` + `egui` 
 
 - **Realistic 3D book anatomy:** Curved resting pages, shader-driven dual-sided page curl with soft PCF shadows, beveled leather hardcover overhang, silk bookmark ribbon, woven headband/tailband, and Archive.org-style fanned fore-edges with proportional click-to-jump.
 - **Offline-first, zero telemetry:** Zero networking crates, no cloud sync, no analytics. Everything stays on your machine.
-- **Warm & cool desk lighting:** Cook-Torrance PBR shading over a seamless CPU-generated dark walnut desk with switchable lamp presets, movable lamp angle/elevation, paper stock tones, and ACES Filmic tone mapping with 4× MSAA.
-- **GPU-accelerated annotations:** Curved-mesh Möller–Trumbore raycasting, GPU vector overlays for crisp highlights (`multiply`) and smooth freehand pen ink, swipe-to-erase, full Undo/Redo (`Ctrl+Z` / `Ctrl+Shift+Z`), bookmarks, pinned reference page peek (`F` / `Q`), and JSON/Markdown export.
+- **Warm & cool reading moods:** Cook-Torrance PBR shading on a seamless CPU-generated dark walnut desk, ACES Filmic tone mapping, 4× MSAA, and three coordinated `ReadingMood` presets (`Warm Study`, `Evening Lamp`, `Daylight`).
+- **Auto-hiding distraction-free HUD:** Smoothly fades out after 2 seconds of inactivity so only the 3D book and desk remain visible; reveals cleanly when moving near the top/bottom edge or pressing `F1`.
+- **Instant full-PDF search (`Ctrl+F`):** Background multi-page text search with live match counter (`3 / 14`), `Enter` / `Shift+Enter` stepping, and warm translucent match highlights rendered directly on the curved 3D pages.
+- **Unified sidebar:** Clean `Contents` (highlighting the active chapter) and `Bookmarks` (double-click to edit short labels) drawer alongside a persistent Recent Books launcher and one-click `B` bookmark toggle.
 - **Wayland touchpad gestures:** Axis-locked two-finger horizontal page scrubbing with inertia guard, native pinch-to-zoom, and optical FOV zoom (zero parallax clipping of outer page edges).
 - **Customizable Unicode / देवनागरी bookplate:** Marbled Turkish/Ebru endpapers with an embedded letterpress emblem and OpenType-shaped bookplate (`cosmic-text` + bundled `Noto Serif Devanagari`).
-- **Local SQLite persistence:** Reading progress, bookmarks, and annotations are keyed by each PDF's SHA-256 fingerprint under standard XDG directories.
+- **Local SQLite persistence:** Reading progress, bookmarks, and recent books history are keyed by each PDF's SHA-256 fingerprint under standard OS user data directories.
 
 ## Install
 
@@ -99,15 +101,12 @@ update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
 | `Pinch` / `Mouse wheel` / `+` / `-` / `0` | Optical FOV zoom toward cursor & reset |
 | Right/Middle drag (or `Shift` + drag) | Pan across zoomed spread |
 | `↑` / `↓` | Adjust camera tilt angle |
-| `V` / `H` / `P` / `E` | Hand, Highlight, Pen, Eraser tools |
-| `Ctrl+Z` / `Ctrl+Shift+Z` (`Ctrl+Y`) | Undo / Redo annotation |
-| `B` | Quick bookmark current page |
-| `F` / hold `Q` | Pin reference page / peek |
-| `L` / `[` / `]` | Cycle lamp preset / rotate lamp angle |
-| `T` | Cycle paper stock tone |
+| `Ctrl+F` | Find in book (`Enter` / `Shift+Enter` to step matches) |
+| `B` | Toggle bookmark on current spread |
+| `L` | Cycle `ReadingMood` (`Warm Study` / `Evening Lamp` / `Daylight`) |
 | `O` | Open PDF |
-| `F1` | Toggle HUD |
-| `Esc` | Cancel drag / Hand mode / close drawer / reset zoom / quit |
+| `F1` | Lock / unlock auto-hiding HUD |
+| `Esc` | Close Find / popover / sidebar / reset zoom / quit |
 
 ## Security & Privacy Guarantee
 

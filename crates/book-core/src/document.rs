@@ -35,6 +35,13 @@ pub struct WordBox {
     pub char_end: usize,
 }
 
+/// A single search match on a page with per-line highlight quads in normalized UV coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchMatch {
+    pub page_index: usize,
+    pub rects: Vec<NormalizedRect>,
+}
+
 /// Cached per-page character/word text geometry in reading order (visual top-left UV space).
 #[derive(Debug, Clone, Default)]
 pub struct PageTextLayer {
@@ -199,6 +206,72 @@ impl PageTextLayer {
         }
 
         (rects, text.trim().to_string())
+    }
+
+    /// Find all case-insensitive substring matches of `query` on this page, returning clean
+    /// per-line normalized UV rectangles for each match.
+    pub fn find_matches(&self, query: &str) -> Vec<Vec<NormalizedRect>> {
+        let needle: String = query
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        if needle.is_empty() || self.chars.is_empty() {
+            return Vec::new();
+        }
+
+        // Build normalized haystack string alongside a byte-offset -> char_index table.
+        let mut haystack = String::with_capacity(self.chars.len());
+        let mut byte_to_char: Vec<usize> = Vec::with_capacity(self.chars.len());
+        let mut pending_space = false;
+
+        for (idx, cb) in self.chars.iter().enumerate() {
+            if cb.ch == '\r' || cb.ch == '\0' {
+                continue;
+            }
+            if cb.ch.is_whitespace() {
+                if !haystack.is_empty() {
+                    pending_space = true;
+                }
+                continue;
+            }
+            if pending_space {
+                haystack.push(' ');
+                byte_to_char.push(idx);
+                pending_space = false;
+            }
+            for lc in cb.ch.to_lowercase() {
+                let len = lc.len_utf8();
+                haystack.push(lc);
+                for _ in 0..len {
+                    byte_to_char.push(idx);
+                }
+            }
+        }
+
+        if haystack.is_empty() || needle.len() > haystack.len() {
+            return Vec::new();
+        }
+
+        let mut matches = Vec::new();
+        let mut offset = 0usize;
+        while let Some(rel) = haystack[offset..].find(&needle) {
+            let start_b = offset + rel;
+            let end_b = start_b + needle.len();
+            if let (Some(&c_start), Some(&c_end)) = (
+                byte_to_char.get(start_b),
+                byte_to_char.get(end_b.saturating_sub(1)),
+            ) {
+                let (rects, _) = self.selection_between(c_start, c_end);
+                if !rects.is_empty() {
+                    matches.push(rects);
+                }
+            }
+            // Advance past this match without overlapping on identical substring start.
+            offset = end_b;
+        }
+
+        matches
     }
 }
 
@@ -399,5 +472,12 @@ mod tests {
         let (rects, text) = layer.selection_between(0, 6);
         assert_eq!(rects.len(), 2); // two clean per-line rects, never merged vertically
         assert_eq!(text, "Hi ab z");
+
+        // Case-insensitive search across whitespace/newlines yields clean per-line rects.
+        let found = layer.find_matches("ab z");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].len(), 2);
+        assert!(layer.find_matches("missing").is_empty());
+        assert!(layer.find_matches("   ").is_empty());
     }
 }

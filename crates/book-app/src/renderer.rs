@@ -12,7 +12,7 @@ use winit::window::Window;
 use crate::mesh::{
     PageGridVertex, SolidVertex, StackMetrics, build_book_scene_geometry, build_page_grid,
 };
-use crate::overlay::{OverlayVertex, PageOverlayBatch};
+use crate::overlay::OverlayVertex;
 use crate::settings::{CameraState, ReadingSettings};
 use crate::textures::{
     BookplateData, WALNUT_TEX_SIZE, generate_endpaper_texture, generate_walnut_textures,
@@ -77,11 +77,6 @@ struct PageTexture {
     height: u32,
 }
 
-struct PageOverlayGpu {
-    highlight_view: wgpu::TextureView,
-    ink_view: wgpu::TextureView,
-}
-
 struct PageDrawSlot {
     uniform_buffer: wgpu::Buffer,
 }
@@ -132,9 +127,8 @@ pub struct BookRenderer {
     endpaper_plain_view: wgpu::TextureView,
     endpaper_ex_libris_view: wgpu::TextureView,
     white_overlay_view: wgpu::TextureView,
-    clear_overlay_view: wgpu::TextureView,
     overlay_pipeline: wgpu::RenderPipeline,
-    page_overlays: HashMap<usize, PageOverlayGpu>,
+    page_highlights: HashMap<usize, wgpu::TextureView>,
     page_textures: HashMap<usize, PageTexture>,
     egui_renderer: egui_wgpu::Renderer,
     last_view_proj: Mat4,
@@ -565,26 +559,6 @@ impl BookRenderer {
                     },
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 6,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        multisampled: false,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 7,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        multisampled: false,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    },
-                    count: None,
-                },
             ],
         });
 
@@ -872,17 +846,9 @@ impl BookRenderer {
             OVERLAY_FORMAT,
             "white_overlay",
         );
-        let clear_overlay_img = RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 0]));
-        let clear_overlay_view = create_mipmapped_view(
-            &device,
-            &queue,
-            &clear_overlay_img,
-            OVERLAY_FORMAT,
-            "clear_overlay",
-        );
 
         let overlay_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("overlay shader"),
+            label: Some("search highlight shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/overlay.wgsl").into()),
         });
         let overlay_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -971,9 +937,8 @@ impl BookRenderer {
             endpaper_plain_view,
             endpaper_ex_libris_view,
             white_overlay_view,
-            clear_overlay_view,
             overlay_pipeline,
-            page_overlays: HashMap::new(),
+            page_highlights: HashMap::new(),
             page_textures: HashMap::new(),
             egui_renderer,
             last_view_proj: Mat4::IDENTITY,
@@ -1007,36 +972,35 @@ impl BookRenderer {
     /// Clear cached GPU textures when opening a new document.
     pub fn clear_pages(&mut self) {
         self.page_textures.clear();
-        self.page_overlays.clear();
+        self.page_highlights.clear();
     }
 
-    /// GPU-render a page's highlights (multiply layer) and pen ink (alpha-over layer)
-    /// into its `1024 × 1440` `Rgba8Unorm` overlay textures (`< 0.2 ms`, zero CPU loops).
-    pub fn update_page_overlay(&mut self, page_index: usize, batch: &PageOverlayBatch) {
-        if batch.is_empty() {
-            self.page_overlays.remove(&page_index);
+    /// Clear all GPU search-match highlights across pages.
+    pub fn clear_search_highlights(&mut self) {
+        self.page_highlights.clear();
+    }
+
+    /// GPU-render warm translucent search-match highlights (multiply layer) for `page_index`.
+    pub fn update_page_search_highlights(&mut self, page_index: usize, verts: &[OverlayVertex]) {
+        if verts.is_empty() {
+            self.page_highlights.remove(&page_index);
             return;
         }
-        let slot = self
-            .page_overlays
+        let view = self
+            .page_highlights
             .entry(page_index)
-            .or_insert_with(|| PageOverlayGpu {
-                highlight_view: create_overlay_target(&self.device, &format!("hl_{page_index}")),
-                ink_view: create_overlay_target(&self.device, &format!("ink_{page_index}")),
-            });
+            .or_insert_with(|| create_overlay_target(&self.device, &format!("hl_{page_index}")));
 
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("overlay update encoder"),
+                label: Some("search highlight encoder"),
             });
-
-        // 1. Highlight multiply layer (cleared to white = identity multiplier).
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("overlay highlight pass"),
+                label: Some("search highlight pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &slot.highlight_view,
+                    view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
@@ -1049,65 +1013,27 @@ impl BookRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            if !batch.highlight_verts.is_empty() {
-                let vb = self
-                    .device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("hl_vb"),
-                        contents: bytemuck::cast_slice(&batch.highlight_verts),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    });
-                pass.set_pipeline(&self.overlay_pipeline);
-                pass.set_vertex_buffer(0, vb.slice(..));
-                pass.draw(0..batch.highlight_verts.len() as u32, 0..1);
-            }
+            let vb = self
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("hl_vb"),
+                    contents: bytemuck::cast_slice(verts),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+            pass.set_pipeline(&self.overlay_pipeline);
+            pass.set_vertex_buffer(0, vb.slice(..));
+            pass.draw(0..verts.len() as u32, 0..1);
         }
-
-        // 2. Pen ink alpha-over layer (cleared to transparent).
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("overlay ink pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &slot.ink_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            if !batch.ink_verts.is_empty() {
-                let vb = self
-                    .device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("ink_vb"),
-                        contents: bytemuck::cast_slice(&batch.ink_verts),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    });
-                pass.set_pipeline(&self.overlay_pipeline);
-                pass.set_vertex_buffer(0, vb.slice(..));
-                pass.draw(0..batch.ink_verts.len() as u32, 0..1);
-            }
-        }
-
         self.queue.submit(std::iter::once(encoder.finish()));
     }
 
-    fn overlay_views_for(
-        &self,
-        page_index: Option<usize>,
-    ) -> (&wgpu::TextureView, &wgpu::TextureView) {
+    fn highlight_view_for(&self, page_index: Option<usize>) -> &wgpu::TextureView {
         if let Some(idx) = page_index
-            && let Some(slot) = self.page_overlays.get(&idx)
+            && let Some(view) = self.page_highlights.get(&idx)
         {
-            (&slot.highlight_view, &slot.ink_view)
+            view
         } else {
-            (&self.white_overlay_view, &self.clear_overlay_view)
+            &self.white_overlay_view
         }
     }
 
@@ -1293,18 +1219,28 @@ impl BookRenderer {
         self.last_page_dims = (page_w, PAGE_HEIGHT, y_left, y_right);
 
         let light_dir = frame.settings.light_dir();
+        let mood = frame.settings.lighting();
         let lamp_pos = light_dir * 4.5;
         let light_view = Mat4::look_at_rh(lamp_pos, Vec3::new(0.0, 0.08, 0.0), Vec3::Y);
         let light_proj = Mat4::orthographic_rh(-2.65, 2.65, -2.05, 2.05, 0.4, 10.5);
         let light_view_proj = light_proj * light_view;
-        let (light_rgb, ambient_rgb) = frame.settings.lamp_preset.colors();
         let scene_uniform = SceneUniform {
             view_proj: view_proj.to_cols_array_2d(),
             light_view_proj: light_view_proj.to_cols_array_2d(),
             camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, 1.0],
             light_dir: [light_dir.x, light_dir.y, light_dir.z, 0.0],
-            light_color: [light_rgb[0], light_rgb[1], light_rgb[2], 1.0],
-            ambient_color: [ambient_rgb[0], ambient_rgb[1], ambient_rgb[2], 1.0],
+            light_color: [
+                mood.light_color[0],
+                mood.light_color[1],
+                mood.light_color[2],
+                1.0,
+            ],
+            ambient_color: [
+                mood.ambient_color[0],
+                mood.ambient_color[1],
+                mood.ambient_color[2],
+                1.0,
+            ],
             lamp_pos: [lamp_pos.x, lamp_pos.y, lamp_pos.z, 1.0],
         };
         self.queue.write_buffer(
@@ -1313,24 +1249,42 @@ impl BookRenderer {
             bytemuck::bytes_of(&scene_uniform),
         );
 
-        let tint = frame.settings.paper_tone.tint_rgb();
-        let paper_tint = [tint[0], tint[1], tint[2], frame.settings.gutter_shadow];
-        let endpaper_tint = [0.96, 0.94, 0.90, frame.settings.gutter_shadow];
+        let post_uniform = PostUniform {
+            params: [
+                mood.exposure,
+                0.24,
+                if self.config.format.is_srgb() {
+                    0.0
+                } else {
+                    1.0
+                },
+                0.0,
+            ],
+        };
+        self.queue.write_buffer(
+            &self.post_uniform_buffer,
+            0,
+            bytemuck::bytes_of(&post_uniform),
+        );
+
+        let tint = mood.paper_tint;
+        let paper_tint = [tint[0], tint[1], tint[2], mood.gutter_shadow];
+        let endpaper_tint = [0.96, 0.94, 0.90, mood.gutter_shadow];
 
         // Prepare uniform buffers & bind groups for left, right, and optional turning sheet.
-        let (left_tex_view, left_tint, left_arch, left_ov) = if frame.left_page.is_some() {
+        let (left_tex_view, left_tint, left_arch, left_hl) = if frame.left_page.is_some() {
             (
                 self.texture_for(frame.left_page),
                 paper_tint,
                 SPINE_ARCH,
-                self.overlay_views_for(frame.left_page),
+                self.highlight_view_for(frame.left_page),
             )
         } else {
             (
                 &self.endpaper_ex_libris_view,
                 endpaper_tint,
                 0.014,
-                (&self.white_overlay_view, &self.clear_overlay_view),
+                &self.white_overlay_view,
             )
         };
         let left_uniform = PageUniform {
@@ -1350,26 +1304,24 @@ impl BookRenderer {
             &self.blank_paper_view,
             left_tex_view,
             &self.white_overlay_view,
-            left_ov.0,
-            &self.clear_overlay_view,
-            left_ov.1,
+            left_hl,
             &self.page_sampler,
             "left_page_bg",
         );
 
-        let (right_tex_view, right_tint, right_arch, right_ov) = if frame.right_page.is_some() {
+        let (right_tex_view, right_tint, right_arch, right_hl) = if frame.right_page.is_some() {
             (
                 self.texture_for(frame.right_page),
                 paper_tint,
                 SPINE_ARCH,
-                self.overlay_views_for(frame.right_page),
+                self.highlight_view_for(frame.right_page),
             )
         } else {
             (
                 &self.endpaper_plain_view,
                 endpaper_tint,
                 0.014,
-                (&self.white_overlay_view, &self.clear_overlay_view),
+                &self.white_overlay_view,
             )
         };
         let right_uniform = PageUniform {
@@ -1388,10 +1340,8 @@ impl BookRenderer {
             &self.slot_right.uniform_buffer,
             right_tex_view,
             &self.blank_paper_view,
-            right_ov.0,
+            right_hl,
             &self.white_overlay_view,
-            right_ov.1,
-            &self.clear_overlay_view,
             &self.page_sampler,
             "right_page_bg",
         );
@@ -1412,18 +1362,16 @@ impl BookRenderer {
                 0,
                 bytemuck::bytes_of(&turn_uniform),
             );
-            let f_ov = self.overlay_views_for(front);
-            let b_ov = self.overlay_views_for(back);
+            let f_hl = self.highlight_view_for(front);
+            let b_hl = self.highlight_view_for(back);
             create_page_bind_group(
                 &self.device,
                 &self.page_bgl,
                 &self.slot_turn.uniform_buffer,
                 self.texture_for(front),
                 self.texture_for(back),
-                f_ov.0,
-                b_ov.0,
-                f_ov.1,
-                b_ov.1,
+                f_hl,
+                b_hl,
                 &self.page_sampler,
                 "turning_page_bg",
             )
@@ -1811,8 +1759,6 @@ fn create_page_bind_group(
     back_view: &wgpu::TextureView,
     front_hl_view: &wgpu::TextureView,
     back_hl_view: &wgpu::TextureView,
-    front_ink_view: &wgpu::TextureView,
-    back_ink_view: &wgpu::TextureView,
     sampler: &wgpu::Sampler,
     label: &str,
 ) -> wgpu::BindGroup {
@@ -1843,14 +1789,6 @@ fn create_page_bind_group(
             wgpu::BindGroupEntry {
                 binding: 5,
                 resource: wgpu::BindingResource::TextureView(back_hl_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 6,
-                resource: wgpu::BindingResource::TextureView(front_ink_view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 7,
-                resource: wgpu::BindingResource::TextureView(back_ink_view),
             },
         ],
     })
