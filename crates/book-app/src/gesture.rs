@@ -483,8 +483,11 @@ mod tests {
     fn line_delta_scrubs_releases_on_idle_and_guards_windows_inertia() {
         let mut g = TouchpadGesture::new();
         let t0 = Instant::now();
+        let sign = TouchpadGesture::default_line_dx_sign();
         // Fractional Windows Precision Touchpad events always arrive as TouchPhase::Moved.
-        let a = g.handle_line_delta(-0.6, 0.0, TouchPhase::Moved, 1.0, false, t0);
+        // Multiply by `default_line_dx_sign()` so the test asserts the normalized direction
+        // accurately on both Linux (sign = 1.0) and Windows (sign = -1.0).
+        let a = g.handle_line_delta(-0.6 * sign, 0.0, TouchPhase::Moved, 1.0, false, t0);
         assert!(matches!(
             a,
             GestureAction::SwipeUpdate {
@@ -493,7 +496,7 @@ mod tests {
             }
         ));
         let b = g.handle_line_delta(
-            -0.9,
+            -0.9 * sign,
             0.05,
             TouchPhase::Moved,
             1.0,
@@ -516,7 +519,7 @@ mod tests {
         // Windows inertia within 350ms cooldown is discarded.
         assert_eq!(
             g.handle_line_delta(
-                -1.0,
+                -sign,
                 0.0,
                 TouchPhase::Moved,
                 1.0,
@@ -528,7 +531,7 @@ mod tests {
 
         // After >= 350ms quiet gap, a new swipe starts cleanly.
         let next = g.handle_line_delta(
-            0.6,
+            0.6 * sign,
             0.0,
             TouchPhase::Moved,
             1.0,
