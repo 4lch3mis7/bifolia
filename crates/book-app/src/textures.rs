@@ -301,24 +301,24 @@ pub fn generate_endpaper_texture(
         for x in 0..w {
             let u = x as f32 * inv_w;
 
-            // Fine matte laid rag-paper fiber grain overlaid gently on the botanical print.
+            // Fine matte laid rag-paper fiber grain kept delicate to preserve print colors.
             let fiber_h = periodic_noise(u, v, 96, 180, 311) - 0.5;
             let fiber_v = periodic_noise(u, v, 160, 88, 419) - 0.5;
             let fiber_fine = periodic_noise(u, v, 220, 220, 521) - 0.5;
-            let grain = (fiber_h * 0.40 + fiber_v * 0.35 + fiber_fine * 0.25) * 0.036;
+            let grain = (fiber_h * 0.40 + fiber_v * 0.35 + fiber_fine * 0.25) * 0.020;
 
-            // Subtle vignette toward the outer hardcover turn-in edges.
-            let edge_u = smoothstep(0.0, 0.14, u) * smoothstep(0.0, 0.14, 1.0 - u);
-            let edge_v = smoothstep(0.0, 0.12, v) * smoothstep(0.0, 0.12, 1.0 - v);
+            // Gentle turn-in vignette so the botanical print keeps its true midtone values.
+            let edge_u = smoothstep(0.0, 0.12, u) * smoothstep(0.0, 0.12, 1.0 - u);
+            let edge_v = smoothstep(0.0, 0.10, v) * smoothstep(0.0, 0.10, 1.0 - v);
             let radial_dx = (u - 0.5) * 2.0;
             let radial_dy = (v - 0.48) * 2.0;
             let radial = (radial_dx * radial_dx + radial_dy * radial_dy).sqrt();
-            let corner_vig = 1.0 - smoothstep(0.55, 1.42, radial) * 0.20;
-            let turn_in_ao = (0.76 + 0.24 * edge_u * edge_v) * corner_vig;
+            let corner_vig = 1.0 - smoothstep(0.68, 1.48, radial) * 0.08;
+            let turn_in_ao = (0.90 + 0.10 * edge_u * edge_v) * corner_vig;
 
-            // Smooth inner spine-gutter ambient occlusion darkening where the endpaper meets the fold.
+            // Light inner spine darkening (the page shader applies the main physical gutter AO).
             let dist_from_spine = if spine_on_right { 1.0 - u } else { u };
-            let spine_ao = 0.56 + 0.44 * smoothstep(0.0, 0.26, dist_from_spine);
+            let spine_ao = 0.84 + 0.16 * smoothstep(0.0, 0.18, dist_from_spine);
             let shade = turn_in_ao * spine_ao;
 
             let px = img.get_pixel_mut(x, y);

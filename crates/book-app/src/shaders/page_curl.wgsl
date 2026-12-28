@@ -16,7 +16,7 @@ struct PageUniform {
     dims: vec4<f32>,
     // x: curl_t in [0.0, 1.0], y: curl_strength, z: drag_bias, w: spine_arch_height
     curl: vec4<f32>,
-    // rgb: paper tint multiplier, w: gutter shadow strength
+    // rgb: paper tint multiplier, w: surface kind (0.0 = PDF page, 1.0 = botanical endpaper)
     paper_tint: vec4<f32>,
 };
 
@@ -189,9 +189,10 @@ fn fs_main(
     let front_hl = textureSample(front_hl_tex, page_sampler, in.uv).rgb;
     let back_hl = textureSample(back_hl_tex, page_sampler, back_uv).rgb;
 
-    // Treat the PDF texture as ink transmittance over physically shaded warm paper stock.
+    let is_endpaper = page.paper_tint.w > 0.5;
     let raw_pdf = clamp(select(back_sample, front_sample, is_front), vec3<f32>(0.0), vec3<f32>(1.0));
-    let pdf_ink = pow(raw_pdf, vec3<f32>(1.15));
+    // PDF pages get subtle ink contrast boost (pow 1.15); botanical endpapers keep exact source colors.
+    let pdf_ink = select(pow(raw_pdf, vec3<f32>(1.15)), raw_pdf, is_endpaper);
     let hl_sample = select(back_hl, front_hl, is_front);
 
     let geom_n = normalize(in.normal);
@@ -202,19 +203,22 @@ fn fs_main(
     let f0_n = value_noise(fiber_coord);
     let fx_n = value_noise(fiber_coord + vec2<f32>(1.0, 0.0));
     let fy_n = value_noise(fiber_coord + vec2<f32>(0.0, 1.0));
-    let paper_fiber_grain = 1.0 + (f0_n - 0.5) * 0.036;
+    let fiber_amp = select(0.036, 0.018, is_endpaper);
+    let paper_fiber_grain = 1.0 + (f0_n - 0.5) * fiber_amp;
     n = normalize(n + vec3<f32>((f0_n - fx_n) * 0.045, 0.0, (f0_n - fy_n) * 0.045));
 
-    // Faint warm border darkening so outer edges feel like physical paper stock.
+    // Faint warm border darkening on PDF pages; endpapers already bake a gentle turn-in vignette.
     let edge_u = smoothstep(1.0, 0.96, in.uv.x);
     let edge_v = smoothstep(0.0, 0.025, in.uv.y) * smoothstep(1.0, 0.975, in.uv.y);
-    let edge_shade = mix(0.92, 1.0, edge_u * edge_v);
+    let edge_shade = select(mix(0.92, 1.0, edge_u * edge_v), 1.0, is_endpaper);
 
     // Multiply search highlights before paper lighting (keeps black PDF text 100% crisp).
     let albedo = page.paper_tint.rgb * paper_fiber_grain * edge_shade * pdf_ink * hl_sample;
 
     // Grounded spine-gutter ambient occlusion combined with curved surface normals.
-    let gutter_ao = mix(0.28, 1.0, smoothstep(0.0, 0.20, in.uv.x));
+    let gutter_min = select(0.28, 0.44, is_endpaper);
+    let gutter_span = select(0.20, 0.16, is_endpaper);
+    let gutter_ao = mix(gutter_min, 1.0, smoothstep(0.0, gutter_span, in.uv.x));
     let lift_factor = sin(clamp(page.curl.x, 0.0, 1.0) * PI) * page.curl.y;
     let ao = mix(gutter_ao, 1.0, lift_factor * 0.68);
 

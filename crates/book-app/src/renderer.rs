@@ -43,7 +43,7 @@ struct PageUniform {
     dims: [f32; 4],
     /// x: curl_t ∈ [0, 1], y: curl_strength, z: drag_bias ∈ [-1, 1], w: spine_arch
     curl: [f32; 4],
-    /// rgb: paper tint, w: gutter shadow strength
+    /// rgb: paper tint, w: surface kind (`0.0` = PDF page, `1.0` = botanical endpaper)
     paper_tint: [f32; 4],
 }
 
@@ -1268,8 +1268,15 @@ impl BookRenderer {
         );
 
         let tint = mood.paper_tint;
-        let paper_tint = [tint[0], tint[1], tint[2], mood.gutter_shadow];
-        let endpaper_tint = [0.96, 0.94, 0.90, mood.gutter_shadow];
+        let paper_tint = [tint[0], tint[1], tint[2], 0.0];
+        // Neutral-balanced tint per mood so the botanical endpaper's sage-pine leaves,
+        // warm charcoal ground, and aged ochre flowers match assets/endpaper.jpg faithfully
+        // under tungsten lighting and ACES Filmic tone mapping.
+        let endpaper_tint = match frame.settings.mood {
+            book_core::ReadingMood::WarmStudy => [1.14, 1.26, 1.38, 1.0],
+            book_core::ReadingMood::EveningLamp => [1.18, 1.34, 1.50, 1.0],
+            book_core::ReadingMood::Daylight => [1.02, 1.04, 1.06, 1.0],
+        };
 
         // Prepare uniform buffers & bind groups for left, right, and optional turning sheet.
         let (left_tex_view, left_tint, left_arch, left_hl) = if frame.left_page.is_some() {
@@ -1554,7 +1561,7 @@ impl PageDrawSlot {
         let init = PageUniform {
             dims: [1.25, PAGE_HEIGHT, COVER_HEIGHT, COVER_HEIGHT],
             curl: [0.0, 0.0, 0.0, 0.03],
-            paper_tint: [1.0, 0.985, 0.955, 0.28],
+            paper_tint: [1.0, 0.985, 0.955, 0.0],
         };
         let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(label),

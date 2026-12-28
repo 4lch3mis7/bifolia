@@ -9,7 +9,6 @@ pub struct MoodLighting {
     pub lamp_angle_deg: f32,
     pub lamp_elevation_deg: f32,
     pub paper_tint: [f32; 3],
-    pub gutter_shadow: f32,
     pub exposure: f32,
 }
 
@@ -22,7 +21,6 @@ pub fn mood_lighting(mood: ReadingMood) -> MoodLighting {
             lamp_angle_deg: -36.0,
             lamp_elevation_deg: 54.0,
             paper_tint: [0.797, 0.658, 0.459], // #E6D3B3 subtle parchment warmth
-            gutter_shadow: 0.48,
             exposure: 1.06,
         },
         ReadingMood::EveningLamp => MoodLighting {
@@ -32,7 +30,6 @@ pub fn mood_lighting(mood: ReadingMood) -> MoodLighting {
             lamp_angle_deg: -28.0,
             lamp_elevation_deg: 46.0,
             paper_tint: [0.72, 0.59, 0.41],
-            gutter_shadow: 0.52,
             exposure: 0.94,
         },
         ReadingMood::Daylight => MoodLighting {
@@ -42,7 +39,6 @@ pub fn mood_lighting(mood: ReadingMood) -> MoodLighting {
             lamp_angle_deg: -42.0,
             lamp_elevation_deg: 62.0,
             paper_tint: [0.90, 0.88, 0.84],
-            gutter_shadow: 0.44,
             exposure: 1.08,
         },
     }
