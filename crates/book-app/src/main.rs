@@ -530,7 +530,7 @@ impl BookApp {
                 self.search_debounce_deadline = None;
                 self.hovered_drop_file = None;
                 self.hud.close_find();
-                self.hud.note_activity(Instant::now());
+                self.hud.note_pointer_activity(Instant::now());
                 reader.turn = None;
                 self.reader = Some(reader);
                 self.camera.reset();
@@ -958,7 +958,7 @@ impl BookApp {
     }
 
     fn handle_hud_actions(&mut self, actions: Vec<HudAction>) {
-        self.hud.note_activity(Instant::now());
+        self.hud.note_pointer_activity(Instant::now());
         for action in actions {
             match action {
                 HudAction::OpenPdf => self.pick_and_open_pdf(),
@@ -1072,7 +1072,7 @@ impl BookApp {
     fn handle_mouse_move(&mut self, x: f64, y: f64) {
         let prev = self.cursor_pos;
         self.cursor_pos = (x, y);
-        self.hud.note_activity(Instant::now());
+        self.hud.note_pointer_activity(Instant::now());
 
         let new_fore_hover = if !self.panning && !self.egui_ctx.egui_wants_pointer_input() {
             self.raycast_fore_edge_cursor(x, y)
@@ -1254,14 +1254,13 @@ impl ApplicationHandler for BookApp {
                     self.handle_mouse_move(position.x, position.y);
                 } else {
                     self.cursor_pos = (position.x, position.y);
-                    self.hud.note_activity(Instant::now());
+                    self.hud.note_pointer_activity(Instant::now());
                 }
             }
             WindowEvent::MouseWheel { delta, phase, .. } => {
                 if egui_consumed || self.egui_ctx.egui_wants_pointer_input() {
                     return;
                 }
-                self.hud.note_activity(Instant::now());
                 match delta {
                     MouseScrollDelta::LineDelta(_, y) if y.is_finite() => {
                         let step = y.clamp(-4.0, 4.0) * 0.12;
@@ -1320,10 +1319,10 @@ impl ApplicationHandler for BookApp {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                self.hud.note_activity(Instant::now());
                 if state == ElementState::Pressed
                     && (egui_consumed || self.egui_ctx.egui_wants_pointer_input())
                 {
+                    self.hud.note_pointer_activity(Instant::now());
                     return;
                 }
                 match (button, state) {
@@ -1368,12 +1367,7 @@ impl ApplicationHandler for BookApp {
 
                 // `Esc` dismisses active find/popover/drawer even when an input box has focus.
                 if event.logical_key == Key::Named(NamedKey::Escape) {
-                    if self.hud.editing_bookmark_id.is_some()
-                        || self.hud.goto_page_open
-                        || self.hud.find_open
-                        || self.hud.settings_open
-                        || self.hud.sidebar_open
-                    {
+                    if self.hud.has_any_overlay() {
                         if let Some(HudAction::SearchClose) = self.hud.close_top_overlay() {
                             self.clear_search();
                         } else if let Some(win) = self.window.as_ref() {
@@ -1396,7 +1390,6 @@ impl ApplicationHandler for BookApp {
                 if self.egui_ctx.egui_wants_keyboard_input() {
                     return;
                 }
-                self.hud.note_activity(Instant::now());
 
                 match event.logical_key {
                     Key::Named(NamedKey::F1) => {
@@ -1513,10 +1506,22 @@ impl ApplicationHandler for BookApp {
                 let scale = scale_factor.max(0.5);
                 let cursor_y_logical = self.cursor_pos.1 as f32 / scale;
                 let vh_logical = vh_px / scale;
-                let want_hud =
-                    self.hud
-                        .should_show(now, cursor_y_logical, vh_logical, self.reader.is_some());
-                self.hud.tick_opacity(dt, want_hud);
+                let hovering_hud = self.egui_ctx.egui_wants_pointer_input();
+                let want_hud = self.hud.should_show(
+                    now,
+                    cursor_y_logical,
+                    vh_logical,
+                    self.reader.is_some(),
+                    hovering_hud,
+                );
+                let hud_still_fading = self.hud.tick_opacity(dt, want_hud);
+                if hud_still_fading {
+                    self.egui_ctx
+                        .request_repaint_after(Duration::from_millis(16));
+                } else if let Some(deadline) = self.hud.next_hide_deadline(now, hovering_hud) {
+                    self.egui_ctx
+                        .request_repaint_after(deadline.saturating_duration_since(now));
+                }
 
                 let mut committed = false;
                 if let Some(reader) = self.reader.as_mut()
@@ -1740,20 +1745,22 @@ impl ApplicationHandler for BookApp {
             _ => (820.0, 1.0),
         };
         let scale = scale_factor.max(0.5);
+        let hovering_hud = self.egui_ctx.egui_wants_pointer_input();
         let want_hud = self.hud.should_show(
             now,
             self.cursor_pos.1 as f32 / scale,
             vh_px / scale,
             self.reader.is_some(),
+            hovering_hud,
         );
-        let hud_animating = (self.hud.opacity - if want_hud { 1.0 } else { 0.0 }).abs() > 0.01;
+        let hud_animating = (self.hud.opacity - if want_hud { 1.0 } else { 0.0 }).abs() > 0.005;
 
         let mut earliest_deadline = self.zoom_debounce_deadline;
         for d in [
             self.bookplate_debounce_deadline,
             self.search_debounce_deadline,
             self.gesture.next_deadline(),
-            self.hud.next_hide_deadline(),
+            self.hud.next_hide_deadline(now, hovering_hud),
         ]
         .into_iter()
         .flatten()
