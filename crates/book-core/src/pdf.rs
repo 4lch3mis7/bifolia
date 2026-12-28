@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use image::RgbaImage;
 use pdfium_render::prelude::{
     PdfBookmark, PdfDocument as PdfiumDocument, PdfPageRenderRotation, PdfRenderConfig, Pdfium,
+    PdfiumError,
 };
 use sha2::{Digest, Sha256};
 
@@ -95,6 +96,10 @@ pub fn load_pdfium() -> Result<Pdfium> {
                 log::info!("loaded PDFium from {label}");
                 return Ok(Pdfium::new(b));
             }
+            Err(PdfiumError::PdfiumLibraryBindingsAlreadyInitialized) => {
+                log::debug!("reusing already-initialized PDFium bindings");
+                return Ok(Pdfium::default());
+            }
             Err(err) => {
                 log::warn!("failed to load {label}: {err}");
             }
@@ -106,6 +111,10 @@ pub fn load_pdfium() -> Result<Pdfium> {
         Ok(b) => {
             log::info!("loaded PDFium from system library path");
             return Ok(Pdfium::new(b));
+        }
+        Err(PdfiumError::PdfiumLibraryBindingsAlreadyInitialized) => {
+            log::debug!("reusing already-initialized PDFium bindings");
+            return Ok(Pdfium::default());
         }
         Err(err) => err.to_string(),
     };

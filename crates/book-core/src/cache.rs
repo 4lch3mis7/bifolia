@@ -11,6 +11,7 @@ use lru::LruCache;
 use crate::document::{Document, PageSize, PageTextLayer, SearchMatch, SpreadLayout, TocEntry};
 use crate::error::{CoreError, Result};
 use crate::pdf::{PdfDocument, load_pdfium};
+use pdfium_render::prelude::Pdfium;
 
 /// A single RGBA mipmap level precomputed off the render thread.
 #[derive(Debug, Clone)]
@@ -120,6 +121,10 @@ pub enum Priority {
 }
 
 enum WorkerCommand {
+    Open {
+        path: PathBuf,
+        reply: Sender<Result<DocumentMetadata>>,
+    },
     Render {
         key: PageKey,
         priority: Priority,
@@ -198,30 +203,12 @@ impl PageCache {
                         return;
                     }
                 };
-                let first_page_size = if doc.page_count() > 0 {
-                    doc.page_size(0).unwrap_or(PageSize {
-                        width: 612.0,
-                        height: 792.0,
-                    })
-                } else {
-                    PageSize {
-                        width: 612.0,
-                        height: 792.0,
-                    }
-                };
-                let meta = DocumentMetadata {
-                    path: worker_path,
-                    sha256: doc.sha256_hex().to_string(),
-                    title: doc.title().map(str::to_string),
-                    page_count: doc.page_count(),
-                    first_page_size,
-                    toc: doc.toc(),
-                };
+                let meta = build_document_metadata(&doc, worker_path);
                 if init_tx.send(Ok(meta)).is_err() {
                     return;
                 }
 
-                worker_loop(&doc, &cmd_rx, &res_tx);
+                worker_loop(&pdfium, doc, &cmd_rx, &res_tx);
             })?;
 
         let metadata = init_rx
@@ -243,6 +230,36 @@ impl PageCache {
             res_rx,
             worker: Some(worker),
         })
+    }
+
+    /// Switch to a different PDF on the existing single PDFium worker thread.
+    ///
+    /// Keeps the current document open and intact if opening `path` fails, and avoids
+    /// re-initializing PDFium's process-global library bindings.
+    pub fn switch_pdf(&mut self, path: PathBuf) -> Result<DocumentMetadata> {
+        let (reply_tx, reply_rx) = unbounded::<Result<DocumentMetadata>>();
+        self.cmd_tx
+            .send(WorkerCommand::Open {
+                path,
+                reply: reply_tx,
+            })
+            .map_err(|_| CoreError::CacheChannelClosed)?;
+        let metadata = reply_rx
+            .recv()
+            .map_err(|_| CoreError::CacheChannelClosed)??;
+
+        // Drain any stale events queued from the previous document.
+        while self.res_rx.try_recv().is_ok() {}
+        self.metadata = metadata.clone();
+        self.layout = SpreadLayout::new(metadata.page_count);
+        self.lru.clear();
+        self.in_flight.clear();
+        self.ready_queue.clear();
+        self.latest_search = None;
+        self.search_in_flight = false;
+        self.generation = self.generation.wrapping_add(1);
+        self.search_generation = self.search_generation.wrapping_add(1);
+        Ok(metadata)
     }
 
     pub fn metadata(&self) -> &DocumentMetadata {
@@ -446,7 +463,34 @@ impl Drop for PageCache {
     }
 }
 
-fn worker_loop(doc: &dyn Document, cmd_rx: &Receiver<WorkerCommand>, res_tx: &Sender<WorkerEvent>) {
+fn build_document_metadata(doc: &PdfDocument<'_>, path: PathBuf) -> DocumentMetadata {
+    let first_page_size = if doc.page_count() > 0 {
+        doc.page_size(0).unwrap_or(PageSize {
+            width: 612.0,
+            height: 792.0,
+        })
+    } else {
+        PageSize {
+            width: 612.0,
+            height: 792.0,
+        }
+    };
+    DocumentMetadata {
+        path,
+        sha256: doc.sha256_hex().to_string(),
+        title: doc.title().map(str::to_string),
+        page_count: doc.page_count(),
+        first_page_size,
+        toc: doc.toc(),
+    }
+}
+
+fn worker_loop<'a>(
+    pdfium: &'a Pdfium,
+    mut doc: PdfDocument<'a>,
+    cmd_rx: &Receiver<WorkerCommand>,
+    res_tx: &Sender<WorkerEvent>,
+) {
     let mut latest_gen: u64 = 0;
     let mut latest_search_id: u64 = 0;
     let mut pending_renders: Vec<(PageKey, Priority, u64)> = Vec::new();
@@ -460,6 +504,9 @@ fn worker_loop(doc: &dyn Document, cmd_rx: &Receiver<WorkerCommand>, res_tx: &Se
                 Ok(cmd) => {
                     if !enqueue_worker_cmd(
                         cmd,
+                        pdfium,
+                        &mut doc,
+                        &mut text_cache,
                         &mut latest_gen,
                         &mut latest_search_id,
                         &mut pending_renders,
@@ -475,6 +522,9 @@ fn worker_loop(doc: &dyn Document, cmd_rx: &Receiver<WorkerCommand>, res_tx: &Se
         while let Ok(cmd) = cmd_rx.try_recv() {
             if !enqueue_worker_cmd(
                 cmd,
+                pdfium,
+                &mut doc,
+                &mut text_cache,
                 &mut latest_gen,
                 &mut latest_search_id,
                 &mut pending_renders,
@@ -523,6 +573,9 @@ fn worker_loop(doc: &dyn Document, cmd_rx: &Receiver<WorkerCommand>, res_tx: &Se
                 while let Ok(cmd) = cmd_rx.try_recv() {
                     if !enqueue_worker_cmd(
                         cmd,
+                        pdfium,
+                        &mut doc,
+                        &mut text_cache,
                         &mut latest_gen,
                         &mut latest_search_id,
                         &mut pending_renders,
@@ -565,14 +618,36 @@ fn worker_loop(doc: &dyn Document, cmd_rx: &Receiver<WorkerCommand>, res_tx: &Se
     }
 }
 
-fn enqueue_worker_cmd(
+#[allow(clippy::too_many_arguments)]
+fn enqueue_worker_cmd<'a>(
     cmd: WorkerCommand,
+    pdfium: &'a Pdfium,
+    doc: &mut PdfDocument<'a>,
+    text_cache: &mut HashMap<usize, PageTextLayer>,
     latest_gen: &mut u64,
     latest_search_id: &mut u64,
     pending_renders: &mut Vec<(PageKey, Priority, u64)>,
     pending_search: &mut Option<(u64, String)>,
 ) -> bool {
     match cmd {
+        WorkerCommand::Open { path, reply } => {
+            match PdfDocument::open(pdfium, &path) {
+                Ok(new_doc) => {
+                    let meta = build_document_metadata(&new_doc, path);
+                    *doc = new_doc;
+                    text_cache.clear();
+                    pending_renders.clear();
+                    *pending_search = None;
+                    *latest_gen = latest_gen.wrapping_add(1);
+                    *latest_search_id = latest_search_id.wrapping_add(1);
+                    let _ = reply.send(Ok(meta));
+                }
+                Err(err) => {
+                    let _ = reply.send(Err(err));
+                }
+            }
+            true
+        }
         WorkerCommand::Render {
             key,
             priority,

@@ -473,7 +473,21 @@ impl BookApp {
     }
 
     fn open_pdf(&mut self, path: PathBuf, start_page: Option<usize>) {
-        match PageCache::open_pdf(path.clone(), 28) {
+        // Reuse the existing single PDFium worker thread when switching books so we never
+        // re-initialize PDFium's global library bindings and keep the current book open on error.
+        let open_result = if let Some(mut existing) = self.reader.take() {
+            match existing.cache.switch_pdf(path.clone()) {
+                Ok(_) => Ok(existing.cache),
+                Err(err) => {
+                    self.reader = Some(existing);
+                    Err(err)
+                }
+            }
+        } else {
+            PageCache::open_pdf(path.clone(), 28)
+        };
+
+        match open_result {
             Ok(cache) => {
                 let sha = cache.metadata().sha256.clone();
                 let (mut progress, bookmarks) = if let Some(store) = self.store.as_ref() {
@@ -520,6 +534,7 @@ impl BookApp {
                 }
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.clear_pages();
+                    renderer.clear_search_highlights();
                     let plate = textures::BookplateData {
                         heading: &self.app_config.bookplate_heading,
                         subheading: &self.app_config.bookplate_subheading,
@@ -532,6 +547,7 @@ impl BookApp {
                 self.search_debounce_deadline = None;
                 self.hovered_drop_file = None;
                 self.hud.close_find();
+                self.hud.close_overlay(hud::ActiveOverlay::Recent);
                 self.hud.note_pointer_activity(Instant::now());
                 reader.turn = None;
                 self.reader = Some(reader);
@@ -545,6 +561,12 @@ impl BookApp {
             }
             Err(err) => {
                 log::error!("failed to open PDF '{}': {err}", path.display());
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("PDF");
+                self.hud
+                    .set_status(format!("Could not open {name}"), Instant::now());
+                if let Some(win) = self.window.as_ref() {
+                    win.request_redraw();
+                }
             }
         }
     }
