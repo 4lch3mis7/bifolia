@@ -4,7 +4,7 @@ pkgver=0.1.0
 pkgrel=1
 pkgdesc="Local-only, privacy-first 3D PDF book reader written in Rust"
 arch=('x86_64')
-url="https://github.com/OWNER/bifolia"
+url="https://github.com/4lch3mis7/bifolia"
 license=('MIT' 'OFL-1.1' 'BSD-3-Clause')
 depends=(
   'gcc-libs'
