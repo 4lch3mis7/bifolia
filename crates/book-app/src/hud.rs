@@ -142,6 +142,21 @@ impl HudState {
         self.note_pointer_activity(Instant::now());
     }
 
+    /// Open the inline "Go to page" numeric input, closing any other open overlay.
+    /// Returns `Some(HudAction::SearchClose)` if Find was dismissed.
+    pub fn open_goto_page(&mut self, current_page: Option<usize>) -> Option<HudAction> {
+        let closed_find = self.close_overlay(ActiveOverlay::Find);
+        self.active_overlay = None;
+        self.editing_bookmark_id = None;
+        self.goto_page_open = true;
+        self.focus_goto = true;
+        self.goto_input = current_page
+            .map(|p| (p + 1).to_string())
+            .unwrap_or_default();
+        self.note_pointer_activity(Instant::now());
+        closed_find
+    }
+
     pub fn close_overlay(&mut self, overlay: ActiveOverlay) -> Option<HudAction> {
         if self.active_overlay == Some(overlay) {
             self.active_overlay = None;
@@ -708,13 +723,21 @@ pub fn build_hud(
                                 .font(FontId::proportional(14.0))
                                 .color(Color32::from_rgb(232, 220, 200)),
                         );
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut hud.goto_input)
-                                .desired_width(60.0)
-                                .hint_text(format!("1-{page_count}")),
-                        );
+                        let output = egui::TextEdit::singleline(&mut hud.goto_input)
+                            .desired_width(60.0)
+                            .hint_text(format!("1-{page_count}"))
+                            .show(ui);
+                        let resp = output.response;
                         if hud.focus_goto {
                             resp.request_focus();
+                            let mut state = output.state;
+                            state
+                                .cursor
+                                .set_char_range(Some(egui::text::CCursorRange::two(
+                                    egui::text::CCursor::new(0),
+                                    egui::text::CCursor::new(hud.goto_input.chars().count()),
+                                )));
+                            state.store(&ctx, resp.id);
                             hud.focus_goto = false;
                         }
                         let submit = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -746,17 +769,12 @@ pub fn build_hud(
                                 )
                                 .frame(false),
                             )
-                            .on_hover_text("Click to jump to page");
-                        if resp.clicked() && page_count > 0 {
-                            if let Some(action) = hud.close_overlay(ActiveOverlay::Find) {
-                                actions.push(action);
-                            }
-                            hud.active_overlay = None;
-                            hud.goto_page_open = true;
-                            hud.focus_goto = true;
-                            hud.goto_input = current_page
-                                .map(|p| (p + 1).to_string())
-                                .unwrap_or_default();
+                            .on_hover_text("Click to jump to page (Ctrl+G)");
+                        if resp.clicked()
+                            && page_count > 0
+                            && let Some(action) = hud.open_goto_page(current_page)
+                        {
+                            actions.push(action);
                         }
                     }
                 });
@@ -1471,6 +1489,7 @@ fn draw_settings_panel(
     ui.small("Left / Right / Space / Shift+Space : Turn spread");
     ui.small("Up / Down : Camera tilt");
     ui.small("Ctrl+F : Find in book");
+    ui.small("Ctrl+G : Go to page");
     ui.small("B : Toggle bookmark");
     ui.small("L : Cycle reading mood");
     ui.small("Wheel / Pinch / + / - / 0 : Zoom");

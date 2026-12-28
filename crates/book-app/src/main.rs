@@ -1562,7 +1562,7 @@ impl ApplicationHandler for BookApp {
                 let ctrl =
                     self.modifiers.state().control_key() || self.modifiers.state().super_key();
 
-                // Global `Ctrl+Q` quits cleanly; `Ctrl+F` opens & focuses the floating search bar.
+                // Global shortcuts: `Ctrl+Q` quits, `Ctrl+F` opens Find, `Ctrl+G` opens Go to page.
                 if ctrl && let Key::Character(ref ch) = event.logical_key {
                     if ch.eq_ignore_ascii_case("q") {
                         event_loop.exit();
@@ -1572,6 +1572,20 @@ impl ApplicationHandler for BookApp {
                         self.hud.open_find();
                         if let Some(win) = self.window.as_ref() {
                             win.request_redraw();
+                        }
+                        return;
+                    }
+                    if ch.eq_ignore_ascii_case("g") {
+                        if let Some(reader) = self.reader.as_ref()
+                            && reader.cache.metadata().page_count > 0
+                        {
+                            let cur = reader.primary_page();
+                            if let Some(HudAction::SearchClose) = self.hud.open_goto_page(cur) {
+                                self.clear_search();
+                            }
+                            if let Some(win) = self.window.as_ref() {
+                                win.request_redraw();
+                            }
                         }
                         return;
                     }

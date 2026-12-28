@@ -78,6 +78,7 @@ xdg-mime default bifolia.desktop application/pdf
 | `Pinch` / `Mouse wheel` / `+` / `-` / `0` | Optical FOV zoom toward cursor & reset |
 | Drag / Right or Middle drag (when zoomed) | Pan across zoomed spread |
 | `Ctrl+F` (`Enter` / `Shift+Enter`) | Find text in book & step through matches |
+| `Ctrl+G` | Go to page number |
 | `B` | Toggle bookmark for current spread |
 | `L` | Cycle `ReadingMood` (`WarmStudy` / `EveningLamp` / `Daylight`) |
 | `O` | Open PDF |
