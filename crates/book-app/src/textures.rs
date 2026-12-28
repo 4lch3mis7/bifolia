@@ -7,6 +7,22 @@ use cosmic_text::{
 use image::RgbaImage;
 
 const EX_LIBRIS_EMBLEM_PNG: &[u8] = include_bytes!("../../../assets/ex-libris-emblem.png");
+const ENDPAPER_JPG: &[u8] = include_bytes!("../../../assets/endpaper.jpg");
+
+fn embedded_endpaper() -> Option<&'static RgbaImage> {
+    static ENDPAPER: OnceLock<Option<RgbaImage>> = OnceLock::new();
+    ENDPAPER
+        .get_or_init(|| {
+            match image::load_from_memory_with_format(ENDPAPER_JPG, image::ImageFormat::Jpeg) {
+                Ok(img) => Some(img.to_rgba8()),
+                Err(err) => {
+                    log::warn!("failed to decode embedded botanical endpaper: {err}");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
 
 /// Bundled Noto Serif Devanagari Regular font (SIL OFL 1.1) shared by `cosmic-text`
 /// and `egui` so Devanagari mottos, titles, and bookmarks always render out of the box.
@@ -261,99 +277,56 @@ impl Default for BookplateData<'_> {
     }
 }
 
-/// Generate a calm, organic **antique stone / shell marbled endpaper** texture (`width × height`) in sRGB.
-///
-/// Uses smooth low-frequency domain-warped fBm swirls and gentle feathered veins in cohesive,
-/// low-contrast heirloom shades that recede gracefully behind the cream bookplate.
+/// Build the fine-press William Morris botanical endpaper texture (`width × height`) in sRGB
+/// from the embedded `assets/endpaper.jpg`, with subtle turn-in vignetting, spine-gutter AO,
+/// matte rag-paper fiber grain, and an optional physically mounted bookplate card.
 pub fn generate_endpaper_texture(
     width: u32,
     height: u32,
     bookplate: Option<&BookplateData<'_>>,
 ) -> RgbaImage {
-    let w = width.max(64) as usize;
-    let h = height.max(64) as usize;
-    let mut img = RgbaImage::new(w as u32, h as u32);
-
-    // Low-contrast heirloom palette harmonized with dark walnut & cream rag paper.
-    let slate_pine = [
-        srgb_u8_to_f32(0x2A),
-        srgb_u8_to_f32(0x36),
-        srgb_u8_to_f32(0x36),
-    ]; // #2A3636
-    let warm_umber = [
-        srgb_u8_to_f32(0x47),
-        srgb_u8_to_f32(0x37),
-        srgb_u8_to_f32(0x2B),
-    ]; // #47372B
-    let aged_ochre = [
-        srgb_u8_to_f32(0x8A),
-        srgb_u8_to_f32(0x6D),
-        srgb_u8_to_f32(0x48),
-    ]; // #8A6D48
-    let dusty_parchment = [
-        srgb_u8_to_f32(0xBF),
-        srgb_u8_to_f32(0xA9),
-        srgb_u8_to_f32(0x8A),
-    ]; // #BFA98A
+    let w = width.max(64);
+    let h = height.max(64);
+    let mut img = match embedded_endpaper() {
+        Some(src) => resize_cover(src, w, h),
+        None => RgbaImage::from_pixel(w, h, image::Rgba([0x32, 0x29, 0x21, 255])),
+    };
 
     let inv_w = 1.0 / w as f32;
     let inv_h = 1.0 / h as f32;
+    let spine_on_right = bookplate.is_some();
 
     for y in 0..h {
         let v = y as f32 * inv_h;
         for x in 0..w {
             let u = x as f32 * inv_w;
 
-            // Two-stage smooth domain-warped fBm for calm, fluid antique stone/shell swirls.
-            let qx = periodic_fbm(u, v, 2, 2, 41);
-            let qy = periodic_fbm(u + 0.37, v + 0.19, 2, 2, 73);
-            let rx = periodic_fbm(u + qx * 0.48, v + qy * 0.48, 3, 3, 109);
-            let ry = periodic_fbm(u + qy * 0.44 + 0.13, v + qx * 0.44 + 0.29, 3, 3, 151);
-
-            let swirl = periodic_fbm(u + rx * 0.42, v + ry * 0.42, 2, 3, 199);
-            let secondary = periodic_fbm(u + ry * 0.30 + 0.51, v + rx * 0.30 + 0.23, 3, 2, 257);
-
-            // Smooth, low-contrast blend across the 4 heirloom shades (no harsh stripes).
-            let tone = (swirl * 0.72 + secondary * 0.28).clamp(0.0, 1.0);
-            let mut col = lerp_rgb(slate_pine, warm_umber, smoothstep(0.18, 0.46, tone));
-            col = lerp_rgb(col, aged_ochre, smoothstep(0.42, 0.68, tone));
-            col = lerp_rgb(col, dusty_parchment, smoothstep(0.64, 0.90, tone));
-
-            // Gentle feathered stone veins (soft wide falloff, no sharp spikes or pure black).
-            let ridge_a = ((rx * 2.0 - 1.0).abs() - 0.015).max(0.0);
-            let vein_dark = (1.0 - smoothstep(0.0, 0.15, ridge_a)) * 0.22;
-            col = lerp_rgb(col, warm_umber, vein_dark);
-
-            let ridge_b = ((secondary * 2.0 - 1.0).abs() - 0.02).max(0.0);
-            let vein_light = (1.0 - smoothstep(0.0, 0.13, ridge_b)) * 0.16;
-            col = lerp_rgb(col, dusty_parchment, vein_light);
-
-            // Subtle fine rag-paper fiber grain layered across the marbled wash.
+            // Fine matte laid rag-paper fiber grain overlaid gently on the botanical print.
             let fiber_h = periodic_noise(u, v, 96, 180, 311) - 0.5;
             let fiber_v = periodic_noise(u, v, 160, 88, 419) - 0.5;
-            let fiber_fine = periodic_noise(u, v, 210, 210, 521) - 0.5;
-            let grain = (fiber_h * 0.40 + fiber_v * 0.35 + fiber_fine * 0.25) * 0.042;
+            let fiber_fine = periodic_noise(u, v, 220, 220, 521) - 0.5;
+            let grain = (fiber_h * 0.40 + fiber_v * 0.35 + fiber_fine * 0.25) * 0.036;
 
-            // Soft ambient vignette around outer cover edges and deeper toward the spine gutter
-            // so the marbling recedes gracefully behind the cream bookplate card.
-            let edge_x = smoothstep(0.0, 0.16, u) * smoothstep(0.0, 0.16, 1.0 - u);
-            let edge_y = smoothstep(0.0, 0.14, v) * smoothstep(0.0, 0.14, 1.0 - v);
+            // Subtle vignette toward the outer hardcover turn-in edges.
+            let edge_u = smoothstep(0.0, 0.14, u) * smoothstep(0.0, 0.14, 1.0 - u);
+            let edge_v = smoothstep(0.0, 0.12, v) * smoothstep(0.0, 0.12, 1.0 - v);
             let radial_dx = (u - 0.5) * 2.0;
             let radial_dy = (v - 0.48) * 2.0;
             let radial = (radial_dx * radial_dx + radial_dy * radial_dy).sqrt();
-            let corner_vig = 1.0 - smoothstep(0.45, 1.38, radial) * 0.22;
-            let edge_ao = (0.70 + 0.30 * edge_x * edge_y) * corner_vig;
+            let corner_vig = 1.0 - smoothstep(0.55, 1.42, radial) * 0.20;
+            let turn_in_ao = (0.76 + 0.24 * edge_u * edge_v) * corner_vig;
 
-            img.put_pixel(
-                x as u32,
-                y as u32,
-                image::Rgba([
-                    (((col[0] + grain) * edge_ao).clamp(0.0, 1.0) * 255.0).round() as u8,
-                    (((col[1] + grain) * edge_ao).clamp(0.0, 1.0) * 255.0).round() as u8,
-                    (((col[2] + grain) * edge_ao).clamp(0.0, 1.0) * 255.0).round() as u8,
-                    255,
-                ]),
-            );
+            // Smooth inner spine-gutter ambient occlusion darkening where the endpaper meets the fold.
+            let dist_from_spine = if spine_on_right { 1.0 - u } else { u };
+            let spine_ao = 0.56 + 0.44 * smoothstep(0.0, 0.26, dist_from_spine);
+            let shade = turn_in_ao * spine_ao;
+
+            let px = img.get_pixel_mut(x, y);
+            for c in 0..3 {
+                let val = (px[c] as f32 / 255.0 + grain) * shade;
+                px[c] = (val.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+            px[3] = 255;
         }
     }
 
@@ -364,13 +337,23 @@ pub fn generate_endpaper_texture(
     img
 }
 
-#[inline]
-fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
-    [
-        a[0] + (b[0] - a[0]) * t,
-        a[1] + (b[1] - a[1]) * t,
-        a[2] + (b[2] - a[2]) * t,
-    ]
+/// Center-crop and resize `src` to `(dst_w, dst_h)` without distortion.
+fn resize_cover(src: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImage {
+    let (sw, sh) = src.dimensions();
+    if sw == 0 || sh == 0 {
+        return RgbaImage::new(dst_w, dst_h);
+    }
+    let src_aspect = sw as f32 / sh as f32;
+    let dst_aspect = dst_w as f32 / dst_h as f32;
+    let (crop_x, crop_y, crop_w, crop_h) = if src_aspect > dst_aspect {
+        let cw = (sh as f32 * dst_aspect).round().max(1.0) as u32;
+        ((sw.saturating_sub(cw)) / 2, 0, cw.min(sw), sh)
+    } else {
+        let ch = (sw as f32 / dst_aspect).round().max(1.0) as u32;
+        (0, (sh.saturating_sub(ch)) / 2, sw, ch.min(sh))
+    };
+    let cropped = image::imageops::crop_imm(src, crop_x, crop_y, crop_w, crop_h).to_image();
+    image::imageops::resize(&cropped, dst_w, dst_h, image::imageops::Lanczos3)
 }
 
 #[inline]
@@ -390,17 +373,17 @@ fn draw_ex_libris_bookplate(img: &mut RgbaImage, plate: &BookplateData<'_>) {
     let y0 = (cy - card_h * 0.5).round() as i32;
     let y1 = (cy + card_h * 0.5).round() as i32;
 
-    // Hairline 1–2px soft contact shadow so the bookplate looks glued flat to the endpaper.
-    let shadow_pad = 3i32;
-    for y in (y0 - 1).max(0)..(y1 + shadow_pad + 1).min(h as i32) {
-        for x in (x0 - 1).max(0)..(x1 + shadow_pad + 1).min(w as i32) {
-            let sx = x as f32 - 1.0;
-            let sy = y as f32 - 1.5;
+    // Delicate 1–2px soft contact shadow so the card looks physically glued to the endpaper.
+    let shadow_pad = 5i32;
+    for y in (y0 - 2).max(0)..(y1 + shadow_pad + 2).min(h as i32) {
+        for x in (x0 - 2).max(0)..(x1 + shadow_pad + 2).min(w as i32) {
+            let sx = x as f32 - 1.5;
+            let sy = y as f32 - 2.0;
             let dx = (x0 as f32 - sx).max(0.0).max(sx - x1 as f32);
             let dy = (y0 as f32 - sy).max(0.0).max(sy - y1 as f32);
             let dist = (dx * dx + dy * dy).sqrt();
             if dist < shadow_pad as f32 {
-                let a = (1.0 - dist / shadow_pad as f32).powi(2) * 0.24;
+                let a = (1.0 - dist / shadow_pad as f32).powi(2) * 0.42;
                 let px = img.get_pixel_mut(x as u32, y as u32);
                 for c in 0..3 {
                     px[c] = (px[c] as f32 * (1.0 - a)).round() as u8;
@@ -409,17 +392,41 @@ fn draw_ex_libris_bookplate(img: &mut RgbaImage, plate: &BookplateData<'_>) {
         }
     }
 
-    // Cream rag-paper card body (#EDE0C4).
+    // Aged cream cotton-rag card body (#EDE0C4) with fine laid grain, subtle edge patina,
+    // and faint 1–2px paper-thickness bevel catching upper-left lamp light.
     let card_base = [237.0_f32, 224.0, 196.0];
-    for y in y0.max(0)..y1.min(h as i32) {
-        for x in x0.max(0)..x1.min(w as i32) {
+    let cy0 = y0.max(0);
+    let cy1 = y1.min(h as i32);
+    let cx0 = x0.max(0);
+    let cx1 = x1.min(w as i32);
+    for y in cy0..cy1 {
+        let v = y as f32 / h as f32;
+        for x in cx0..cx1 {
             let u = x as f32 / w as f32;
-            let v = y as f32 / h as f32;
-            let paper = (periodic_noise(u, v, 80, 100, 509) - 0.5) * 6.0;
+            let laid = (periodic_noise(u, v, 70, 180, 509) - 0.5) * 5.0
+                + (periodic_noise(u, v, 140, 90, 617) - 0.5) * 3.5;
+
+            let dist_l = (x - cx0) as f32;
+            let dist_t = (y - cy0) as f32;
+            let dist_r = (cx1 - 1 - x) as f32;
+            let dist_b = (cy1 - 1 - y) as f32;
+            let edge_min = dist_l.min(dist_r).min(dist_t).min(dist_b);
+            let patina = (1.0 - smoothstep(0.0, 18.0, edge_min)) * 8.0;
+
+            let mut bevel = 0.0_f32;
+            if dist_t < 1.5 || dist_l < 1.5 {
+                bevel += 10.0;
+            }
+            if dist_b < 1.5 || dist_r < 1.5 {
+                bevel -= 24.0;
+            } else if dist_b < 2.5 || dist_r < 2.5 {
+                bevel -= 8.0;
+            }
+
             let px = img.get_pixel_mut(x as u32, y as u32);
-            px[0] = (card_base[0] + paper).clamp(0.0, 255.0) as u8;
-            px[1] = (card_base[1] + paper).clamp(0.0, 255.0) as u8;
-            px[2] = (card_base[2] + paper).clamp(0.0, 255.0) as u8;
+            px[0] = (card_base[0] + laid - patina + bevel).clamp(0.0, 255.0) as u8;
+            px[1] = (card_base[1] + laid - patina * 1.15 + bevel).clamp(0.0, 255.0) as u8;
+            px[2] = (card_base[2] + laid - patina * 1.35 + bevel).clamp(0.0, 255.0) as u8;
             px[3] = 255;
         }
     }
@@ -1093,6 +1100,25 @@ mod tests {
         assert!(
             dark_pixels > 50,
             "expected shaped bookplate ink pixels, got {dark_pixels}"
+        );
+    }
+
+    #[test]
+    fn endpaper_decodes_embedded_botanical_jpeg() {
+        let src = embedded_endpaper().expect("assets/endpaper.jpg should decode");
+        assert!(src.width() >= 512 && src.height() >= 512);
+        let img = generate_endpaper_texture(512, 680, None);
+        assert_eq!(img.dimensions(), (512, 680));
+        // Confirm real botanical luminance variance (not a solid fallback fill).
+        let (mut min_l, mut max_l) = (255u8, 0u8);
+        for px in img.pixels() {
+            let l = ((px[0] as u16 + px[1] as u16 + px[2] as u16) / 3) as u8;
+            min_l = min_l.min(l);
+            max_l = max_l.max(l);
+        }
+        assert!(
+            max_l - min_l > 40,
+            "expected botanical endpaper contrast, got {min_l}..={max_l}"
         );
     }
 

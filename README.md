@@ -4,14 +4,14 @@ A local-only, privacy-first 3D PDF book reader written in Rust (`wgpu` + `egui` 
 
 ## Features
 
-- **Realistic 3D book anatomy:** Curved resting pages, shader-driven dual-sided page curl with soft PCF shadows, beveled leather hardcover overhang, silk bookmark ribbon, woven headband/tailband, and Archive.org-style fanned fore-edges with proportional click-to-jump.
+- **Realistic 3D book anatomy:** Curved resting pages, shader-driven dual-sided page curl with soft PCF shadows, beveled leather hardcover overhang, flush woven headband/tailband, and Archive.org-style fanned fore-edges with proportional click-to-jump.
 - **Offline-first, zero telemetry:** Zero networking crates, no cloud sync, no analytics. Everything stays on your machine.
 - **Warm & cool reading moods:** Cook-Torrance PBR shading on a seamless CPU-generated dark walnut desk, ACES Filmic tone mapping, 4× MSAA, and three coordinated `ReadingMood` presets (`Warm Study`, `Evening Lamp`, `Daylight`).
 - **Auto-hiding distraction-free HUD:** Smoothly fades out after 2.2 seconds of pointer inactivity so only the 3D book and desk remain visible; reveals cleanly on mouse movement or pressing `F1`.
 - **Instant full-PDF search (`Ctrl+F`):** Background multi-page text search with live match counter (`3 / 14`), `Enter` / `Shift+Enter` stepping, and warm translucent match highlights rendered directly on the curved 3D pages.
 - **Direct ToC & Bookmarks popovers:** Dedicated `ToC` (highlighting the active chapter) and `Bookmarks` (double-click to edit short labels) panels alongside a persistent Recent Books launcher and one-click vector bookmark ribbon toggle (`B`).
 - **Wayland touchpad gestures:** Axis-locked two-finger horizontal page scrubbing with inertia guard, native pinch-to-zoom, and optical FOV zoom (zero parallax clipping of outer page edges).
-- **Customizable Unicode / देवनागरी bookplate:** Antique stone/shell marbled endpapers with an embedded letterpress emblem and OpenType-shaped bookplate (`cosmic-text` + bundled `Noto Serif Devanagari`).
+- **Customizable Unicode / देवनागरी bookplate:** Fine-press William Morris botanical endpapers with an embedded letterpress emblem and OpenType-shaped bookplate (`cosmic-text` + bundled `Noto Serif Devanagari`).
 - **Local SQLite persistence:** Reading progress, bookmarks, and recent books history are keyed by each PDF's SHA-256 fingerprint under standard OS user data directories.
 
 ## Install

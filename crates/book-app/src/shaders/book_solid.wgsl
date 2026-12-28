@@ -1,6 +1,6 @@
 // Cook-Torrance PBR solid scene shader with CPU-generated seamless 1024x1024
-// horizontal dark walnut textures, woven cover, striated page edges, silk ribbon,
-// and 3x3 PCF soft shadows.
+// horizontal dark walnut textures, pebble leather cover, striated page edges,
+// flush woven headband/tailband, and 3x3 PCF soft shadows.
 
 struct SceneUniform {
     view_proj: mat4x4<f32>,
@@ -32,7 +32,7 @@ struct VertexInput {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
-    @location(3) material_id: f32, // 0 = desk, 1 = cover, 2 = page stack edges, 3 = bookmark ribbon
+    @location(3) material_id: f32, // 0 = desk, 1 = cover, 2 = page stack edges, 3 = headband/tailband
 };
 
 struct VertexOutput {
@@ -190,13 +190,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let contact_tight = smoothstep(-0.02, 0.14, book_d);
         let contact_wide = smoothstep(-0.05, 0.42, book_d);
         let contact_ao = mix(0.18, 1.0, contact_tight) * mix(0.58, 1.0, contact_wide);
-        // Subtle analytical contact shadow under the draped silk ribbon tail resting on the desk.
-        let tail_s = clamp((in.world_pos.z - 0.81) / 0.14, 0.0, 1.0);
-        let tail_x = 0.004 + 0.052 * pow(tail_s, 1.5);
-        let tail_d = abs(in.world_pos.x - tail_x);
-        let tail_z_mask = smoothstep(0.79, 0.84, in.world_pos.z) * (1.0 - smoothstep(0.92, 0.98, in.world_pos.z));
-        let ribbon_ao = 1.0 - (1.0 - smoothstep(0.006, 0.032, tail_d)) * tail_z_mask * 0.42;
-        albedo *= contact_ao * ribbon_ao;
+        albedo *= contact_ao;
 
         // Slightly widened warm desk-lamp pool so horizontal walnut grain & contact shadow
         // remain subtly visible instead of falling off to pure black at the top edge.
@@ -254,32 +248,14 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         albedo = max(edge_col - vec3<f32>(fiber), vec3<f32>(0.02)) * seam_ao * lip_ao * bottom_ao;
         roughness = 0.88;
         f0 = vec3<f32>(0.025);
-    } else if in.material_id < 3.5 {
-        // Antique burgundy / oxblood silk ribbon (#5C1720 base, #78232E satin highlight)
-        // with lengthwise woven-silk micro-striations and spine gutter AO.
-        let oxblood_base = vec3<f32>(0.107, 0.0085, 0.0145);   // #5C1720 linear
-        let oxblood_satin = vec3<f32>(0.188, 0.0168, 0.0273);  // #78232E linear
-        let rib = sin(in.uv.x * 135.0) * 0.5 + 0.5;
-        let weft = sin(in.uv.y * 420.0) * 0.5 + 0.5;
-        let weave = (rib * 0.72 + weft * 0.28) - 0.5;
-        let crown_sheen = pow(max(1.0 - abs(in.uv.x - 0.5) * 2.0, 0.0), 1.6);
-        let view_sheen = pow(max(dot(n, v), 0.0), 2.5);
-        let satin_mix = clamp(crown_sheen * 0.45 + view_sheen * 0.25, 0.0, 0.85);
-        // Darken smoothly inside the deep center gutter and right beneath the top headband.
-        let gutter_ao = mix(0.28, 1.0, smoothstep(0.0, 0.65, in.uv.y));
-        let top_tuck_ao = mix(0.45, 1.0, smoothstep(0.0, 0.08, in.uv.y));
-        let silk_col = mix(oxblood_base, oxblood_satin, satin_mix) + vec3<f32>(weave * 0.014);
-        albedo = max(silk_col, vec3<f32>(0.01)) * gutter_ao * top_tuck_ao;
-        roughness = mix(0.44, 0.34, satin_mix) + weave * 0.03;
-        f0 = vec3<f32>(0.048);
     } else {
-        // Muted antique burgundy & unbleached linen woven headband / tailband.
+        // Muted antique burgundy & unbleached linen woven headband / tailband flush in the spine hollow.
         let stripe_wave = sin((in.uv.x + in.uv.y * 0.32) * 56.5);
         let stripe = smoothstep(-0.25, 0.25, stripe_wave);
         let linen = vec3<f32>(0.52, 0.41, 0.28);       // warm unbleached linen (linear)
         let burgundy = vec3<f32>(0.084, 0.011, 0.015); // muted antique burgundy (linear)
         let thread = sin(in.uv.x * 180.0) * 0.045 + 0.955;
-        let seam_ao = mix(0.58, 1.0, smoothstep(0.0, 0.25, in.uv.y) * smoothstep(0.0, 0.25, 1.0 - in.uv.y));
+        let seam_ao = mix(0.52, 1.0, smoothstep(0.0, 0.25, in.uv.y) * smoothstep(0.0, 0.25, 1.0 - in.uv.y));
         albedo = mix(linen, burgundy, stripe) * thread * seam_ao;
         roughness = 0.84;
         f0 = vec3<f32>(0.028);

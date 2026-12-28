@@ -1467,7 +1467,7 @@ impl BookRenderer {
                 multiview_mask: None,
             });
 
-            // Solid desk, hardcover boards + spine, stacked page blocks, and bookmark ribbon.
+            // Solid desk, hardcover boards + spine, stacked page blocks, and flush headband/tailband.
             pass.set_pipeline(&self.solid_pipeline);
             pass.set_bind_group(0, &self.scene_bind_group, &[]);
             pass.set_bind_group(1, &self.walnut_bind_group, &[]);
