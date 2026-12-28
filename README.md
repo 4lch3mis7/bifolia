@@ -4,118 +4,121 @@ A local-only, privacy-first 3D PDF book reader written in Rust (`wgpu` + `egui` 
 
 ## Features
 
-- **Realistic 3D book anatomy:** Curved resting pages, shader-driven dual-sided page curl with soft PCF shadows, beveled leather hardcover overhang, flush woven headband/tailband, and Archive.org-style fanned fore-edges with proportional click-to-jump.
-- **Offline-first, zero telemetry:** Zero networking crates, no cloud sync, no analytics. Everything stays on your machine.
-- **Warm & cool reading moods:** Cook-Torrance PBR shading on a seamless CPU-generated dark walnut desk, ACES Filmic tone mapping, 4× MSAA, and three coordinated `ReadingMood` presets (`Warm Study`, `Evening Lamp`, `Daylight`).
-- **Auto-hiding distraction-free HUD:** Smoothly fades out after 2.2 seconds of pointer inactivity so only the 3D book and desk remain visible; reveals cleanly on mouse movement or pressing `F1`.
-- **Instant full-PDF search (`Ctrl+F`):** Background multi-page text search with live match counter (`3 / 14`), `Enter` / `Shift+Enter` stepping, and warm translucent match highlights rendered directly on the curved 3D pages.
-- **Direct ToC & Bookmarks popovers:** Dedicated `ToC` (highlighting the active chapter) and `Bookmarks` (double-click to edit short labels) panels alongside a persistent Recent Books launcher and one-click vector bookmark ribbon toggle (`B`).
-- **Wayland touchpad gestures:** Axis-locked two-finger horizontal page scrubbing with inertia guard, native pinch-to-zoom, and optical FOV zoom (zero parallax clipping of outer page edges).
-- **Customizable Unicode / देवनागरी bookplate:** Fine-press William Morris botanical endpapers with an embedded letterpress emblem and OpenType-shaped bookplate (`cosmic-text` + bundled `Noto Serif Devanagari`).
-- **Local SQLite persistence:** Reading progress, bookmarks, and recent books history are keyed by each PDF's SHA-256 fingerprint under standard OS user data directories.
+- **Tactile 3D book anatomy:** Curved resting pages, shader-driven dual-sided page curl with soft PCF shadows, beveled leather hardcover overhang, tucked headband/tailband, and Archive.org-style fanned fore-edges with proportional click-to-jump.
+- **Distraction-free auto-hiding HUD:** Top and bottom controls fade away automatically after brief inactivity while reading, with direct one-click `ToC` and `Bookmarks` popovers and a non-destructive `Esc` key.
+- **Curated lighting moods:** Cook-Torrance PBR shading over a dark walnut desk with ACES Filmic tone mapping, 4× MSAA, and three switchable `ReadingMood` presets (`WarmStudy`, `EveningLamp`, `Daylight`).
+- **Live 3D search & navigation:** Press `Ctrl+F` to search across the book with match highlights rendered directly on the active 3D spread, nested Table of Contents, and persistent bookmarks (`B`).
+- **Natural touchpad & optical zoom:** Axis-locked two-finger horizontal page turns (including when zoomed in at full-width fit or at page edges), native pinch-to-zoom, and optical FOV zoom that keeps outer page edges free of parallax clipping.
+- **Botanical endpaper & Unicode / देवनागरी bookplate:** Embedded William Morris botanical endpaper paired with a beveled, customizable OpenType-shaped bookplate (`सा विद्या या विमुक्तये`, powered by `cosmic-text` and bundled `Noto Serif Devanagari`).
+- **Offline-first, zero telemetry:** Zero networking crates, no accounts, no analytics. Reading progress, recent books, and bookmarks stay strictly local in SQLite, keyed by each PDF's SHA-256 fingerprint.
 
 ## Install
 
-Prebuilt Linux packages (with `libpdfium.so` bundled) are available on the [Releases page](https://github.com/4lch3mis7/bifolia/releases/latest).
+Prebuilt **Linux** and **Windows** releases (with `libpdfium.so` / `pdfium.dll` bundled—no environment variables required) are available on the [Releases page](https://github.com/4lch3mis7/bifolia/releases/latest).
 
-### AppImage (Universal Linux)
+### Linux — AppImage (Universal)
 
 ```bash
-curl -LO https://github.com/4lch3mis7/bifolia/releases/download/v0.1.0/bifolia-v0.1.0-x86_64.AppImage
-chmod +x bifolia-v0.1.0-x86_64.AppImage
-./bifolia-v0.1.0-x86_64.AppImage
+curl -LO https://github.com/4lch3mis7/bifolia/releases/download/v0.2.0/bifolia-v0.2.0-x86_64.AppImage
+chmod +x bifolia-v0.2.0-x86_64.AppImage
+./bifolia-v0.2.0-x86_64.AppImage
 ```
 
-### Debian / Ubuntu (`.deb`)
+### Linux — Debian / Ubuntu (`.deb`)
 
 ```bash
-curl -LO https://github.com/4lch3mis7/bifolia/releases/download/v0.1.0/bifolia_0.1.0-1_amd64.deb
-sudo apt install ./bifolia_0.1.0-1_amd64.deb
+curl -LO https://github.com/4lch3mis7/bifolia/releases/download/v0.2.0/bifolia_0.2.0-1_amd64.deb
+sudo apt install ./bifolia_0.2.0-1_amd64.deb
 ```
 
-### Fedora / RHEL (`.rpm`)
+### Linux — Fedora / RHEL (`.rpm`)
 
 ```bash
-curl -LO https://github.com/4lch3mis7/bifolia/releases/download/v0.1.0/bifolia-0.1.0-1.x86_64.rpm
-sudo dnf install ./bifolia-0.1.0-1.x86_64.rpm
+curl -LO https://github.com/4lch3mis7/bifolia/releases/download/v0.2.0/bifolia-0.2.0-1.x86_64.rpm
+sudo dnf install ./bifolia-0.2.0-1.x86_64.rpm
 ```
 
-### Portable Tarball (Any Linux Distro)
+### Linux — Portable Archive (`.tar.gz`)
 
 ```bash
-curl -LO https://github.com/4lch3mis7/bifolia/releases/download/v0.1.0/bifolia-v0.1.0-x86_64-linux.tar.gz
-tar -xzf bifolia-v0.1.0-x86_64-linux.tar.gz
-cd bifolia-v0.1.0-x86_64-linux
+curl -LO https://github.com/4lch3mis7/bifolia/releases/download/v0.2.0/bifolia-v0.2.0-x86_64-linux.tar.gz
+tar -xzf bifolia-v0.2.0-x86_64-linux.tar.gz
+cd bifolia-v0.2.0-x86_64-linux
 ./install.sh
 ```
 
-### Set as Default PDF Viewer (Optional)
+Set Bifolia as your default Linux PDF viewer (optional):
 
 ```bash
 xdg-mime default bifolia.desktop application/pdf
 ```
 
-## Build & Run
+### Windows (`x86_64`)
 
-Tested on Linux (Wayland) with a Vulkan-capable GPU. Supports DRM-free PDFs.
+- **Installer (recommended):** Download and run `bifolia-v0.2.0-x86_64-windows-setup.exe` for Start Menu integration and optional `.pdf` "Open with" registration (supports per-user installation without admin privileges).
+- **Portable:** Download and extract `bifolia-v0.2.0-x86_64-windows.zip`, then launch `bifolia.exe` (keep `pdfium.dll` in the same folder).
 
-### 1. Provide `libpdfium.so`
+> **SmartScreen note:** Unsigned Windows releases may trigger a Defender SmartScreen warning on first launch (*More info → Run anyway*). You can verify any download against `SHA256SUMS.txt` on the Releases page.
 
-At runtime, Bifolia searches for `libpdfium.so` automatically in the following order:
+## Usage
 
-1. `PDFIUM_LIB_PATH` environment variable (if set)
-2. Same directory as the `bifolia` binary (`<exe_dir>/libpdfium.so`)
-3. Sibling package lib directory (`<exe_dir>/../lib/bifolia/libpdfium.so`)
-4. System dynamic linker paths (`/usr/lib`, `/usr/local/lib`, etc.)
-
-Download a full release from [bblanchon/pdfium-binaries](https://github.com/bblanchon/pdfium-binaries/releases) and extract `lib/libpdfium.so` into `~/.local/lib/bifolia/libpdfium.so` (when installing to `~/.local/`) or `/usr/local/lib/libpdfium.so`:
-
-```bash
-install -Dm644 lib/libpdfium.so "$HOME/.local/lib/bifolia/libpdfium.so"
-# Or system-wide:
-sudo install -Dm755 lib/libpdfium.so /usr/local/lib/libpdfium.so && sudo ldconfig
-```
-
-### 2. Build & Install (Linux)
-
-```bash
-cargo build --release -p book-app
-
-# Run directly (accepts optional [--page N])
-./target/release/bifolia "/path/to/book.pdf"
-
-# Optional: install binary, icon, and desktop entry into ~/.local/
-install -Dm755 target/release/bifolia "$HOME/.local/bin/bifolia"
-install -Dm644 assets/bifolia-icon.png "$HOME/.local/share/icons/hicolor/512x512/apps/bifolia.png"
-install -Dm644 assets/bifolia.desktop "$HOME/.local/share/applications/bifolia.desktop"
-update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
-```
+- Launch `bifolia` with no arguments to open the **Recent Books** screen, drag and drop any `.pdf` onto the window, or pass a file from the terminal:
+  ```bash
+  bifolia "/path/to/book.pdf" --page 42
+  ```
+- Supports DRM-free PDFs on Linux (Wayland/X11, Vulkan) and Windows (DirectX 12 / Vulkan).
 
 ## Shortcuts & Gestures
 
 | Input | Action |
 | --- | --- |
 | `←` / `→` / `Space` / `PageUp` / `PageDown` | Turn spread |
-| Two-finger horizontal swipe (touchpad) | Scrub & turn 3D page (pans when zoomed in) |
-| Click left/right fanned fore-edge | Jump proportionally into the book |
+| Two-finger horizontal swipe (touchpad) | Scrub & turn 3D page (also works zoomed in at edges or full-width fit) |
+| Click left / right fanned fore-edge | Jump proportionally into the book |
 | `Pinch` / `Mouse wheel` / `+` / `-` / `0` | Optical FOV zoom toward cursor & reset |
-| Right/Middle drag (or `Shift` + drag) | Pan across zoomed spread |
-| `↑` / `↓` | Adjust camera tilt angle |
-| `Ctrl+F` | Find in book (`Enter` / `Shift+Enter` to step matches) |
-| `B` | Toggle bookmark on current spread |
-| `L` | Cycle `ReadingMood` (`Warm Study` / `Evening Lamp` / `Daylight`) |
+| Drag / Right or Middle drag (when zoomed) | Pan across zoomed spread |
+| `Ctrl+F` (`Enter` / `Shift+Enter`) | Find text in book & step through matches |
+| `B` | Toggle bookmark for current spread |
+| `L` | Cycle `ReadingMood` (`WarmStudy` / `EveningLamp` / `Daylight`) |
 | `O` | Open PDF |
-| `F1` | Lock / unlock auto-hiding HUD |
-| `Esc` | Cancel drag/turn, close overlay, or reset zoom |
-| `Ctrl+Q` | Quit |
+| `F1` | Pin / toggle HUD visibility |
+| `Esc` | Cancel drag / close open popover / reset zoom (never quits) |
+| `Ctrl+Q` | Quit Bifolia |
+
+## Build from Source
+
+Bifolia dynamically loads PDFium at runtime and checks these locations in order:
+1. `PDFIUM_LIB_PATH` environment variable (if set)
+2. Same directory as the `bifolia` executable (`libpdfium.so` / `pdfium.dll`)
+3. Sibling package lib directory on Linux (`../lib/bifolia/libpdfium.so`)
+4. System default library search paths
+
+Download the matching release from [bblanchon/pdfium-binaries](https://github.com/bblanchon/pdfium-binaries/releases) (`lib/libpdfium.so` on Linux, `bin/pdfium.dll` on Windows), then build:
+
+```bash
+cargo build --release -p book-app
+
+# Run with PDFIUM_LIB_PATH (or place libpdfium.so / pdfium.dll next to the binary)
+PDFIUM_LIB_PATH=/path/to/libpdfium.so ./target/release/bifolia "/path/to/book.pdf"
+```
+
+Optional Linux manual install into `~/.local/`:
+
+```bash
+install -Dm755 target/release/bifolia "$HOME/.local/bin/bifolia"
+install -Dm755 /path/to/libpdfium.so "$HOME/.local/lib/bifolia/libpdfium.so"
+install -Dm644 assets/bifolia-icon.png "$HOME/.local/share/icons/hicolor/512x512/apps/bifolia.png"
+install -Dm644 assets/bifolia.desktop "$HOME/.local/share/applications/bifolia.desktop"
+update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
+```
 
 ## Security & Privacy Guarantee
 
 - **Zero networking crates** in the dependency graph (`Cargo.lock`).
-- **100% local XDG storage:**
-  - Config: `$XDG_CONFIG_HOME/bifolia/config.json`
-  - SQLite database: `$XDG_DATA_HOME/bifolia/reader.db`
-- Bookplate text shaping and fallback देवनागरी rendering are bundled offline (`assets/fonts/NotoSerifDevanagari-Regular.ttf`).
+- **100% local storage:**
+  - **Linux:** `$XDG_CONFIG_HOME/bifolia/config.json` and `$XDG_DATA_HOME/bifolia/reader.db`
+  - **Windows:** `%APPDATA%\bifolia\config.json` and `%LOCALAPPDATA%\bifolia\reader.db`
+- All UI assets, endpaper textures, and fallback देवनागरी fonts (`assets/fonts/NotoSerifDevanagari-Regular.ttf`) are embedded offline in the binary.
 
 ## Licenses
 
