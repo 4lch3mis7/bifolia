@@ -40,8 +40,8 @@ pub enum GestureAction {
     },
 }
 
-/// Two-finger Wayland/libinput touchpad gesture state machine with axis locking,
-/// velocity tracking, live curl scrubbing, and trailing momentum suppression.
+/// Two-finger Wayland/libinput & Windows Precision Touchpad gesture state machine
+/// with axis locking, velocity tracking, live curl scrubbing, and trailing momentum suppression.
 pub struct TouchpadGesture {
     phase: GesturePhase,
     axis: GestureAxis,
@@ -53,6 +53,9 @@ pub struct TouchpadGesture {
     direction: Option<SwipeDirection>,
     last_event: Option<Instant>,
     last_swipe_dist: f32,
+    /// Whether the active gesture was driven by `LineDelta` (Windows Precision Touchpad,
+    /// which omits `TouchPhase::Started`/`Ended` and carries longer inertia).
+    line_delta_mode: bool,
 }
 
 impl Default for TouchpadGesture {
@@ -64,12 +67,18 @@ impl Default for TouchpadGesture {
 impl TouchpadGesture {
     /// Minimum pixel motion before locking to Horizontal or Vertical.
     pub const DEADZONE_PX: f32 = 10.0;
+    /// Conversion factor from `MouseScrollDelta::LineDelta` to equivalent scrub pixels.
+    pub const PIXELS_PER_LINE: f32 = 54.0;
     /// Idle gap that treats the next event as a fresh gesture if compositor omits `Started`.
     pub const NEW_GESTURE_GAP: Duration = Duration::from_millis(120);
-    /// Idle gap after horizontal movement that snaps/releases the curled page.
+    /// Idle gap after horizontal `PixelDelta` movement that snaps/releases the curled page.
     pub const RELEASE_IDLE_GAP: Duration = Duration::from_millis(90);
-    /// Quiet period required before accepting a new gesture after commit/cancel (momentum guard).
+    /// Idle gap after horizontal `LineDelta` movement (Windows never emits `TouchPhase::Ended`).
+    pub const LINE_RELEASE_IDLE_GAP: Duration = Duration::from_millis(140);
+    /// Quiet period required before accepting a new `PixelDelta` gesture after commit/cancel.
     pub const COOLDOWN_GAP: Duration = Duration::from_millis(180);
+    /// Longer quiet period for Windows Precision Touchpad `LineDelta` inertia.
+    pub const LINE_COOLDOWN_GAP: Duration = Duration::from_millis(350);
     /// Base horizontal swipe distance (logical px) for a full 0 -> 1 page curl.
     pub const SWIPE_DISTANCE_PX: f32 = 260.0;
     /// Progress threshold to commit a slow swipe on release.
@@ -88,6 +97,23 @@ impl TouchpadGesture {
             direction: None,
             last_event: None,
             last_swipe_dist: Self::SWIPE_DISTANCE_PX,
+            line_delta_mode: false,
+        }
+    }
+
+    fn release_gap(&self) -> Duration {
+        if self.line_delta_mode {
+            Self::LINE_RELEASE_IDLE_GAP
+        } else {
+            Self::RELEASE_IDLE_GAP
+        }
+    }
+
+    fn cooldown_gap(&self) -> Duration {
+        if self.line_delta_mode {
+            Self::LINE_COOLDOWN_GAP
+        } else {
+            Self::COOLDOWN_GAP
         }
     }
 
@@ -106,9 +132,9 @@ impl TouchpadGesture {
         let last = self.last_event?;
         match self.phase {
             GesturePhase::Tracking if self.axis == GestureAxis::Horizontal => {
-                Some(last + Self::RELEASE_IDLE_GAP)
+                Some(last + self.release_gap())
             }
-            GesturePhase::Cooldown => Some(last + Self::COOLDOWN_GAP),
+            GesturePhase::Cooldown => Some(last + self.cooldown_gap()),
             _ => None,
         }
     }
@@ -123,6 +149,7 @@ impl TouchpadGesture {
         self.velocity_px_s = 0.0;
         self.direction = None;
         self.last_event = None;
+        self.line_delta_mode = false;
     }
 
     /// Advance idle release / cooldown timers.
@@ -134,16 +161,40 @@ impl TouchpadGesture {
 
         match self.phase {
             GesturePhase::Tracking
-                if self.axis == GestureAxis::Horizontal && elapsed >= Self::RELEASE_IDLE_GAP =>
+                if self.axis == GestureAxis::Horizontal && elapsed >= self.release_gap() =>
             {
                 return self.finish_swipe(now);
             }
-            GesturePhase::Cooldown if elapsed >= Self::COOLDOWN_GAP => {
+            GesturePhase::Cooldown if elapsed >= self.cooldown_gap() => {
                 self.reset();
             }
             _ => {}
         }
         GestureAction::None
+    }
+
+    /// Feed a `MouseScrollDelta::LineDelta` event (Windows Precision Touchpad) scaled into
+    /// equivalent pixel space with longer idle release and inertia cooldown guards.
+    pub fn handle_line_delta(
+        &mut self,
+        raw_lx: f32,
+        raw_ly: f32,
+        touch_phase: TouchPhase,
+        scale_factor: f32,
+        invert_swipe: bool,
+        now: Instant,
+    ) -> GestureAction {
+        let scale = scale_factor.clamp(0.5, 4.0);
+        let px_per_line = Self::PIXELS_PER_LINE * scale;
+        self.handle_scroll_inner(
+            raw_lx * px_per_line,
+            raw_ly * px_per_line,
+            touch_phase,
+            scale,
+            invert_swipe,
+            true,
+            now,
+        )
     }
 
     /// Feed a `MouseScrollDelta::PixelDelta` event with its `TouchPhase`.
@@ -154,6 +205,28 @@ impl TouchpadGesture {
         touch_phase: TouchPhase,
         scale_factor: f32,
         invert_swipe: bool,
+        now: Instant,
+    ) -> GestureAction {
+        self.handle_scroll_inner(
+            raw_dx,
+            raw_dy,
+            touch_phase,
+            scale_factor,
+            invert_swipe,
+            false,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_scroll_inner(
+        &mut self,
+        raw_dx: f32,
+        raw_dy: f32,
+        touch_phase: TouchPhase,
+        scale_factor: f32,
+        invert_swipe: bool,
+        is_line_delta: bool,
         now: Instant,
     ) -> GestureAction {
         if !raw_dx.is_finite() || !raw_dy.is_finite() {
@@ -184,13 +257,13 @@ impl TouchpadGesture {
 
         // Start of a brand-new touch gesture always breaks cooldown.
         if touch_phase == TouchPhase::Started {
-            self.begin_tracking(now);
+            self.begin_tracking(now, is_line_delta);
         } else if self.phase == GesturePhase::Cooldown {
-            // Suppress decaying kinetic tail unless a clean >= 180ms gap elapsed.
+            // Suppress decaying kinetic tail unless a clean cooldown gap elapsed.
             if let Some(gap) = dt_opt
-                && gap >= Self::COOLDOWN_GAP
+                && gap >= self.cooldown_gap()
             {
-                self.begin_tracking(now);
+                self.begin_tracking(now, is_line_delta);
             } else {
                 self.last_event = Some(now);
                 return GestureAction::None;
@@ -198,7 +271,9 @@ impl TouchpadGesture {
         } else if self.phase == GesturePhase::Idle
             || dt_opt.is_some_and(|gap| gap > Self::NEW_GESTURE_GAP)
         {
-            self.begin_tracking(now);
+            self.begin_tracking(now, is_line_delta);
+        } else {
+            self.line_delta_mode |= is_line_delta;
         }
 
         let dt_s = dt_opt
@@ -264,7 +339,7 @@ impl TouchpadGesture {
         }
     }
 
-    fn begin_tracking(&mut self, now: Instant) {
+    fn begin_tracking(&mut self, now: Instant, is_line_delta: bool) {
         self.phase = GesturePhase::Tracking;
         self.axis = GestureAxis::Undecided;
         self.acc_x = 0.0;
@@ -273,6 +348,7 @@ impl TouchpadGesture {
         self.velocity_px_s = 0.0;
         self.direction = None;
         self.last_event = Some(now);
+        self.line_delta_mode = is_line_delta;
     }
 
     fn finish_swipe(&mut self, now: Instant) -> GestureAction {
@@ -372,6 +448,71 @@ mod tests {
         );
         assert!(matches!(
             fresh,
+            GestureAction::SwipeUpdate {
+                direction: SwipeDirection::Prev,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn line_delta_scrubs_releases_on_idle_and_guards_windows_inertia() {
+        let mut g = TouchpadGesture::new();
+        let t0 = Instant::now();
+        // Fractional Windows Precision Touchpad events always arrive as TouchPhase::Moved.
+        let a = g.handle_line_delta(-0.6, 0.0, TouchPhase::Moved, 1.0, false, t0);
+        assert!(matches!(
+            a,
+            GestureAction::SwipeUpdate {
+                direction: SwipeDirection::Next,
+                ..
+            }
+        ));
+        let b = g.handle_line_delta(
+            -0.9,
+            0.05,
+            TouchPhase::Moved,
+            1.0,
+            false,
+            t0 + Duration::from_millis(20),
+        );
+        assert!(matches!(b, GestureAction::SwipeUpdate { .. }));
+
+        // Before 140ms idle, swipe stays open.
+        assert_eq!(
+            g.poll_idle(t0 + Duration::from_millis(120)),
+            GestureAction::None
+        );
+        // After 140ms idle, commits cleanly.
+        assert_eq!(
+            g.poll_idle(t0 + Duration::from_millis(170)),
+            GestureAction::SwipeRelease { commit: true }
+        );
+
+        // Windows inertia within 350ms cooldown is discarded.
+        assert_eq!(
+            g.handle_line_delta(
+                -1.0,
+                0.0,
+                TouchPhase::Moved,
+                1.0,
+                false,
+                t0 + Duration::from_millis(380),
+            ),
+            GestureAction::None
+        );
+
+        // After >= 350ms quiet gap, a new swipe starts cleanly.
+        let next = g.handle_line_delta(
+            0.6,
+            0.0,
+            TouchPhase::Moved,
+            1.0,
+            false,
+            t0 + Duration::from_millis(750),
+        );
+        assert!(matches!(
+            next,
             GestureAction::SwipeUpdate {
                 direction: SwipeDirection::Prev,
                 ..

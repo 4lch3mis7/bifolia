@@ -12,6 +12,7 @@ use crate::settings::{CameraState, ReadingSettings};
 /// Mutually exclusive floating overlays controlled from the top bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveOverlay {
+    Recent,
     Toc,
     Bookmarks,
     Find,
@@ -22,7 +23,8 @@ pub enum ActiveOverlay {
 #[derive(Debug, Clone)]
 pub enum HudAction {
     OpenPdf,
-    OpenRecent(PathBuf),
+    OpenBook(PathBuf),
+    RemoveRecent(PathBuf),
     PrevPage,
     NextPage,
     JumpToPage(usize),
@@ -52,6 +54,8 @@ pub struct HudState {
     pub editing_bookmark_id: Option<i64>,
     pub editing_bookmark_text: String,
     pub focus_bookmark_edit: bool,
+    /// Non-blocking toast message with expiry timestamp (e.g. missing recent PDF).
+    pub status_message: Option<(String, Instant)>,
 }
 
 impl Default for HudState {
@@ -69,6 +73,7 @@ impl Default for HudState {
             editing_bookmark_id: None,
             editing_bookmark_text: String::new(),
             focus_bookmark_edit: false,
+            status_message: None,
         }
     }
 }
@@ -76,6 +81,21 @@ impl Default for HudState {
 impl HudState {
     pub const IDLE_HIDE_AFTER: Duration = Duration::from_millis(2200);
     pub const FADE_DURATION_SECS: f32 = 0.25;
+    pub const STATUS_DURATION: Duration = Duration::from_secs(4);
+
+    pub fn set_status(&mut self, message: impl Into<String>, now: Instant) {
+        self.status_message = Some((message.into(), now + Self::STATUS_DURATION));
+        self.note_pointer_activity(now);
+    }
+
+    pub fn active_status(&mut self, now: Instant) -> Option<&str> {
+        if let Some((_, expires)) = &self.status_message
+            && now >= *expires
+        {
+            self.status_message = None;
+        }
+        self.status_message.as_ref().map(|(msg, _)| msg.as_str())
+    }
 
     pub fn note_pointer_activity(&mut self, now: Instant) {
         self.last_pointer_activity = now;
@@ -520,6 +540,29 @@ pub fn build_hud(
             });
     }
 
+    if let Some(msg) = hud.active_status(Instant::now()) {
+        egui::Area::new(egui::Id::unique("hud_status_toast"))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 62.0))
+            .interactable(false)
+            .show(&ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(48, 28, 24, 240))
+                    .stroke(Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(235, 168, 130, 145),
+                    ))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(14, 7))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(msg)
+                                .font(FontId::proportional(13.5))
+                                .color(Color32::from_rgb(248, 232, 218)),
+                        );
+                    });
+            });
+    }
+
     if !has_document {
         draw_recent_books_modal(&ctx, config, recent_books, &mut actions);
         return actions;
@@ -531,7 +574,7 @@ pub fn build_hud(
     }
     let opacity = hud.opacity.clamp(0.0, 1.0);
 
-    // 1. Top-left compact floating pill: Open, ToC, Bookmarks, Find (direct one-click access).
+    // 1. Top-left compact floating pill: Open, Recent, ToC, Bookmarks, Find.
     egui::Area::new(egui::Id::unique("hud_top_left"))
         .anchor(Align2::LEFT_TOP, Vec2::new(14.0, 12.0))
         .show(&ctx, |ui| {
@@ -541,6 +584,14 @@ pub fn build_hud(
                     ui.spacing_mut().item_spacing.x = 4.0;
                     if ui.button("Open").on_hover_text("Open PDF (O)").clicked() {
                         actions.push(HudAction::OpenPdf);
+                    }
+                    if ui
+                        .selectable_label(hud.is_overlay_open(ActiveOverlay::Recent), "Recent")
+                        .on_hover_text("Recently opened books")
+                        .clicked()
+                        && let Some(action) = hud.toggle_overlay(ActiveOverlay::Recent)
+                    {
+                        actions.push(action);
                     }
                     if ui
                         .selectable_label(hud.is_overlay_open(ActiveOverlay::Toc), "ToC")
@@ -837,6 +888,48 @@ pub fn build_hud(
                     });
                 });
         }
+        Some(ActiveOverlay::Recent) => {
+            let max_drawer_h = (ctx.content_rect().height() - 130.0).max(220.0);
+            egui::Area::new(egui::Id::unique("hud_recent_panel"))
+                .anchor(Align2::LEFT_TOP, Vec2::new(14.0, 62.0))
+                .show(&ctx, |ui| {
+                    ui.set_opacity(opacity);
+                    glass_drawer_frame().show(ui, |ui| {
+                        ui.set_width(320.0);
+                        ui.set_max_height(max_drawer_h);
+
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Recent Books")
+                                    .font(FontId::proportional(16.0))
+                                    .color(Color32::from_rgb(246, 236, 220))
+                                    .strong(),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if icon_button(
+                                        ui,
+                                        Vec2::new(24.0, 24.0),
+                                        true,
+                                        "Close (Esc)",
+                                        draw_close_icon,
+                                    )
+                                    .clicked()
+                                    {
+                                        hud.close_overlay(ActiveOverlay::Recent);
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        draw_recent_popover_list(ui, recent_books, &mut actions);
+                    });
+                });
+        }
         Some(ActiveOverlay::Toc) => {
             let max_drawer_h = (ctx.content_rect().height() - 130.0).max(220.0);
             egui::Area::new(egui::Id::unique("hud_toc_panel"))
@@ -940,14 +1033,7 @@ pub fn build_hud(
                         ui.set_width(300.0);
                         ui.set_max_height(max_drawer_h);
                         egui::ScrollArea::vertical().show(ui, |ui| {
-                            draw_settings_panel(
-                                ui,
-                                camera,
-                                settings,
-                                config,
-                                recent_books,
-                                &mut actions,
-                            );
+                            draw_settings_panel(ui, camera, settings, config);
                         });
                     });
                 });
@@ -1126,13 +1212,137 @@ fn draw_bookmarks_panel(
     });
 }
 
+fn draw_recent_popover_list(
+    ui: &mut Ui,
+    recent_books: &[RecentBook],
+    actions: &mut Vec<HudAction>,
+) {
+    if recent_books.is_empty() {
+        ui.weak("No recent books yet. Click Open to choose a PDF.");
+        return;
+    }
+
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        for book in recent_books {
+            let exists = std::path::Path::new(&book.path).is_file();
+            let raw_title = if book.title.trim().is_empty() {
+                std::path::Path::new(&book.path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&book.path)
+                    .to_string()
+            } else {
+                book.title.clone()
+            };
+            let title = crate::textures::clean_bookplate_title(&raw_title);
+            let progress_str = if !exists {
+                "Missing file".to_string()
+            } else if book.page_count > 0 {
+                format!(
+                    "p. {} / {}",
+                    (book.last_page + 1).min(book.page_count),
+                    book.page_count
+                )
+            } else {
+                "Ready".to_string()
+            };
+
+            let row_w = ui.available_width();
+            let row_h = 48.0;
+            let (row_rect, row_resp) =
+                ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::click());
+            let remove_rect = Rect::from_center_size(
+                Pos2::new(row_rect.right() - 18.0, row_rect.center().y),
+                Vec2::new(22.0, 22.0),
+            );
+            let remove_resp = ui
+                .interact(
+                    remove_rect,
+                    ui.scope_id().with(("recent_remove", &book.path)),
+                    Sense::click(),
+                )
+                .on_hover_text("Remove from recent");
+
+            let row_hovered = row_resp.hovered() || remove_resp.hovered();
+            if row_hovered {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let bg = if row_hovered {
+                Color32::from_rgba_unmultiplied(56, 46, 38, 238)
+            } else {
+                Color32::from_rgba_unmultiplied(30, 26, 24, 224)
+            };
+            let border = if row_hovered {
+                Color32::from_rgba_unmultiplied(255, 232, 200, 68)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 232, 200, 24)
+            };
+            ui.painter().rect(
+                row_rect,
+                CornerRadius::same(8),
+                bg,
+                Stroke::new(1.0, border),
+                egui::StrokeKind::Inside,
+            );
+
+            let title_col = if exists {
+                Color32::from_rgb(246, 236, 220)
+            } else {
+                Color32::from_rgba_unmultiplied(208, 168, 148, 210)
+            };
+            let sub_col = if exists {
+                Color32::from_rgba_unmultiplied(214, 194, 164, 205)
+            } else {
+                Color32::from_rgba_unmultiplied(216, 138, 118, 200)
+            };
+            let text_left = row_rect.left() + 11.0;
+            ui.painter().text(
+                Pos2::new(text_left, row_rect.top() + 15.0),
+                Align2::LEFT_CENTER,
+                truncate_label(&title, 30),
+                FontId::proportional(14.0),
+                title_col,
+            );
+            ui.painter().text(
+                Pos2::new(text_left, row_rect.top() + 33.0),
+                Align2::LEFT_CENTER,
+                progress_str,
+                FontId::proportional(12.0),
+                sub_col,
+            );
+
+            if row_hovered {
+                if remove_resp.hovered() {
+                    ui.painter().rect_filled(
+                        remove_rect,
+                        CornerRadius::same(6),
+                        Color32::from_rgba_unmultiplied(120, 56, 48, 220),
+                    );
+                }
+                let x_col = if remove_resp.hovered() {
+                    Color32::from_rgb(252, 234, 224)
+                } else {
+                    Color32::from_rgba_unmultiplied(222, 208, 190, 210)
+                };
+                draw_close_icon(ui.painter(), remove_rect, x_col);
+            }
+
+            if remove_resp.clicked() {
+                actions.push(HudAction::RemoveRecent(PathBuf::from(&book.path)));
+            } else if row_resp.clicked() {
+                actions.push(HudAction::OpenBook(PathBuf::from(&book.path)));
+            }
+
+            ui.add_space(5.0);
+        }
+    });
+}
+
 fn draw_settings_panel(
     ui: &mut Ui,
     camera: &mut CameraState,
     settings: &mut ReadingSettings,
     config: &mut AppConfig,
-    recent_books: &[RecentBook],
-    actions: &mut Vec<HudAction>,
 ) {
     ui.label(RichText::new("Reading Mood (L)").strong());
     ui.horizontal_wrapped(|ui| {
@@ -1190,37 +1400,10 @@ fn draw_settings_panel(
     );
     ui.checkbox(&mut config.ex_libris_show_book_title, "Show book title");
 
-    if !recent_books.is_empty() {
-        ui.add_space(8.0);
-        ui.separator();
-        ui.label(RichText::new("Recent Books").strong());
-        for book in recent_books.iter().take(5) {
-            let exists = std::path::Path::new(&book.path).is_file();
-            let title = if book.title.trim().is_empty() {
-                std::path::Path::new(&book.path)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(&book.path)
-                    .to_string()
-            } else {
-                book.title.clone()
-            };
-            if ui
-                .add_enabled(
-                    exists,
-                    egui::Button::new(truncate_label(&title, 30)).frame(false),
-                )
-                .clicked()
-            {
-                actions.push(HudAction::OpenRecent(PathBuf::from(&book.path)));
-            }
-        }
-    }
-
     ui.add_space(8.0);
     ui.separator();
     ui.label(RichText::new("Shortcuts").strong());
-    ui.small("Left / Right / Space : Turn spread");
+    ui.small("Left / Right / Space / Shift+Space : Turn spread");
     ui.small("Up / Down : Camera tilt");
     ui.small("Ctrl+F : Find in book");
     ui.small("B : Toggle bookmark");
@@ -1331,12 +1514,11 @@ fn draw_recent_books_modal(
                                                     Color32::from_rgb(246, 236, 220)
                                                 } else {
                                                     Color32::from_rgba_unmultiplied(
-                                                        170, 158, 144, 160,
+                                                        208, 168, 148, 210,
                                                     )
                                                 };
                                                 if ui
-                                                    .add_enabled(
-                                                        exists,
+                                                    .add(
                                                         egui::Button::new(
                                                             RichText::new(truncate_label(
                                                                 &title, 40,
@@ -1348,7 +1530,7 @@ fn draw_recent_books_modal(
                                                     )
                                                     .clicked()
                                                 {
-                                                    actions.push(HudAction::OpenRecent(
+                                                    actions.push(HudAction::OpenBook(
                                                         PathBuf::from(&book.path),
                                                     ));
                                                 }

@@ -355,6 +355,18 @@ impl ReaderStore {
         Ok(())
     }
 
+    /// Remove a PDF entry from the recent-books history.
+    pub fn remove_recent_book(&self, path: &Path) -> Result<()> {
+        let path_str = path.to_string_lossy();
+        self.conn
+            .execute(
+                "DELETE FROM recent_books WHERE path = ?1",
+                params![path_str.as_ref()],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
     /// List recently opened PDFs ordered most-recent first (up to `limit`).
     pub fn list_recent_books(&self, limit: usize) -> Result<Vec<RecentBook>> {
         let mut stmt = self
@@ -714,5 +726,10 @@ mod tests {
         let updated = store.list_recent_books(10).unwrap();
         assert_eq!(updated[0].title, "Book 10");
         assert_eq!(updated[0].last_page, 42);
+
+        store.remove_recent_book(&p10).unwrap();
+        let after_rm = store.list_recent_books(10).unwrap();
+        assert_eq!(after_rm.len(), 9);
+        assert!(after_rm.iter().all(|b| b.path != p10.to_string_lossy()));
     }
 }

@@ -964,7 +964,32 @@ impl BookApp {
         for action in actions {
             match action {
                 HudAction::OpenPdf => self.pick_and_open_pdf(),
-                HudAction::OpenRecent(path) => self.open_pdf(path, None),
+                HudAction::OpenBook(path) => {
+                    if !path.is_file() {
+                        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("PDF");
+                        log::warn!("recent PDF not found: '{}'", path.display());
+                        self.hud
+                            .set_status(format!("File not found: {name}"), Instant::now());
+                        if let Some(win) = self.window.as_ref() {
+                            win.request_redraw();
+                        }
+                    } else {
+                        self.hud.close_overlay(hud::ActiveOverlay::Recent);
+                        self.open_pdf(path, None);
+                    }
+                }
+                HudAction::RemoveRecent(path) => {
+                    if let Some(store) = self.store.as_ref() {
+                        if let Err(err) = store.remove_recent_book(&path) {
+                            log::warn!("failed to remove recent book '{}': {err}", path.display());
+                        } else if let Ok(list) = store.list_recent_books(10) {
+                            self.recent_books = list;
+                        }
+                    }
+                    if let Some(win) = self.window.as_ref() {
+                        win.request_redraw();
+                    }
+                }
                 HudAction::PrevPage => {
                     if let Some(reader) = self.reader.as_mut()
                         && reader.start_turn_backward()
@@ -994,6 +1019,115 @@ impl BookApp {
                     self.schedule_dpi_debounce();
                 }
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_touchpad_scroll(
+        &mut self,
+        raw_dx: f32,
+        raw_dy: f32,
+        phase: winit::event::TouchPhase,
+        is_line_delta: bool,
+        now: Instant,
+    ) {
+        let scale_factor = self
+            .window
+            .as_ref()
+            .map(|w| w.scale_factor() as f32)
+            .unwrap_or(1.0);
+        let vh = self
+            .renderer
+            .as_ref()
+            .map(|r| r.size().1.max(1) as f32)
+            .unwrap_or(800.0);
+        let pan_scale = 2.6 / (self.camera.zoom.max(0.8) * vh);
+        let px_per_line = TouchpadGesture::PIXELS_PER_LINE * scale_factor.clamp(0.5, 4.0);
+        let eff_dx = if is_line_delta {
+            raw_dx * px_per_line
+        } else {
+            raw_dx
+        };
+        let eff_dy = if is_line_delta {
+            raw_dy * px_per_line
+        } else {
+            raw_dy
+        };
+        let pan_dx = if self.settings.invert_touchpad_swipe {
+            eff_dx
+        } else {
+            -eff_dx
+        };
+
+        let feed_gesture = |gesture: &mut TouchpadGesture| {
+            if is_line_delta {
+                gesture.handle_line_delta(
+                    raw_dx,
+                    raw_dy,
+                    phase,
+                    scale_factor,
+                    self.settings.invert_touchpad_swipe,
+                    now,
+                )
+            } else {
+                gesture.handle_pixel_delta(
+                    raw_dx,
+                    raw_dy,
+                    phase,
+                    scale_factor,
+                    self.settings.invert_touchpad_swipe,
+                    now,
+                )
+            }
+        };
+
+        if self.camera.target_zoom <= 1.05 {
+            self.last_pan_event = None;
+            let action = feed_gesture(&mut self.gesture);
+            self.apply_gesture_action(action);
+        } else {
+            let (left_slack, right_slack) = self.camera.horizontal_pan_slack();
+            let no_horiz_pan = self.camera.max_pan_x() <= 0.005;
+            let at_edge_for_dir =
+                (pan_dx > 0.0 && right_slack <= 0.002) || (pan_dx < 0.0 && left_slack <= 0.002);
+            let fresh_after_pan = phase == winit::event::TouchPhase::Started
+                || self.last_pan_event.is_none_or(|t| {
+                    now.saturating_duration_since(t) >= TouchpadGesture::NEW_GESTURE_GAP
+                });
+            let mostly_horiz = eff_dx.abs() > eff_dy.abs() * 1.25;
+
+            let route_to_gesture = self.gesture.is_active()
+                || (no_horiz_pan && mostly_horiz)
+                || (at_edge_for_dir && mostly_horiz && fresh_after_pan);
+
+            if route_to_gesture {
+                let action = feed_gesture(&mut self.gesture);
+                match action {
+                    // When zoomed in, vertical swipes pan up/down instead of zooming.
+                    GestureAction::VerticalZoom { delta_y } => {
+                        self.gesture.reset();
+                        self.last_pan_event = Some(now);
+                        self.camera.add_pan(Vec2::new(0.0, -delta_y * pan_scale));
+                        if let Some(win) = self.window.as_ref() {
+                            win.request_redraw();
+                        }
+                    }
+                    other => self.apply_gesture_action(other),
+                }
+            } else {
+                self.gesture.reset();
+                self.last_pan_event = Some(now);
+                self.camera
+                    .add_pan(Vec2::new(pan_dx * pan_scale, -eff_dy * pan_scale));
+                if let Some(win) = self.window.as_ref() {
+                    win.request_redraw();
+                }
+            }
+        }
+
+        if let Some(deadline) = self.gesture.next_deadline() {
+            self.egui_ctx
+                .request_repaint_after(deadline.saturating_duration_since(now));
         }
     }
 
@@ -1263,95 +1397,23 @@ impl ApplicationHandler for BookApp {
                 if egui_consumed || self.egui_ctx.egui_wants_pointer_input() {
                     return;
                 }
+                let now = Instant::now();
                 match delta {
-                    MouseScrollDelta::LineDelta(_, y) if y.is_finite() => {
-                        let step = y.clamp(-4.0, 4.0) * 0.12;
-                        if step.abs() > 0.0005 {
-                            let factor = (1.0 + step).clamp(0.75, 1.35);
-                            self.zoom_at_cursor(factor);
+                    MouseScrollDelta::LineDelta(x, y) if x.is_finite() && y.is_finite() => {
+                        // Windows Precision Touchpads emit fractional `LineDelta(x, y)` with
+                        // `TouchPhase::Moved`. Pure vertical wheel ticks keep instant zoom.
+                        if x.abs() > 0.0005 || self.gesture.is_scrubbing_page() {
+                            self.handle_touchpad_scroll(x, y, phase, true, now);
+                        } else {
+                            let step = y.clamp(-4.0, 4.0) * 0.12;
+                            if step.abs() > 0.0005 {
+                                let factor = (1.0 + step).clamp(0.75, 1.35);
+                                self.zoom_at_cursor(factor);
+                            }
                         }
                     }
                     MouseScrollDelta::PixelDelta(pos) if pos.x.is_finite() && pos.y.is_finite() => {
-                        let now = Instant::now();
-                        let scale_factor = self
-                            .window
-                            .as_ref()
-                            .map(|w| w.scale_factor() as f32)
-                            .unwrap_or(1.0);
-                        let vh = self
-                            .renderer
-                            .as_ref()
-                            .map(|r| r.size().1.max(1) as f32)
-                            .unwrap_or(800.0);
-                        let pan_scale = 2.6 / (self.camera.zoom.max(0.8) * vh);
-                        let raw_dx = pos.x as f32;
-                        let raw_dy = pos.y as f32;
-                        let pan_dx = if self.settings.invert_touchpad_swipe {
-                            raw_dx
-                        } else {
-                            -raw_dx
-                        };
-
-                        if self.camera.target_zoom <= 1.05 {
-                            self.last_pan_event = None;
-                            let action = self.gesture.handle_pixel_delta(
-                                raw_dx,
-                                raw_dy,
-                                phase,
-                                scale_factor,
-                                self.settings.invert_touchpad_swipe,
-                                now,
-                            );
-                            self.apply_gesture_action(action);
-                        } else {
-                            let (left_slack, right_slack) = self.camera.horizontal_pan_slack();
-                            let no_horiz_pan = self.camera.max_pan_x() <= 0.005;
-                            let at_edge_for_dir = (pan_dx > 0.0 && right_slack <= 0.002)
-                                || (pan_dx < 0.0 && left_slack <= 0.002);
-                            let fresh_after_pan = phase == winit::event::TouchPhase::Started
-                                || self.last_pan_event.is_none_or(|t| {
-                                    now.saturating_duration_since(t)
-                                        >= TouchpadGesture::NEW_GESTURE_GAP
-                                });
-                            let mostly_horiz = raw_dx.abs() > raw_dy.abs() * 1.25;
-
-                            let route_to_gesture = self.gesture.is_active()
-                                || (no_horiz_pan && mostly_horiz)
-                                || (at_edge_for_dir && mostly_horiz && fresh_after_pan);
-
-                            if route_to_gesture {
-                                let action = self.gesture.handle_pixel_delta(
-                                    raw_dx,
-                                    raw_dy,
-                                    phase,
-                                    scale_factor,
-                                    self.settings.invert_touchpad_swipe,
-                                    now,
-                                );
-                                match action {
-                                    // When zoomed in, vertical swipes pan up/down instead of zooming.
-                                    GestureAction::VerticalZoom { delta_y } => {
-                                        self.gesture.reset();
-                                        self.last_pan_event = Some(now);
-                                        self.camera.add_pan(Vec2::new(0.0, -delta_y * pan_scale));
-                                        if let Some(win) = self.window.as_ref() {
-                                            win.request_redraw();
-                                        }
-                                    }
-                                    other => self.apply_gesture_action(other),
-                                }
-                            } else {
-                                if !self.gesture.is_scrubbing_page() {
-                                    self.gesture.reset();
-                                }
-                                self.last_pan_event = Some(now);
-                                self.camera
-                                    .add_pan(Vec2::new(pan_dx * pan_scale, -raw_dy * pan_scale));
-                                if let Some(win) = self.window.as_ref() {
-                                    win.request_redraw();
-                                }
-                            }
-                        }
+                        self.handle_touchpad_scroll(pos.x as f32, pos.y as f32, phase, false, now);
                     }
                     _ => {}
                 }
@@ -1457,7 +1519,23 @@ impl ApplicationHandler for BookApp {
                             win.request_redraw();
                         }
                     }
-                    Key::Named(NamedKey::ArrowRight | NamedKey::PageDown | NamedKey::Space) => {
+                    Key::Named(NamedKey::Space) => {
+                        let back = self.modifiers.state().shift_key();
+                        if let Some(reader) = self.reader.as_mut() {
+                            let started = if back {
+                                reader.start_turn_backward()
+                            } else {
+                                reader.start_turn_forward()
+                            };
+                            if started {
+                                self.request_current_spread();
+                                if let Some(win) = self.window.as_ref() {
+                                    win.request_redraw();
+                                }
+                            }
+                        }
+                    }
+                    Key::Named(NamedKey::ArrowRight | NamedKey::PageDown) => {
                         if let Some(reader) = self.reader.as_mut()
                             && reader.start_turn_forward()
                         {
@@ -1815,11 +1893,13 @@ impl ApplicationHandler for BookApp {
         let hud_animating = (self.hud.opacity - if want_hud { 1.0 } else { 0.0 }).abs() > 0.005;
 
         let mut earliest_deadline = self.zoom_debounce_deadline;
+        let status_deadline = self.hud.status_message.as_ref().map(|(_, exp)| *exp);
         for d in [
             self.bookplate_debounce_deadline,
             self.search_debounce_deadline,
             self.gesture.next_deadline(),
             self.hud.next_hide_deadline(now, hovering_hud),
+            status_deadline,
         ]
         .into_iter()
         .flatten()
