@@ -6,10 +6,9 @@ use thiserror::Error;
 pub enum CoreError {
     #[error(
         "failed to load PDFium library (tried: {tried_list}). \
-         Download a full libpdfium.so from https://github.com/bblanchon/pdfium-binaries/releases \
-         (or install your distro's pdfium package) and set PDFIUM_LIB_PATH=/path/to/libpdfium.so \
-         (note: LibreOffice's libpdfiumlo.so is a stripped build missing FPDF_ImportPagesByIndex). \
-         Detail: {detail}",
+         Download a full PDFium binary (libpdfium.so on Linux / pdfium.dll on Windows) from \
+         https://github.com/bblanchon/pdfium-binaries/releases \
+         or set PDFIUM_LIB_PATH to its path. Detail: {detail}",
         tried_list = .tried.join(", ")
     )]
     PdfiumNotFound { tried: Vec<String>, detail: String },

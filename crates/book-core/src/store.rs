@@ -476,66 +476,127 @@ impl ReaderStore {
     }
 }
 
-/// Resolve the XDG-compliant data directory (`$XDG_DATA_HOME/bifolia`).
+/// Resolve the platform-standard data directory:
+/// - Windows: `%LOCALAPPDATA%\bifolia`
+/// - Linux/Unix: `$XDG_DATA_HOME/bifolia` (or `~/.local/share/bifolia`)
 pub fn default_data_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
-        && !xdg.trim().is_empty()
+    #[cfg(target_os = "windows")]
     {
-        return PathBuf::from(xdg).join("bifolia");
+        if let Some(local) = std::env::var_os("LOCALAPPDATA")
+            && !local.is_empty()
+        {
+            return PathBuf::from(local).join("bifolia");
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE")
+            && !profile.is_empty()
+        {
+            return PathBuf::from(profile)
+                .join("AppData")
+                .join("Local")
+                .join("bifolia");
+        }
+        return PathBuf::from("bifolia");
     }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
+
+    #[cfg(not(target_os = "windows"))]
     {
-        return PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("bifolia");
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return PathBuf::from(xdg).join("bifolia");
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("bifolia");
+        }
+        PathBuf::from("bifolia")
     }
-    PathBuf::from("bifolia")
 }
 
-/// Resolve the XDG-compliant config directory (`$XDG_CONFIG_HOME/bifolia`).
+/// Resolve the platform-standard config directory:
+/// - Windows: `%APPDATA%\bifolia`
+/// - Linux/Unix: `$XDG_CONFIG_HOME/bifolia` (or `~/.config/bifolia`)
 pub fn default_config_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.trim().is_empty()
+    #[cfg(target_os = "windows")]
     {
-        return PathBuf::from(xdg).join("bifolia");
+        if let Some(roaming) = std::env::var_os("APPDATA")
+            && !roaming.is_empty()
+        {
+            return PathBuf::from(roaming).join("bifolia");
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE")
+            && !profile.is_empty()
+        {
+            return PathBuf::from(profile)
+                .join("AppData")
+                .join("Roaming")
+                .join("bifolia");
+        }
+        return PathBuf::from("bifolia");
     }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
+
+    #[cfg(not(target_os = "windows"))]
     {
-        return PathBuf::from(home).join(".config").join("bifolia");
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return PathBuf::from(xdg).join("bifolia");
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return PathBuf::from(home).join(".config").join("bifolia");
+        }
+        PathBuf::from("bifolia")
     }
-    PathBuf::from("bifolia")
 }
 
-/// Resolve the XDG-compliant local database path (`$XDG_DATA_HOME/bifolia/reader.db`).
+/// Resolve the local database path (`reader.db` inside [`default_data_dir`]).
 pub fn default_db_path() -> PathBuf {
     default_data_dir().join("reader.db")
 }
 
-/// Resolve the XDG-compliant config file path (`$XDG_CONFIG_HOME/bifolia/config.json`).
+/// Resolve the config file path (`config.json` inside [`default_config_dir`]).
 pub fn default_config_path() -> PathBuf {
     default_config_dir().join("config.json")
 }
 
 /// Legacy database path from before the Bifolia rebrand.
 pub fn legacy_db_path() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
-        && !xdg.trim().is_empty()
+    #[cfg(target_os = "windows")]
     {
-        return PathBuf::from(xdg).join("3d_book_reader").join("reader.db");
+        if let Some(local) = std::env::var_os("LOCALAPPDATA")
+            && !local.is_empty()
+        {
+            return PathBuf::from(local)
+                .join("3d_book_reader")
+                .join("reader.db");
+        }
+        return PathBuf::from("reader.db");
     }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
+
+    #[cfg(not(target_os = "windows"))]
     {
-        return PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("3d_book_reader")
-            .join("reader.db");
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return PathBuf::from(xdg).join("3d_book_reader").join("reader.db");
+        }
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("3d_book_reader")
+                .join("reader.db");
+        }
+        PathBuf::from("reader.db")
     }
-    PathBuf::from("reader.db")
 }
 
 /// Copy the legacy database (and any SQLite WAL/SHM sidecars) if the new DB doesn't exist yet.

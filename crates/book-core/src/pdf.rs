@@ -37,8 +37,8 @@ pub fn compute_file_sha256(path: &Path) -> Result<String> {
 
 /// Build ordered PDFium library candidate `(label, path)` pairs:
 /// 1. `PDFIUM_LIB_PATH` (if non-empty)
-/// 2. `<exe_dir>/libpdfium.so` (same directory as the running executable)
-/// 3. `<exe_dir>/../lib/bifolia/libpdfium.so` (sibling package lib directory)
+/// 2. `<exe_dir>/<platform_lib>` (`libpdfium.so` on Linux, `pdfium.dll` on Windows)
+/// 3. `<exe_dir>/../lib/bifolia/<platform_lib>` (non-Windows sibling package lib directory)
 pub fn pdfium_candidate_paths(
     env_path: Option<&str>,
     exe_path: Option<&Path>,
@@ -62,6 +62,7 @@ pub fn pdfium_candidate_paths(
         let same_dir = exe_dir.join(&lib_filename);
         candidates.push((same_dir.display().to_string(), same_dir));
 
+        #[cfg(not(target_os = "windows"))]
         if let Some(prefix_dir) = exe_dir.parent() {
             let pkg_lib = prefix_dir.join("lib").join("bifolia").join(&lib_filename);
             candidates.push((pkg_lib.display().to_string(), pkg_lib));
@@ -73,8 +74,8 @@ pub fn pdfium_candidate_paths(
 
 /// Bind to PDFium dynamically, trying in order:
 /// 1. `PDFIUM_LIB_PATH` environment variable
-/// 2. `<exe_dir>/libpdfium.so`
-/// 3. `<exe_dir>/../lib/bifolia/libpdfium.so`
+/// 2. `<exe_dir>/<platform_lib>` (`libpdfium.so` / `pdfium.dll`)
+/// 3. `<exe_dir>/../lib/bifolia/libpdfium.so` (Linux/non-Windows package layout)
 /// 4. System default dynamic linker paths (`Pdfium::bind_to_system_library`)
 pub fn load_pdfium() -> Result<Pdfium> {
     let env_val = std::env::var("PDFIUM_LIB_PATH").ok();
@@ -401,16 +402,33 @@ mod tests {
 
     #[test]
     fn pdfium_candidate_paths_follow_expected_precedence() {
-        let exe = Path::new("/usr/bin/bifolia");
-        let candidates = pdfium_candidate_paths(Some("/custom/libpdfium.so"), Some(exe));
+        let exe = if cfg!(target_os = "windows") {
+            Path::new(r"C:\Program Files\Bifolia\bifolia.exe")
+        } else {
+            Path::new("/usr/bin/bifolia")
+        };
+        let env_custom = if cfg!(target_os = "windows") {
+            r"C:\custom\pdfium.dll"
+        } else {
+            "/custom/libpdfium.so"
+        };
+        let candidates = pdfium_candidate_paths(Some(env_custom), Some(exe));
         let lib_name = Pdfium::pdfium_platform_library_name();
 
-        assert_eq!(candidates.len(), 3);
-        assert_eq!(candidates[0].1, PathBuf::from("/custom/libpdfium.so"));
-        assert_eq!(candidates[1].1, PathBuf::from("/usr/bin").join(&lib_name));
-        assert_eq!(
-            candidates[2].1,
-            PathBuf::from("/usr/lib/bifolia").join(&lib_name)
-        );
+        assert_eq!(candidates[0].1, PathBuf::from(env_custom));
+        if cfg!(target_os = "windows") {
+            assert_eq!(candidates.len(), 2);
+            assert_eq!(
+                candidates[1].1,
+                PathBuf::from(r"C:\Program Files\Bifolia").join(&lib_name)
+            );
+        } else {
+            assert_eq!(candidates.len(), 3);
+            assert_eq!(candidates[1].1, PathBuf::from("/usr/bin").join(&lib_name));
+            assert_eq!(
+                candidates[2].1,
+                PathBuf::from("/usr/lib/bifolia").join(&lib_name)
+            );
+        }
     }
 }

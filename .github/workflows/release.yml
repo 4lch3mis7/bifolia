@@ -14,7 +14,7 @@ env:
   PDFIUM_TAG: chromium/8206
 
 jobs:
-  release-linux-x86_64:
+  build-linux:
     name: Build & Package (Linux x86_64)
     runs-on: ubuntu-latest
     steps:
@@ -130,13 +130,108 @@ jobs:
           cargo deb -p book-app --no-build --output dist/
           cargo generate-rpm --package crates/book-app --output dist/
 
-      - name: Generate SHA256SUMS.txt
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: dist/*
+
+  build-windows:
+    name: Build & Package (Windows x86_64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Download PDFium (${{ env.PDFIUM_TAG }})
+        shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force -Path target/pdfium-win | Out-Null
+          $encodedTag = $env:PDFIUM_TAG -replace '/', '%2F'
+          $tgz = "target/pdfium-win-x64.tgz"
+          Invoke-WebRequest -Uri "https://github.com/bblanchon/pdfium-binaries/releases/download/$encodedTag/pdfium-win-x64.tgz" -OutFile $tgz
+          tar -xzf $tgz -C target/pdfium-win
+          if (!(Test-Path "target/pdfium-win/bin/pdfium.dll")) {
+            throw "pdfium.dll not found in extracted archive"
+          }
+
+      - name: Build release binary
+        run: cargo build --release -p book-app
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          if ($env:GITHUB_REF_TYPE -ne "tag") {
+            $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+            $ver = ($meta.packages | Where-Object { $_.name -eq "book-app" }).version
+            $tag = "v$ver"
+          }
+          $cleanVer = $tag -replace '^v', ''
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$cleanVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Package portable ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $stage = "dist/bifolia-${{ steps.meta.outputs.tag }}-x86_64-windows"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/release/bifolia.exe" "$stage/bifolia.exe"
+          Copy-Item "target/pdfium-win/bin/pdfium.dll" "$stage/pdfium.dll"
+          Copy-Item "LICENSE" "$stage/LICENSE"
+          Copy-Item "THIRD_PARTY_LICENSES.md" "$stage/THIRD_PARTY_LICENSES.md"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/bifolia-${{ steps.meta.outputs.tag }}-x86_64-windows.zip" -Force
+          Remove-Item -Recurse -Force $stage
+
+      - name: Package Windows installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $defaultPath = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultPath) {
+              $iscc = $defaultPath
+            } else {
+              choco install innosetup -y --no-progress
+              $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+            }
+          }
+          & $iscc "/DAppVersion=${{ steps.meta.outputs.version }}" "packaging\windows\bifolia.iss"
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: dist/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-linux, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Collect artifacts & generate SHA256SUMS.txt
+        run: |
+          mkdir -p dist
+          cp -v artifacts/dist-linux/* dist/
+          cp -v artifacts/dist-windows/* dist/
           (cd dist && sha256sum ./* > SHA256SUMS.txt)
           ls -lh dist/
 
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Attach artifacts to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true

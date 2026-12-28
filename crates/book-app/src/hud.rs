@@ -1166,9 +1166,9 @@ fn draw_recent_books_modal(
                                 for book in recent_books {
                                     let exists = std::path::Path::new(&book.path).is_file();
                                     let title = if book.title.trim().is_empty() {
-                                        book.path
-                                            .rsplit('/')
-                                            .next()
+                                        std::path::Path::new(&book.path)
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
                                             .unwrap_or(&book.path)
                                             .to_string()
                                     } else {
