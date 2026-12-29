@@ -73,7 +73,7 @@ pub struct RecentBook {
     pub opened_at: String,
 }
 
-/// Persisted user preferences stored under `$XDG_CONFIG_HOME/bifolia/config.json` (or `%APPDATA%\bifolia`).
+/// Persisted user preferences stored in the platform config directory (`config.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -425,6 +425,7 @@ impl ReaderStore {
 
 /// Resolve the platform-standard data directory:
 /// - Windows: `%LOCALAPPDATA%\bifolia`
+/// - macOS: `~/Library/Application Support/bifolia`
 /// - Linux/Unix: `$XDG_DATA_HOME/bifolia` (or `~/.local/share/bifolia`)
 pub fn default_data_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
@@ -445,7 +446,20 @@ pub fn default_data_dir() -> PathBuf {
         PathBuf::from("bifolia")
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME")
+            && !home.is_empty()
+        {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("bifolia");
+        }
+        PathBuf::from("bifolia")
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
             && !xdg.trim().is_empty()
@@ -466,6 +480,7 @@ pub fn default_data_dir() -> PathBuf {
 
 /// Resolve the platform-standard config directory:
 /// - Windows: `%APPDATA%\bifolia`
+/// - macOS: `~/Library/Application Support/bifolia`
 /// - Linux/Unix: `$XDG_CONFIG_HOME/bifolia` (or `~/.config/bifolia`)
 pub fn default_config_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
@@ -486,7 +501,20 @@ pub fn default_config_dir() -> PathBuf {
         PathBuf::from("bifolia")
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME")
+            && !home.is_empty()
+        {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("bifolia");
+        }
+        PathBuf::from("bifolia")
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
             && !xdg.trim().is_empty()
@@ -526,7 +554,21 @@ pub fn legacy_db_path() -> PathBuf {
         PathBuf::from("reader.db")
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME")
+            && !home.is_empty()
+        {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("3d_book_reader")
+                .join("reader.db");
+        }
+        PathBuf::from("reader.db")
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
             && !xdg.trim().is_empty()

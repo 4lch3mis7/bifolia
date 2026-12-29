@@ -9,6 +9,12 @@ use egui::{
 
 use crate::settings::{CameraState, ReadingSettings};
 
+const MOD_KEY: &str = if cfg!(target_os = "macos") {
+    "Cmd"
+} else {
+    "Ctrl"
+};
+
 /// Mutually exclusive floating overlays controlled from the top bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveOverlay {
@@ -699,7 +705,7 @@ pub fn build_hud(
                     }
                     if ui
                         .selectable_label(hud.is_overlay_open(ActiveOverlay::Find), "Find")
-                        .on_hover_text("Search document (Ctrl+F)")
+                        .on_hover_text(format!("Search document ({MOD_KEY}+F)"))
                         .clicked()
                         && let Some(action) = hud.toggle_overlay(ActiveOverlay::Find)
                     {
@@ -769,7 +775,7 @@ pub fn build_hud(
                                 )
                                 .frame(false),
                             )
-                            .on_hover_text("Click to jump to page (Ctrl+G)");
+                            .on_hover_text(format!("Click to jump to page ({MOD_KEY}+G)"));
                         if resp.clicked()
                             && page_count > 0
                             && let Some(action) = hud.open_goto_page(current_page)
@@ -1488,14 +1494,14 @@ fn draw_settings_panel(
     ui.label(RichText::new("Shortcuts").strong());
     ui.small("Left / Right / Space / Shift+Space : Turn spread");
     ui.small("Up / Down : Camera tilt");
-    ui.small("Ctrl+F : Find in book");
-    ui.small("Ctrl+G : Go to page");
+    ui.small(format!("{MOD_KEY}+F : Find in book"));
+    ui.small(format!("{MOD_KEY}+G : Go to page"));
     ui.small("B : Toggle bookmark");
     ui.small("L : Cycle reading mood");
-    ui.small("Pinch / Ctrl+Wheel / + / - / 0 : Zoom");
+    ui.small(format!("Pinch / {MOD_KEY}+Wheel / + / - / 0 : Zoom"));
     ui.small("F1 : Lock / unlock HUD");
     ui.small("Esc : Cancel / close / reset zoom");
-    ui.small("Ctrl+Q : Quit");
+    ui.small(format!("{MOD_KEY}+Q : Quit"));
 }
 
 fn draw_recent_books_modal(

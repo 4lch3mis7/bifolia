@@ -11,7 +11,7 @@ Bifolia bundles or dynamically loads the following third-party components in add
 
 ## PDFium (Dynamically Loaded at Runtime)
 
-- **Library:** `libpdfium.so` (not bundled in this repository)
+- **Library:** `libpdfium.so` / `pdfium.dll` / `libpdfium.dylib` (not bundled in this repository)
 - **Upstream:** https://pdfium.googlesource.com/pdfium/ (prebuilt binaries: https://github.com/bblanchon/pdfium-binaries/releases)
 - **License:** BSD-3-Clause
 

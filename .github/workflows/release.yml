@@ -212,9 +212,71 @@ jobs:
           name: dist-windows
           path: dist/*
 
+  build-macos:
+    name: Build & Package (macOS Universal)
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Download PDFium (${{ env.PDFIUM_TAG }})
+        run: |
+          mkdir -p target/pdfium-mac
+          ENCODED_TAG="${PDFIUM_TAG//\//%2F}"
+          curl -fsSL "https://github.com/bblanchon/pdfium-binaries/releases/download/${ENCODED_TAG}/pdfium-mac-univ.tgz" \
+            | tar -xz -C target/pdfium-mac
+          test -f target/pdfium-mac/lib/libpdfium.dylib
+
+      - name: Build universal release binary
+        run: |
+          cargo build --release -p book-app --target aarch64-apple-darwin
+          cargo build --release -p book-app --target x86_64-apple-darwin
+          mkdir -p target/universal-release
+          lipo -create \
+            target/aarch64-apple-darwin/release/bifolia \
+            target/x86_64-apple-darwin/release/bifolia \
+            -output target/universal-release/bifolia
+          chmod 755 target/universal-release/bifolia
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+            TAG="v$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(p["version"] for p in d["packages"] if p["name"]=="book-app"))')"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Package .app bundle and DMG
+        run: |
+          ./packaging/macos/package.sh \
+            target/universal-release/bifolia \
+            target/pdfium-mac/lib/libpdfium.dylib \
+            "${{ steps.meta.outputs.version }}" \
+            "${{ steps.meta.outputs.tag }}" \
+            dist
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: dist/*
+
   publish:
     name: Publish GitHub Release
-    needs: [build-linux, build-windows]
+    needs: [build-linux, build-windows, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -228,6 +290,7 @@ jobs:
           mkdir -p dist
           cp -v artifacts/dist-linux/* dist/
           cp -v artifacts/dist-windows/* dist/
+          cp -v artifacts/dist-macos/* dist/
           (cd dist && sha256sum ./* > SHA256SUMS.txt)
           ls -lh dist/
 

@@ -6,7 +6,7 @@ use thiserror::Error;
 pub enum CoreError {
     #[error(
         "failed to load PDFium library (tried: {tried_list}). \
-         Download a full PDFium binary (libpdfium.so on Linux / pdfium.dll on Windows) from \
+         Download a full PDFium binary (libpdfium.so on Linux / pdfium.dll on Windows / libpdfium.dylib on macOS) from \
          https://github.com/bblanchon/pdfium-binaries/releases \
          or set PDFIUM_LIB_PATH to its path. Detail: {detail}",
         tried_list = .tried.join(", ")

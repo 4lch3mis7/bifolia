@@ -14,7 +14,7 @@ A local-only, privacy-first 3D PDF book reader written in Rust (`wgpu` + `egui` 
 
 ## Install
 
-Prebuilt **Linux** and **Windows** releases (with `libpdfium.so` / `pdfium.dll` bundled—no environment variables required) are available on the [Releases page](https://github.com/4lch3mis7/bifolia/releases/latest).
+Prebuilt **Linux**, **Windows**, and **macOS** releases (with `libpdfium.so` / `pdfium.dll` / `libpdfium.dylib` bundled—no environment variables required) are available on the [Releases page](https://github.com/4lch3mis7/bifolia/releases/latest).
 
 ### Linux — AppImage (Universal)
 
@@ -60,13 +60,24 @@ xdg-mime default bifolia.desktop application/pdf
 
 > **SmartScreen note:** Unsigned Windows releases may trigger a Defender SmartScreen warning on first launch (*More info → Run anyway*). You can verify any download against `SHA256SUMS.txt` on the Releases page.
 
+### macOS (Universal: Apple Silicon & Intel)
+
+- Download `bifolia-v<version>-universal-macos.dmg` *(available starting with the next release)*, open it, and drag **Bifolia.app** into **Applications**.
+- Launch Bifolia and open a PDF via **Open PDF...** (or pressing `O`), drag-and-drop onto the window, or run `/Applications/Bifolia.app/Contents/MacOS/bifolia "/path/to/book.pdf"` from Terminal.
+
+> **Gatekeeper note:** Ad-hoc signed macOS releases are not notarized by Apple and may trigger a "damaged" or "unverified developer" prompt on first launch. After moving `Bifolia.app` to `/Applications`, clear the quarantine attribute once:
+> ```bash
+> xattr -dr com.apple.quarantine /Applications/Bifolia.app
+> ```
+> You can verify any download against `SHA256SUMS.txt` on the Releases page.
+
 ## Usage
 
 - Launch `bifolia` with no arguments to open the **Recent Books** screen, drag and drop any `.pdf` onto the window, or pass a file from the terminal:
   ```bash
   bifolia "/path/to/book.pdf" --page 42
   ```
-- Supports DRM-free PDFs on Linux (Wayland/X11, Vulkan) and Windows (DirectX 12 / Vulkan).
+- Supports DRM-free PDFs on Linux (Wayland/X11, Vulkan), Windows (DirectX 12 / Vulkan), and macOS (Metal).
 
 ## Shortcuts & Gestures
 
@@ -76,26 +87,27 @@ xdg-mime default bifolia.desktop application/pdf
 | Two-finger horizontal swipe (touchpad) | Scrub & turn 3D page (always, even when zoomed in) |
 | Two-finger vertical swipe (touchpad) | Pan vertically when zoomed in (no-op at 100%) |
 | Click left / right fanned fore-edge | Jump proportionally into the book |
-| `Pinch` / `Ctrl+Wheel` / `+` / `-` / `0` | Optical FOV zoom toward cursor & reset |
+| `Pinch` / `Ctrl+Wheel` (`Cmd+Wheel`) / `+` / `-` / `0` | Optical FOV zoom toward cursor & reset |
 | Drag / Right or Middle drag (when zoomed) | Pan across zoomed spread |
-| `Ctrl+F` (`Enter` / `Shift+Enter`) | Find text in book & step through matches |
-| `Ctrl+G` | Go to page number |
+| `Ctrl+F` (`Cmd+F`) (`Enter` / `Shift+Enter`) | Find text in book & step through matches |
+| `Ctrl+G` (`Cmd+G`) | Go to page number |
 | `B` | Toggle bookmark for current spread |
 | `L` | Cycle `ReadingMood` (`WarmStudy` / `EveningLamp` / `Daylight`) |
 | `O` | Open PDF |
 | `F1` | Pin / toggle HUD visibility |
 | `Esc` | Cancel drag / close open popover / reset zoom (never quits) |
-| `Ctrl+Q` | Quit Bifolia |
+| `Ctrl+Q` (`Cmd+Q`) | Quit Bifolia |
 
 ## Build from Source
 
 Bifolia dynamically loads PDFium at runtime and checks these locations in order:
 1. `PDFIUM_LIB_PATH` environment variable (if set)
-2. Same directory as the `bifolia` executable (`libpdfium.so` / `pdfium.dll`)
-3. Sibling package lib directory on Linux (`../lib/bifolia/libpdfium.so`)
-4. System default library search paths
+2. Same directory as the `bifolia` executable (`libpdfium.so` / `pdfium.dll` / `libpdfium.dylib`)
+3. Sibling `Frameworks` directory on macOS (`../Frameworks/libpdfium.dylib`, standard `.app` bundle layout)
+4. Sibling package lib directory on Linux/Unix (`../lib/bifolia/libpdfium.so` or `libpdfium.dylib`)
+5. System default library search paths
 
-Download the matching release from [bblanchon/pdfium-binaries](https://github.com/bblanchon/pdfium-binaries/releases) (`lib/libpdfium.so` on Linux, `bin/pdfium.dll` on Windows), then build:
+Download the matching release from [bblanchon/pdfium-binaries](https://github.com/bblanchon/pdfium-binaries/releases) (`lib/libpdfium.so` on Linux, `bin/pdfium.dll` on Windows, `lib/libpdfium.dylib` on macOS), then build:
 
 ```bash
 cargo build --release -p book-app
@@ -120,6 +132,7 @@ update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
 - **100% local storage:**
   - **Linux:** `$XDG_CONFIG_HOME/bifolia/config.json` and `$XDG_DATA_HOME/bifolia/reader.db`
   - **Windows:** `%APPDATA%\bifolia\config.json` and `%LOCALAPPDATA%\bifolia\reader.db`
+  - **macOS:** `~/Library/Application Support/bifolia/config.json` and `~/Library/Application Support/bifolia/reader.db`
 - All UI assets, endpaper textures, and fallback देवनागरी fonts (`assets/fonts/NotoSerifDevanagari-Regular.ttf`) are embedded offline in the binary.
 
 ## Licenses
