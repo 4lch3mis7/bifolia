@@ -55,7 +55,7 @@ xdg-mime default bifolia.desktop application/pdf
 
 ### Windows (`x86_64`)
 
-- **Installer (recommended):** Download and run `bifolia-v0.3.0-x86_64-windows-setup.exe` for Start Menu integration and optional `.pdf` "Open with" registration (supports per-user installation without admin privileges).
+- **Installer (recommended):** Download and run `bifolia-v0.3.0-x86_64-setup.exe` for Start Menu integration and optional `.pdf` "Open with" registration (supports per-user installation without admin privileges).
 - **Portable:** Download and extract `bifolia-v0.3.0-x86_64-windows.zip`, then launch `bifolia.exe` (keep `pdfium.dll` in the same folder).
 
 > **SmartScreen note:** Unsigned Windows releases may trigger a Defender SmartScreen warning on first launch (*More info → Run anyway*). You can verify any download against `SHA256SUMS.txt` on the Releases page.
