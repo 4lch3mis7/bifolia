@@ -2,6 +2,10 @@
 
 A local-only, privacy-first 3D PDF book reader written in Rust (`wgpu` + `egui` + `pdfium-render`).
 
+<p align="center">
+  <img src="docs/preview.gif" alt="Bifolia 3D PDF reader preview showing botanical endpaper, 3D page curl, and multiply-blended highlighting" width="840" />
+</p>
+
 ## Features
 
 - **Tactile 3D book anatomy:** Curved resting pages, shader-driven dual-sided page curl with soft PCF shadows, beveled leather hardcover overhang, tucked headband/tailband, and Archive.org-style fanned fore-edges with proportional click-to-jump.

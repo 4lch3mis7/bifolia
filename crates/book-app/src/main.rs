@@ -3,6 +3,8 @@
     windows_subsystem = "windows"
 )]
 
+#[cfg(feature = "demo-capture")]
+mod demo;
 mod gesture;
 mod hud;
 mod mesh;
@@ -3694,6 +3696,22 @@ fn translate_egui_cursor(cursor_icon: egui::CursorIcon) -> Option<CursorIcon> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(feature = "demo-capture")]
+    {
+        let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        if raw_args.get(1).and_then(|a| a.to_str()) == Some("--capture-demo") {
+            if raw_args.len() != 4 {
+                anyhow::bail!("usage: bifolia --capture-demo <output_dir> <pdf_path>");
+            }
+            env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+                .init();
+            return demo::run_demo_capture(
+                PathBuf::from(&raw_args[2]),
+                PathBuf::from(&raw_args[3]),
+            );
+        }
+    }
+
     let cli = parse_cli_args(std::env::args_os())?;
     if cli.show_help {
         print_help();

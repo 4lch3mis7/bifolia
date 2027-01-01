@@ -166,7 +166,11 @@ struct PageDrawSlot {
 
 /// 3D `wgpu` renderer with wooden desk, dynamic page stacks, and WGSL page-curl shader.
 pub struct BookRenderer {
-    surface: wgpu::Surface<'static>,
+    surface: Option<wgpu::Surface<'static>>,
+    #[cfg(feature = "demo-capture")]
+    offscreen_tex: Option<wgpu::Texture>,
+    #[cfg(feature = "demo-capture")]
+    offscreen_view: Option<wgpu::TextureView>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
@@ -238,18 +242,32 @@ const GRID_SUBDIVISIONS: u32 = 48;
 impl BookRenderer {
     pub fn new(window: Arc<Window>) -> Result<Self> {
         let size = window.inner_size();
+        Self::init_internal(Some(window), size.width.max(1), size.height.max(1))
+    }
+
+    #[cfg(feature = "demo-capture")]
+    pub fn new_offscreen(width: u32, height: u32) -> Result<Self> {
+        Self::init_internal(None, width.max(1), height.max(1))
+    }
+
+    fn init_internal(window: Option<Arc<Window>>, width: u32, height: u32) -> Result<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
 
-        let surface = instance
-            .create_surface(window)
-            .context("failed to create wgpu surface")?;
+        let surface = match window {
+            Some(win) => Some(
+                instance
+                    .create_surface(win)
+                    .context("failed to create wgpu surface")?,
+            ),
+            None => None,
+        };
 
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
+            compatible_surface: surface.as_ref(),
             force_fallback_adapter: false,
             apply_limit_buckets: false,
         }))
@@ -267,42 +285,80 @@ impl BookRenderer {
         }))
         .context("failed to request GPU device")?;
 
-        let surface_caps = surface.get_capabilities(&adapter);
-        let surface_format = surface_caps
-            .formats
-            .iter()
-            .copied()
-            .find(wgpu::TextureFormat::is_srgb)
-            .or_else(|| surface_caps.formats.first().copied())
-            .ok_or_else(|| anyhow!("surface reported no supported texture formats"))?;
+        let (config, _is_offscreen) = if let Some(ref surf) = surface {
+            let surface_caps = surf.get_capabilities(&adapter);
+            let surface_format = surface_caps
+                .formats
+                .iter()
+                .copied()
+                .find(wgpu::TextureFormat::is_srgb)
+                .or_else(|| surface_caps.formats.first().copied())
+                .ok_or_else(|| anyhow!("surface reported no supported texture formats"))?;
 
-        let present_mode = if surface_caps
-            .present_modes
-            .contains(&wgpu::PresentMode::AutoVsync)
-        {
-            wgpu::PresentMode::AutoVsync
+            let present_mode = if surface_caps
+                .present_modes
+                .contains(&wgpu::PresentMode::AutoVsync)
+            {
+                wgpu::PresentMode::AutoVsync
+            } else {
+                wgpu::PresentMode::Fifo
+            };
+
+            let alpha_mode = surface_caps
+                .alpha_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::CompositeAlphaMode::Opaque);
+
+            let cfg = wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format: surface_format,
+                width,
+                height,
+                present_mode,
+                alpha_mode,
+                view_formats: vec![],
+                desired_maximum_frame_latency: 2,
+                color_space: wgpu::SurfaceColorSpace::default(),
+            };
+            surf.configure(&device, &cfg);
+            (cfg, false)
         } else {
-            wgpu::PresentMode::Fifo
+            let cfg = wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                width,
+                height,
+                present_mode: wgpu::PresentMode::Fifo,
+                alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+                view_formats: vec![],
+                desired_maximum_frame_latency: 1,
+                color_space: wgpu::SurfaceColorSpace::default(),
+            };
+            (cfg, true)
         };
 
-        let alpha_mode = surface_caps
-            .alpha_modes
-            .first()
-            .copied()
-            .unwrap_or(wgpu::CompositeAlphaMode::Opaque);
-
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: surface_format,
-            width: size.width.max(1),
-            height: size.height.max(1),
-            present_mode,
-            alpha_mode,
-            view_formats: vec![],
-            desired_maximum_frame_latency: 2,
-            color_space: wgpu::SurfaceColorSpace::default(),
+        #[cfg(feature = "demo-capture")]
+        let (offscreen_tex, offscreen_view) = if _is_offscreen {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("demo_offscreen_target"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: config.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            (Some(tex), Some(view))
+        } else {
+            (None, None)
         };
-        surface.configure(&device, &config);
 
         let depth_view = create_depth_view(&device, config.width, config.height, MSAA_SAMPLES);
         let hdr_msaa_view = create_hdr_view(&device, config.width, config.height, MSAA_SAMPLES);
@@ -1022,6 +1078,10 @@ impl BookRenderer {
 
         Ok(Self {
             surface,
+            #[cfg(feature = "demo-capture")]
+            offscreen_tex,
+            #[cfg(feature = "demo-capture")]
+            offscreen_view,
             device,
             queue,
             config,
@@ -1080,7 +1140,9 @@ impl BookRenderer {
         }
         self.config.width = width;
         self.config.height = height;
-        self.surface.configure(&self.device, &self.config);
+        if let Some(ref surf) = self.surface {
+            surf.configure(&self.device, &self.config);
+        }
         self.depth_view = create_depth_view(&self.device, width, height, MSAA_SAMPLES);
         self.hdr_msaa_view = create_hdr_view(&self.device, width, height, MSAA_SAMPLES);
         self.hdr_resolve_view = create_hdr_view(&self.device, width, height, 1);
@@ -1320,6 +1382,108 @@ impl BookRenderer {
         self.solid_index_count = idxs.len() as u32;
     }
 
+    #[cfg(feature = "demo-capture")]
+    pub fn render_to_rgba(
+        &mut self,
+        frame: &BookFrame,
+        egui_jobs: &[egui::ClippedPrimitive],
+        egui_textures: &mut egui::TexturesDelta,
+        pixels_per_point: f32,
+    ) -> Result<Vec<u8>> {
+        let Some(ref offscreen_tex) = self.offscreen_tex else {
+            return Err(anyhow!("renderer was not created in offscreen mode"));
+        };
+        let Some(ref offscreen_view) = self.offscreen_view else {
+            return Err(anyhow!("renderer missing offscreen view"));
+        };
+        let color_view = offscreen_view.clone();
+        let offscreen_tex = offscreen_tex.clone();
+
+        for (id, deltas) in egui_textures.set.drain() {
+            for image_delta in &deltas {
+                self.egui_renderer
+                    .update_texture(&self.device, &self.queue, id, image_delta);
+            }
+        }
+        let to_free: Vec<_> = egui_textures.free.drain().collect();
+
+        let (width, height) = (self.config.width, self.config.height);
+        let unpadded_bpr = width * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+        let buffer_size = u64::from(padded_bpr) * u64::from(height);
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("demo_readback_buffer"),
+            size: buffer_size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("demo_capture_encoder"),
+            });
+        self.encode_render_passes(
+            &mut encoder,
+            &color_view,
+            frame,
+            egui_jobs,
+            pixels_per_point,
+        );
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &offscreen_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        for id in &to_free {
+            self.egui_renderer.free_texture(id);
+        }
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        rx.recv()
+            .context("staging buffer map channel closed")?
+            .context("failed to map offscreen readback buffer")?;
+
+        let mapped = slice
+            .get_mapped_range()
+            .context("failed to read mapped offscreen buffer")?;
+        let mut out = Vec::with_capacity((unpadded_bpr * height) as usize);
+        for row in 0..height as usize {
+            let start = row * padded_bpr as usize;
+            let end = start + unpadded_bpr as usize;
+            out.extend_from_slice(&mapped[start..end]);
+        }
+        drop(mapped);
+        staging.unmap();
+        Ok(out)
+    }
+
     pub fn render(
         &mut self,
         frame: &BookFrame,
@@ -1337,7 +1501,14 @@ impl BookRenderer {
         }
         let to_free: Vec<_> = egui_textures.free.drain().collect();
 
-        let frame_tex = match self.surface.get_current_texture() {
+        let Some(ref surf) = self.surface else {
+            for id in &to_free {
+                self.egui_renderer.free_texture(id);
+            }
+            return RenderOutcome::Rendered;
+        };
+
+        let frame_tex = match surf.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(tex)
             | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
@@ -1359,6 +1530,36 @@ impl BookRenderer {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("book3d encoder"),
+            });
+        self.encode_render_passes(
+            &mut encoder,
+            &color_view,
+            frame,
+            egui_jobs,
+            pixels_per_point,
+        );
+
+        for id in &to_free {
+            self.egui_renderer.free_texture(id);
+        }
+
+        self.queue.submit(std::iter::once(encoder.finish()));
+        self.queue.present(frame_tex);
+        RenderOutcome::Rendered
+    }
+
+    fn encode_render_passes(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        color_view: &wgpu::TextureView,
+        frame: &BookFrame,
+        egui_jobs: &[egui::ClippedPrimitive],
+        pixels_per_point: f32,
+    ) {
         let page_w = (PAGE_HEIGHT * frame.page_aspect.clamp(0.5, 1.4)).clamp(0.85, 1.85);
         // Sub-linear book thickness + horizontal fore-edge fan (Archive.org style).
         // Ensure left == 0 on inside-front-cover spread and right == 0 on back cover when resting.
@@ -1565,12 +1766,6 @@ impl BookRenderer {
             )
         });
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("book3d encoder"),
-            });
-
         let screen_descriptor = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [self.config.width.max(1), self.config.height.max(1)],
             pixels_per_point: pixels_per_point.max(0.5),
@@ -1578,7 +1773,7 @@ impl BookRenderer {
         self.egui_renderer.update_buffers(
             &self.device,
             &self.queue,
-            &mut encoder,
+            encoder,
             egui_jobs,
             &screen_descriptor,
         );
@@ -1686,7 +1881,7 @@ impl BookRenderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("post_process pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &color_view,
+                    view: color_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -1709,7 +1904,7 @@ impl BookRenderer {
             let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("egui_hud pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &color_view,
+                    view: color_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Load,
@@ -1726,14 +1921,6 @@ impl BookRenderer {
             self.egui_renderer
                 .render(&mut static_pass, egui_jobs, &screen_descriptor);
         }
-
-        for id in &to_free {
-            self.egui_renderer.free_texture(id);
-        }
-
-        self.queue.submit(std::iter::once(encoder.finish()));
-        self.queue.present(frame_tex);
-        RenderOutcome::Rendered
     }
 }
 
