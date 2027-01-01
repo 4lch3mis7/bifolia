@@ -6,6 +6,7 @@
 pub mod cache;
 pub mod document;
 pub mod error;
+pub mod highlight;
 pub mod ocr;
 pub mod pdf;
 pub mod store;
@@ -19,6 +20,9 @@ pub use document::{
     CharBox, Document, NormalizedRect, PageSize, SearchMatch, SpreadLayout, TextBox, TocEntry,
 };
 pub use error::{CoreError, Result};
+pub use highlight::{
+    HighlightAction, HighlightColor, HighlightUndoStack, TextHighlight, hit_test_highlight,
+};
 pub use ocr::{
     OCR_MAX_DIM_PX, OCR_MIN_CONF, OCR_TARGET_DPI, OcrCapabilities, PREFERRED_OCR_LANGS,
     detect_ocr_capabilities, encode_grayscale_png, ocr_render_dimensions, parse_tesseract_tsv,

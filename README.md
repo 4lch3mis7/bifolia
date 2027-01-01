@@ -7,7 +7,8 @@ A local-only, privacy-first 3D PDF book reader written in Rust (`wgpu` + `egui` 
 - **Tactile 3D book anatomy:** Curved resting pages, shader-driven dual-sided page curl with soft PCF shadows, beveled leather hardcover overhang, tucked headband/tailband, and Archive.org-style fanned fore-edges with proportional click-to-jump.
 - **Distraction-free auto-hiding HUD:** Top and bottom controls fade away automatically after brief inactivity while reading, with direct one-click `ToC` and `Bookmarks` popovers and a non-destructive `Esc` key.
 - **Curated lighting moods:** Cook-Torrance PBR shading over a dark walnut desk with ACES Filmic tone mapping, 4× MSAA, and three switchable `ReadingMood` presets (`WarmStudy`, `EveningLamp`, `Daylight`).
-- **Live 3D search & navigation:** Press `Ctrl+F` to search across the book with match highlights rendered directly on the active 3D spread, nested Table of Contents, and persistent bookmarks (`B`).
+- **Live 3D search, text selection, highlighting & navigation:** Press `Ctrl+F` (`Cmd+F`) to search across the book with match highlights rendered directly on the active 3D spread, switch between **Hand** (`V`), **Select** (`S`), and **Highlight** (`H`) modes (with multiply-blended `Ochre` / `Sage` / `Rosewood` / `Slate` / `Lavender` / `Apricot` ink tints and session undo/redo), nested Table of Contents, and persistent bookmarks (`B`).
+- **Optional offline OCR for scanned PDFs:** If `tesseract` is installed locally (zero FFI, zero network), Bifolia automatically falls back to open-spread OCR when using **Select** or **Highlight** on scanned/image-only pages and caches results in SQLite (`Settings → OCR Languages`).
 - **Natural touchpad & optical zoom:** Axis-locked two-finger horizontal page turns (including when zoomed in at full-width fit or at page edges), native pinch-to-zoom, and optical FOV zoom that keeps outer page edges free of parallax clipping.
 - **Botanical endpaper & Unicode / देवनागरी bookplate:** Embedded William Morris botanical endpaper paired with a beveled, customizable OpenType-shaped bookplate (`सा विद्या या विमुक्तये`, powered by `cosmic-text` and bundled `Noto Serif Devanagari`).
 - **Offline-first, zero telemetry:** Zero networking crates, no accounts, no analytics. Reading progress, recent books, and bookmarks stay strictly local in SQLite, keyed by each PDF's SHA-256 fingerprint.
@@ -89,13 +90,16 @@ xdg-mime default bifolia.desktop application/pdf
 | Click left / right fanned fore-edge | Jump proportionally into the book |
 | `Pinch` / `Ctrl+Wheel` (`Cmd+Wheel`) / `+` / `-` / `0` | Optical FOV zoom toward cursor & reset |
 | Drag / Right or Middle drag (when zoomed) | Pan across zoomed spread |
+| `V` / `S` / `H` | Switch **Hand** / **Select** / **Highlight** mode |
+| `Ctrl+C` (`Cmd+C`) | Copy selected text |
+| `Ctrl+Z` / `Ctrl+Shift+Z` (`Cmd+Z` / `Cmd+Shift+Z`) | Undo / Redo highlight edit |
 | `Ctrl+F` (`Cmd+F`) (`Enter` / `Shift+Enter`) | Find text in book & step through matches |
 | `Ctrl+G` (`Cmd+G`) | Go to page number |
 | `B` | Toggle bookmark for current spread |
 | `L` | Cycle `ReadingMood` (`WarmStudy` / `EveningLamp` / `Daylight`) |
 | `O` | Open PDF |
 | `F1` | Pin / toggle HUD visibility |
-| `Esc` | Cancel drag / close open popover / reset zoom (never quits) |
+| `Esc` | Cancel drag / dismiss popover or selection / return to Hand / reset zoom (never quits) |
 | `Ctrl+Q` (`Cmd+Q`) | Quit Bifolia |
 
 ## Build from Source

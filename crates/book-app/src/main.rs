@@ -23,14 +23,16 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use book_core::{
-    AppConfig, Bookmark, OcrCapabilities, PageCache, PageTextLayer, PendingSwitch, ReaderStore,
-    ReadingProgress, RecentBook, SearchMatch, TextPos, TextRect, TextSource, default_config_path,
-    detect_ocr_capabilities,
+    AppConfig, Bookmark, HighlightAction, HighlightColor, HighlightUndoStack, OcrCapabilities,
+    PageCache, PageTextLayer, PendingSwitch, ReaderStore, ReadingProgress, RecentBook, SearchMatch,
+    TextHighlight, TextPos, TextRect, TextSource, default_config_path, detect_ocr_capabilities,
+    hit_test_highlight,
 };
 use gesture::{GestureAction, SwipeDirection, TouchpadGesture};
 use glam::Vec2;
 use hud::{
-    ActiveOverlay, CursorMode, HudAction, HudState, build_hud, configure_fonts, configure_theme,
+    ActiveOverlay, CursorMode, HighlightPopover, HudAction, HudState, build_hud, configure_fonts,
+    configure_theme,
 };
 use ocr_worker::{OcrJob, OcrWorker};
 use overlay::{OverlayVertex, push_rect_quad};
@@ -175,6 +177,9 @@ struct ReaderState {
     cache: PageCache,
     spread_index: usize,
     bookmarks: Vec<Bookmark>,
+    highlights_by_page: HashMap<usize, Vec<TextHighlight>>,
+    undo_stack: HighlightUndoStack,
+    ink_highlights_dirty: bool,
     search_matches: Vec<SearchMatch>,
     active_search_idx: Option<usize>,
     search_in_flight: bool,
@@ -183,18 +188,98 @@ struct ReaderState {
 }
 
 impl ReaderState {
-    fn new(cache: PageCache, progress: ReadingProgress, bookmarks: Vec<Bookmark>) -> Self {
+    fn new(
+        cache: PageCache,
+        progress: ReadingProgress,
+        bookmarks: Vec<Bookmark>,
+        highlights: Vec<TextHighlight>,
+    ) -> Self {
         let clamped_spread = cache.layout().clamp_spread(progress.spread_index);
+        let mut highlights_by_page: HashMap<usize, Vec<TextHighlight>> = HashMap::new();
+        for hl in highlights {
+            highlights_by_page
+                .entry(hl.page_index)
+                .or_default()
+                .push(hl);
+        }
         Self {
             cache,
             spread_index: clamped_spread,
             bookmarks,
+            highlights_by_page,
+            undo_stack: HighlightUndoStack::new(),
+            ink_highlights_dirty: true,
             search_matches: Vec::new(),
             active_search_idx: None,
             search_in_flight: false,
             search_highlights_dirty: false,
             turn: None,
         }
+    }
+
+    /// Match the exact `(left, right, turn_front, turn_back)` page indices drawn by `build_frame`.
+    fn rendered_page_indices(
+        &self,
+    ) -> (Option<usize>, Option<usize>, Option<usize>, Option<usize>) {
+        let layout = self.cache.layout();
+        let (curr_left, curr_right) = layout.pages_for_spread(self.spread_index);
+        match self.turn {
+            None => (curr_left, curr_right, None, None),
+            Some(turn) => {
+                let (target_left, target_right) = layout.pages_for_spread(turn.target_spread);
+                match turn.direction {
+                    TurnDirection::Forward => (curr_left, target_right, curr_right, target_left),
+                    TurnDirection::Backward => (target_left, curr_right, target_right, curr_left),
+                }
+            }
+        }
+    }
+
+    fn insert_highlight_mem(&mut self, hl: TextHighlight) {
+        let list = self.highlights_by_page.entry(hl.page_index).or_default();
+        list.push(hl);
+        list.sort_by_key(|h| h.id);
+        self.ink_highlights_dirty = true;
+    }
+
+    fn remove_highlight_mem(&mut self, id: i64) -> Option<TextHighlight> {
+        let mut found = None;
+        let mut empty_page = None;
+        for (&page_idx, list) in self.highlights_by_page.iter_mut() {
+            if let Some(pos) = list.iter().position(|h| h.id == id) {
+                found = Some(list.remove(pos));
+                if list.is_empty() {
+                    empty_page = Some(page_idx);
+                }
+                break;
+            }
+        }
+        if let Some(page_idx) = empty_page {
+            self.highlights_by_page.remove(&page_idx);
+        }
+        if found.is_some() {
+            self.ink_highlights_dirty = true;
+        }
+        found
+    }
+
+    fn recolor_highlight_mem(&mut self, id: i64, color: HighlightColor) -> Option<HighlightColor> {
+        for list in self.highlights_by_page.values_mut() {
+            if let Some(hl) = list.iter_mut().find(|h| h.id == id) {
+                let prev = hl.color;
+                hl.color = color;
+                self.ink_highlights_dirty = true;
+                return Some(prev);
+            }
+        }
+        None
+    }
+
+    fn find_highlight(&self, id: i64) -> Option<&TextHighlight> {
+        self.highlights_by_page
+            .values()
+            .flat_map(|v| v.iter())
+            .find(|h| h.id == id)
     }
 
     fn current_pages(&self) -> (Option<usize>, Option<usize>) {
@@ -234,6 +319,7 @@ impl ReaderState {
             TurnDirection::Forward,
             self.spread_index + 1,
         ));
+        self.ink_highlights_dirty = true;
         true
     }
 
@@ -245,6 +331,7 @@ impl ReaderState {
             TurnDirection::Backward,
             self.spread_index - 1,
         ));
+        self.ink_highlights_dirty = true;
         true
     }
 
@@ -450,6 +537,9 @@ struct BookApp {
     selection_drag_origin: (f64, f64),
     selection_dirty: bool,
     copy_pill_pos: Option<egui::Pos2>,
+    highlight_popover: Option<HighlightPopover>,
+    hand_click_origin: Option<(f64, f64)>,
+    hand_click_moved: bool,
     last_click: Option<(Instant, (f64, f64), u8)>,
     has_cursor_pos: bool,
     applied_cursor: Option<CursorIcon>,
@@ -534,6 +624,9 @@ impl BookApp {
             selection_drag_origin: (0.0, 0.0),
             selection_dirty: false,
             copy_pill_pos: None,
+            highlight_popover: None,
+            hand_click_origin: None,
+            hand_click_moved: false,
             last_click: None,
             has_cursor_pos: false,
             applied_cursor: None,
@@ -641,24 +734,26 @@ impl BookApp {
 
     fn finalize_opened_book(&mut self, cache: PageCache, path: PathBuf, start_page: Option<usize>) {
         let sha = cache.metadata().sha256.clone();
-        let (mut progress, bookmarks) = if let Some(store) = self.store.as_ref() {
+        let (mut progress, bookmarks, highlights) = if let Some(store) = self.store.as_ref() {
             let p = store.load_progress(&sha).unwrap_or_default();
             let b = store.list_bookmarks(&sha).unwrap_or_default();
-            (p, b)
+            let h = store.list_highlights_for_book(&sha).unwrap_or_default();
+            (p, b, h)
         } else {
-            (ReadingProgress::default(), Vec::new())
+            (ReadingProgress::default(), Vec::new(), Vec::new())
         };
         if let Some(target_page) = start_page {
             let clamped_page = target_page.min(cache.metadata().page_count.saturating_sub(1));
             progress.spread_index = cache.layout().spread_for_page(clamped_page);
         }
         log::info!(
-            "opened '{}' ({} pages, sha256={}, restored spread={}, bookmarks={})",
+            "opened '{}' ({} pages, sha256={}, restored spread={}, bookmarks={}, highlights={})",
             path.display(),
             cache.metadata().page_count,
             &sha[..12.min(sha.len())],
             progress.spread_index,
             bookmarks.len(),
+            highlights.len(),
         );
         let title_for_bookplate = cache
             .metadata()
@@ -667,7 +762,7 @@ impl BookApp {
             .or_else(|| path.file_stem().and_then(|n| n.to_str()))
             .unwrap_or("Personal Library")
             .to_string();
-        let mut reader = ReaderState::new(cache, progress, bookmarks);
+        let mut reader = ReaderState::new(cache, progress, bookmarks, highlights);
         let last_page = reader.primary_page().unwrap_or(0);
         let page_count = reader.cache.metadata().page_count;
         if let Some(store) = self.store.as_ref() {
@@ -691,6 +786,7 @@ impl BookApp {
         self.bookplate_debounce_deadline = None;
         self.search_debounce_deadline = None;
         self.hovered_drop_file = None;
+        self.highlight_popover = None;
         self.clear_text_selection();
         self.hud.close_find();
         self.hud.close_overlay(hud::ActiveOverlay::Recent);
@@ -701,7 +797,7 @@ impl BookApp {
         self.bump_ocr_generation();
         self.camera.reset();
         self.request_current_spread();
-        if self.cursor_mode == CursorMode::Select {
+        if self.cursor_mode.uses_text_layer() {
             self.request_visible_text_layers();
             self.maybe_start_ocr_for_visible_spread();
         }
@@ -788,6 +884,9 @@ impl BookApp {
         self.settings.mood = self.settings.mood.next();
         self.app_config.reading_mood = self.settings.mood;
         self.save_app_config();
+        if let Some(reader) = self.reader.as_mut() {
+            reader.ink_highlights_dirty = true;
+        }
         if let Some(win) = self.window.as_ref() {
             win.request_redraw();
         }
@@ -1004,20 +1103,28 @@ impl BookApp {
     }
 
     fn set_cursor_mode(&mut self, mode: CursorMode) {
-        if self.cursor_mode == mode {
+        let prev = self.cursor_mode;
+        if prev == mode {
             return;
         }
         self.cursor_mode = mode;
         self.selecting = false;
         self.selection_drag_moved = false;
+        self.hand_click_origin = None;
+        self.hand_click_moved = false;
+        self.highlight_popover = None;
         self.last_click = None;
         self.force_cursor_sync = true;
-        if mode == CursorMode::Select {
+        self.clear_text_selection();
+        if let Some(reader) = self.reader.as_mut() {
+            reader.ink_highlights_dirty = true;
+        }
+        if mode.uses_text_layer() {
             self.fore_edge_hover = None;
+            // Preserve in-flight OCR when switching between Select and Highlight.
             self.request_visible_text_layers();
             self.maybe_start_ocr_for_visible_spread();
         } else {
-            self.clear_text_selection();
             self.bump_ocr_generation();
         }
         if let Some(win) = self.window.as_ref() {
@@ -1124,7 +1231,7 @@ impl BookApp {
             self.show_ocr_notice_once("Tesseract not found — OCR unavailable");
         }
 
-        if self.cursor_mode == CursorMode::Select {
+        if self.cursor_mode.uses_text_layer() {
             self.request_visible_text_layers();
             self.maybe_start_ocr_for_visible_spread();
         }
@@ -1189,10 +1296,11 @@ impl BookApp {
         }
     }
 
-    /// Strictly open-spread OCR trigger: runs only for visible spread pages when `Select` mode
-    /// is active, native extraction finished with `< 10` non-whitespace chars, and SQLite misses.
+    /// Strictly open-spread OCR trigger: runs only for visible spread pages when `Select`
+    /// or `Highlight` mode is active, native extraction finished with `< 10` non-whitespace
+    /// chars, and SQLite misses.
     fn maybe_start_ocr_for_visible_spread(&mut self) {
-        if self.cursor_mode != CursorMode::Select {
+        if !self.cursor_mode.uses_text_layer() {
             return;
         }
         let (pages, sha) = {
@@ -1370,6 +1478,403 @@ impl BookApp {
         self.selection_dirty = true;
     }
 
+    fn selection_spans_per_page(&mut self) -> Vec<(usize, Vec<TextRect>, String)> {
+        let Some(sel) = self.text_selection else {
+            return Vec::new();
+        };
+        if self.selecting && !self.selection_drag_moved {
+            return Vec::new();
+        }
+        let Some(reader) = self.reader.as_mut() else {
+            return Vec::new();
+        };
+        let (first, last) = if sel.anchor.page_index <= sel.focus.page_index {
+            (sel.anchor, sel.focus)
+        } else {
+            (sel.focus, sel.anchor)
+        };
+
+        let mut spans = Vec::new();
+        if first.page_index == last.page_index {
+            if let Some(layer) = reader.cache.get_text_layer(first.page_index) {
+                let rects = layer.range_rects(first.pos, last.pos);
+                let quote = layer.extract_text(first.pos, last.pos);
+                if !rects.is_empty() && !quote.trim().is_empty() {
+                    spans.push((first.page_index, rects, quote));
+                }
+            }
+        } else {
+            if let Some(layer1) = reader.cache.get_text_layer(first.page_index)
+                && let Some(page_end) = layer1.last_pos()
+            {
+                let rects = layer1.range_rects(first.pos, page_end);
+                let quote = layer1.extract_text(first.pos, page_end);
+                if !rects.is_empty() && !quote.trim().is_empty() {
+                    spans.push((first.page_index, rects, quote));
+                }
+            }
+            if let Some(layer2) = reader.cache.get_text_layer(last.page_index)
+                && let Some(page_start) = layer2.first_pos()
+            {
+                let rects = layer2.range_rects(page_start, last.pos);
+                let quote = layer2.extract_text(page_start, last.pos);
+                if !rects.is_empty() && !quote.trim().is_empty() {
+                    spans.push((last.page_index, rects, quote));
+                }
+            }
+        }
+        spans
+    }
+
+    fn flush_ink_highlights(&mut self) {
+        let (Some(renderer), Some(reader)) = (self.renderer.as_mut(), self.reader.as_mut()) else {
+            return;
+        };
+        let preview_active = self.cursor_mode == CursorMode::Highlight
+            && self.selecting
+            && self.selection_drag_moved
+            && self.text_selection.is_some();
+        if !reader.ink_highlights_dirty && !preview_active {
+            return;
+        }
+        reader.ink_highlights_dirty = false;
+
+        let (left_idx, right_idx, turn_f_idx, turn_b_idx) = reader.rendered_page_indices();
+        let mut left_preview_rects: Vec<TextRect> = Vec::new();
+        let mut right_preview_rects: Vec<TextRect> = Vec::new();
+
+        if preview_active && let Some(sel) = self.text_selection {
+            let (first, last) = if sel.anchor.page_index <= sel.focus.page_index {
+                (sel.anchor, sel.focus)
+            } else {
+                (sel.focus, sel.anchor)
+            };
+            if first.page_index == last.page_index {
+                if let Some(layer) = reader.cache.get_text_layer(first.page_index) {
+                    let rects = layer.range_rects(first.pos, last.pos);
+                    if left_idx == Some(first.page_index) {
+                        left_preview_rects = rects;
+                    } else if right_idx == Some(first.page_index) {
+                        right_preview_rects = rects;
+                    }
+                }
+            } else {
+                if let Some(l_idx) = left_idx
+                    && l_idx == first.page_index
+                    && let Some(layer) = reader.cache.get_text_layer(l_idx)
+                    && let Some(end) = layer.last_pos()
+                {
+                    left_preview_rects = layer.range_rects(first.pos, end);
+                }
+                if let Some(r_idx) = right_idx
+                    && r_idx == last.page_index
+                    && let Some(layer) = reader.cache.get_text_layer(r_idx)
+                    && let Some(start) = layer.first_pos()
+                {
+                    right_preview_rects = layer.range_rects(start, last.pos);
+                }
+            }
+        }
+
+        let color = self.app_config.highlight_color;
+        let left_preview =
+            (!left_preview_rects.is_empty()).then_some((color, left_preview_rects.as_slice()));
+        let right_preview =
+            (!right_preview_rects.is_empty()).then_some((color, right_preview_rects.as_slice()));
+
+        let empty: &[TextHighlight] = &[];
+        let left_committed = left_idx
+            .and_then(|i| reader.highlights_by_page.get(&i))
+            .map(Vec::as_slice)
+            .unwrap_or(empty);
+        let right_committed = right_idx
+            .and_then(|i| reader.highlights_by_page.get(&i))
+            .map(Vec::as_slice)
+            .unwrap_or(empty);
+        let turn_f_committed = turn_f_idx
+            .and_then(|i| reader.highlights_by_page.get(&i))
+            .map(Vec::as_slice)
+            .unwrap_or(empty);
+        let turn_b_committed = turn_b_idx
+            .and_then(|i| reader.highlights_by_page.get(&i))
+            .map(Vec::as_slice)
+            .unwrap_or(empty);
+
+        renderer.set_ink_highlights(
+            self.settings.mood,
+            left_committed,
+            left_preview,
+            right_committed,
+            right_preview,
+            turn_f_committed,
+            turn_b_committed,
+        );
+    }
+
+    fn commit_active_selection_as_highlight(&mut self) -> bool {
+        let spans = self.selection_spans_per_page();
+        if spans.is_empty() {
+            return false;
+        }
+        let color = self.app_config.highlight_color;
+        let Some(book_hash) = self
+            .reader
+            .as_ref()
+            .map(|r| r.cache.metadata().sha256.clone())
+        else {
+            return false;
+        };
+
+        let mut created = Vec::with_capacity(spans.len());
+        for (page_index, rects, quote_text) in spans {
+            let saved = if let Some(store) = self.store.as_ref() {
+                match store.add_highlight(&book_hash, page_index, color, &rects, &quote_text) {
+                    Ok(hl) => Some(hl),
+                    Err(err) => {
+                        log::warn!("failed to save highlight to SQLite: {err}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(hl) = saved {
+                if let Some(reader) = self.reader.as_mut() {
+                    reader.insert_highlight_mem(hl.clone());
+                }
+                created.push(hl);
+            }
+        }
+
+        if !created.is_empty() {
+            if let Some(reader) = self.reader.as_mut() {
+                reader.undo_stack.push(HighlightAction::Create(created));
+            }
+            self.highlight_popover = None;
+            self.clear_text_selection();
+            self.hud
+                .set_status_for("Highlighted", Duration::from_millis(1400), Instant::now());
+            if let Some(win) = self.window.as_ref() {
+                win.request_redraw();
+            }
+            return true;
+        }
+        false
+    }
+
+    fn try_open_highlight_popover_at(&mut self, x: f64, y: f64) -> bool {
+        let Some(hit) = self.raycast_page_cursor(x, y) else {
+            return false;
+        };
+        let scale = self
+            .window
+            .as_ref()
+            .map(|w| w.scale_factor() as f32)
+            .unwrap_or(1.0)
+            .max(0.5);
+        let found = self
+            .reader
+            .as_ref()
+            .and_then(|r| r.highlights_by_page.get(&hit.page_index))
+            .and_then(|list| hit_test_highlight(list, hit.u, hit.v))
+            .map(|hl| HighlightPopover {
+                highlight_id: hl.id,
+                page_index: hl.page_index,
+                color: hl.color,
+                pos: egui::pos2(x as f32 / scale, y as f32 / scale),
+                quote_text: hl.quote_text.clone(),
+            });
+        if let Some(pop) = found {
+            self.clear_text_selection();
+            self.highlight_popover = Some(pop);
+            if let Some(win) = self.window.as_ref() {
+                win.request_redraw();
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn recolor_highlight(&mut self, id: i64, color: HighlightColor) {
+        let Some(prev) = self
+            .reader
+            .as_mut()
+            .and_then(|r| r.recolor_highlight_mem(id, color))
+        else {
+            return;
+        };
+        if prev == color {
+            return;
+        }
+        if let Some(store) = self.store.as_ref()
+            && let Err(err) = store.update_highlight_color(id, color)
+        {
+            log::warn!("failed to update highlight color: {err}");
+        }
+        if let Some(reader) = self.reader.as_mut() {
+            reader.undo_stack.push(HighlightAction::Recolor {
+                id,
+                before: prev,
+                after: color,
+            });
+        }
+        if let Some(pop) = self.highlight_popover.as_mut()
+            && pop.highlight_id == id
+        {
+            pop.color = color;
+        }
+        if let Some(win) = self.window.as_ref() {
+            win.request_redraw();
+        }
+    }
+
+    fn copy_highlight(&mut self, id: i64) {
+        let quote = self
+            .reader
+            .as_ref()
+            .and_then(|r| r.find_highlight(id))
+            .map(|h| h.quote_text.clone())
+            .or_else(|| {
+                self.highlight_popover
+                    .as_ref()
+                    .filter(|p| p.highlight_id == id)
+                    .map(|p| p.quote_text.clone())
+            });
+        let Some(text) = quote else {
+            return;
+        };
+        self.copy_text_to_clipboard(text);
+        self.highlight_popover = None;
+    }
+
+    fn delete_highlight(&mut self, id: i64) {
+        let Some(removed) = self
+            .reader
+            .as_mut()
+            .and_then(|r| r.remove_highlight_mem(id))
+        else {
+            return;
+        };
+        if let Some(store) = self.store.as_ref()
+            && let Err(err) = store.delete_highlight(id)
+        {
+            log::warn!("failed to delete highlight: {err}");
+        }
+        if let Some(reader) = self.reader.as_mut() {
+            reader.undo_stack.push(HighlightAction::Delete(removed));
+        }
+        self.highlight_popover = None;
+        self.hud
+            .set_status_for("Deleted", Duration::from_millis(1400), Instant::now());
+        if let Some(win) = self.window.as_ref() {
+            win.request_redraw();
+        }
+    }
+
+    fn undo_highlight(&mut self) {
+        let Some(action) = self.reader.as_mut().and_then(|r| r.undo_stack.pop_undo()) else {
+            return;
+        };
+        self.highlight_popover = None;
+        match action {
+            HighlightAction::Create(created) => {
+                for hl in created {
+                    if let Some(store) = self.store.as_ref() {
+                        let _ = store.delete_highlight(hl.id);
+                    }
+                    if let Some(reader) = self.reader.as_mut() {
+                        reader.remove_highlight_mem(hl.id);
+                    }
+                }
+            }
+            HighlightAction::Delete(hl) => {
+                if let Some(store) = self.store.as_ref() {
+                    let _ = store.restore_highlight(&hl);
+                }
+                if let Some(reader) = self.reader.as_mut() {
+                    reader.insert_highlight_mem(hl);
+                }
+            }
+            HighlightAction::Recolor { id, before, .. } => {
+                if let Some(store) = self.store.as_ref() {
+                    let _ = store.update_highlight_color(id, before);
+                }
+                if let Some(reader) = self.reader.as_mut() {
+                    reader.recolor_highlight_mem(id, before);
+                }
+            }
+        }
+        self.hud
+            .set_status_for("Undone", Duration::from_millis(1400), Instant::now());
+        if let Some(win) = self.window.as_ref() {
+            win.request_redraw();
+        }
+    }
+
+    fn redo_highlight(&mut self) {
+        let Some(action) = self.reader.as_mut().and_then(|r| r.undo_stack.pop_redo()) else {
+            return;
+        };
+        self.highlight_popover = None;
+        match action {
+            HighlightAction::Create(created) => {
+                for hl in created {
+                    if let Some(store) = self.store.as_ref() {
+                        let _ = store.restore_highlight(&hl);
+                    }
+                    if let Some(reader) = self.reader.as_mut() {
+                        reader.insert_highlight_mem(hl);
+                    }
+                }
+            }
+            HighlightAction::Delete(hl) => {
+                if let Some(store) = self.store.as_ref() {
+                    let _ = store.delete_highlight(hl.id);
+                }
+                if let Some(reader) = self.reader.as_mut() {
+                    reader.remove_highlight_mem(hl.id);
+                }
+            }
+            HighlightAction::Recolor { id, after, .. } => {
+                if let Some(store) = self.store.as_ref() {
+                    let _ = store.update_highlight_color(id, after);
+                }
+                if let Some(reader) = self.reader.as_mut() {
+                    reader.recolor_highlight_mem(id, after);
+                }
+            }
+        }
+        self.hud
+            .set_status_for("Redone", Duration::from_millis(1400), Instant::now());
+        if let Some(win) = self.window.as_ref() {
+            win.request_redraw();
+        }
+    }
+
+    fn copy_text_to_clipboard(&mut self, text: String) {
+        if self.clipboard.is_none() {
+            self.clipboard = arboard::Clipboard::new().ok();
+        }
+        if let Some(cb) = self.clipboard.as_mut() {
+            if let Err(err) = cb.set_text(text) {
+                log::warn!("failed to copy selected text to clipboard: {err}");
+                self.hud
+                    .set_status("Could not access clipboard", Instant::now());
+            } else {
+                self.copy_pill_pos = None;
+                self.hud
+                    .set_status_for("Copied", Duration::from_millis(1800), Instant::now());
+            }
+        } else {
+            self.hud
+                .set_status("Could not access clipboard", Instant::now());
+        }
+        if let Some(win) = self.window.as_ref() {
+            win.request_redraw();
+        }
+    }
+
     fn flush_selection_highlights(&mut self) {
         if !self.selection_dirty {
             return;
@@ -1382,7 +1887,9 @@ impl BookApp {
         let mut left_rects: Vec<TextRect> = Vec::new();
         let mut right_rects: Vec<TextRect> = Vec::new();
 
-        if !(self.selecting && !self.selection_drag_moved)
+        // In Highlight mode, live drag previews render via the multiply ink shader instead.
+        if self.cursor_mode == CursorMode::Select
+            && !(self.selecting && !self.selection_drag_moved)
             && let (Some(sel), Some(reader)) = (self.text_selection, self.reader.as_mut())
         {
             let (curr_left, curr_right) = reader.current_pages();
@@ -1465,26 +1972,7 @@ impl BookApp {
         let Some(text) = self.extract_selected_text() else {
             return;
         };
-        if self.clipboard.is_none() {
-            self.clipboard = arboard::Clipboard::new().ok();
-        }
-        if let Some(cb) = self.clipboard.as_mut() {
-            if let Err(err) = cb.set_text(text) {
-                log::warn!("failed to copy selected text to clipboard: {err}");
-                self.hud
-                    .set_status("Could not access clipboard", Instant::now());
-            } else {
-                self.copy_pill_pos = None;
-                self.hud
-                    .set_status_for("Copied", Duration::from_millis(1800), Instant::now());
-            }
-        } else {
-            self.hud
-                .set_status("Could not access clipboard", Instant::now());
-        }
-        if let Some(win) = self.window.as_ref() {
-            win.request_redraw();
-        }
+        self.copy_text_to_clipboard(text);
     }
 
     fn raycast_page_cursor(&self, x: f64, y: f64) -> Option<PageHit> {
@@ -1519,7 +2007,7 @@ impl BookApp {
         {
             return mapped;
         }
-        if !pointer_over_hud && self.cursor_mode == CursorMode::Select && pointer_over_page {
+        if !pointer_over_hud && self.cursor_mode.uses_text_layer() && pointer_over_page {
             CursorIcon::Text
         } else {
             CursorIcon::Default
@@ -1576,10 +2064,12 @@ impl BookApp {
             let spread = reader.cache.layout().spread_for_page(page_index);
             reader.turn = None;
             reader.spread_index = spread;
+            reader.ink_highlights_dirty = true;
+            self.highlight_popover = None;
             self.clear_text_selection();
             self.bump_ocr_generation();
             self.request_current_spread();
-            if self.cursor_mode == CursorMode::Select {
+            if self.cursor_mode.uses_text_layer() {
                 self.request_visible_text_layers();
                 self.maybe_start_ocr_for_visible_spread();
             }
@@ -1677,7 +2167,7 @@ impl BookApp {
                 self.selection_dirty = true;
             }
             self.hydrate_visible_cached_ocr();
-            if self.cursor_mode == CursorMode::Select {
+            if self.cursor_mode.uses_text_layer() {
                 self.maybe_start_ocr_for_visible_spread();
             }
             if let Some(win) = self.window.as_ref() {
@@ -1797,6 +2287,22 @@ impl BookApp {
                 }
                 HudAction::SetCursorMode(mode) => self.set_cursor_mode(mode),
                 HudAction::CopySelection => self.copy_active_selection(),
+                HudAction::HighlightSelection => {
+                    self.commit_active_selection_as_highlight();
+                }
+                HudAction::SetHighlightColor(color) => {
+                    self.app_config.highlight_color = color;
+                    self.save_app_config();
+                    if let Some(reader) = self.reader.as_mut() {
+                        reader.ink_highlights_dirty = true;
+                    }
+                    if let Some(win) = self.window.as_ref() {
+                        win.request_redraw();
+                    }
+                }
+                HudAction::RecolorHighlight { id, color } => self.recolor_highlight(id, color),
+                HudAction::CopyHighlight(id) => self.copy_highlight(id),
+                HudAction::DeleteHighlight(id) => self.delete_highlight(id),
                 HudAction::ApplyOcrLanguages(raw) => self.apply_ocr_languages(raw),
             }
         }
@@ -1907,10 +2413,11 @@ impl BookApp {
     }
 
     fn handle_mouse_down(&mut self) {
-        if self.cursor_mode == CursorMode::Select {
+        if self.cursor_mode.uses_text_layer() {
             self.handle_select_mouse_down();
             return;
         }
+        self.highlight_popover = None;
         if let Some(reader) = self.reader.as_ref()
             && reader.turn.is_some()
         {
@@ -1937,26 +2444,35 @@ impl BookApp {
 
         if nx > 0.66 && reader.can_turn_forward() {
             self.drag_start_x = self.cursor_pos.0;
+            self.hand_click_origin = Some(self.cursor_pos);
+            self.hand_click_moved = false;
             reader.turn = Some(TurnState::start_drag(
                 TurnDirection::Forward,
                 reader.spread_index + 1,
                 drag_bias,
             ));
+            reader.ink_highlights_dirty = true;
             self.request_current_spread();
             if let Some(win) = self.window.as_ref() {
                 win.request_redraw();
             }
         } else if nx < 0.34 && reader.can_turn_backward() {
             self.drag_start_x = self.cursor_pos.0;
+            self.hand_click_origin = Some(self.cursor_pos);
+            self.hand_click_moved = false;
             reader.turn = Some(TurnState::start_drag(
                 TurnDirection::Backward,
                 reader.spread_index - 1,
                 drag_bias,
             ));
+            reader.ink_highlights_dirty = true;
             self.request_current_spread();
             if let Some(win) = self.window.as_ref() {
                 win.request_redraw();
             }
+        } else {
+            self.hand_click_origin = Some(self.cursor_pos);
+            self.hand_click_moved = false;
         }
     }
 
@@ -1981,6 +2497,7 @@ impl BookApp {
         self.last_click = Some((now, self.cursor_pos, click_count));
 
         let Some(hit) = self.raycast_page_cursor(self.cursor_pos.0, self.cursor_pos.1) else {
+            self.highlight_popover = None;
             self.clear_text_selection();
             if let Some(win) = self.window.as_ref() {
                 win.request_redraw();
@@ -2008,6 +2525,7 @@ impl BookApp {
         };
 
         self.copy_pill_pos = None;
+        self.highlight_popover = None;
         match click_count {
             2 => {
                 if let Some((start, end)) = layer.word_range(pos) {
@@ -2024,7 +2542,11 @@ impl BookApp {
                     self.selecting = false;
                     self.selection_drag_moved = true;
                     self.selection_dirty = true;
-                    self.copy_pill_pos = self.compute_copy_pill_pos();
+                    if self.cursor_mode == CursorMode::Highlight {
+                        self.commit_active_selection_as_highlight();
+                    } else {
+                        self.copy_pill_pos = self.compute_copy_pill_pos();
+                    }
                 }
             }
             3 => {
@@ -2042,7 +2564,11 @@ impl BookApp {
                     self.selecting = false;
                     self.selection_drag_moved = true;
                     self.selection_dirty = true;
-                    self.copy_pill_pos = self.compute_copy_pill_pos();
+                    if self.cursor_mode == CursorMode::Highlight {
+                        self.commit_active_selection_as_highlight();
+                    } else {
+                        self.copy_pill_pos = self.compute_copy_pill_pos();
+                    }
                 }
             }
             _ => {
@@ -2070,7 +2596,7 @@ impl BookApp {
         self.cursor_pos = (x, y);
         self.hud.note_pointer_activity(Instant::now());
 
-        if self.cursor_mode == CursorMode::Select {
+        if self.cursor_mode.uses_text_layer() {
             self.fore_edge_hover = None;
             if self.panning {
                 let vh = self
@@ -2099,6 +2625,9 @@ impl BookApp {
                 if !self.selection_drag_moved && moved_px >= 4.0 * scale {
                     self.selection_drag_moved = true;
                     self.selection_dirty = true;
+                    if let Some(reader) = self.reader.as_mut() {
+                        reader.ink_highlights_dirty = true;
+                    }
                 }
                 if let Some(hit) = self.raycast_page_cursor(x, y)
                     && let Some(reader) = self.reader.as_mut()
@@ -2115,6 +2644,7 @@ impl BookApp {
                                 sel.focus = next_focus;
                                 self.selection_drag_moved = true;
                                 self.selection_dirty = true;
+                                reader.ink_highlights_dirty = true;
                             }
                         }
                     } else {
@@ -2126,6 +2656,18 @@ impl BookApp {
                 win.request_redraw();
             }
             return;
+        }
+
+        if let Some((ox, oy)) = self.hand_click_origin {
+            let scale = self
+                .window
+                .as_ref()
+                .map(|w| w.scale_factor())
+                .unwrap_or(1.0)
+                .max(0.5);
+            if (x - ox).hypot(y - oy) >= 4.0 * scale {
+                self.hand_click_moved = true;
+            }
         }
 
         let new_fore_hover = if !self.panning && !self.egui_ctx.egui_wants_pointer_input() {
@@ -2172,9 +2714,15 @@ impl BookApp {
 
     fn handle_mouse_up(&mut self) {
         if self.selecting {
+            let moved = self.selection_drag_moved;
             self.selecting = false;
-            if !self.selection_drag_moved {
+            if !moved {
                 self.clear_text_selection();
+                self.try_open_highlight_popover_at(self.cursor_pos.0, self.cursor_pos.1);
+            } else if self.cursor_mode == CursorMode::Highlight {
+                if !self.commit_active_selection_as_highlight() {
+                    self.clear_text_selection();
+                }
             } else if self.extract_selected_text().is_some() {
                 self.selection_dirty = true;
                 self.copy_pill_pos = self.compute_copy_pill_pos();
@@ -2186,6 +2734,61 @@ impl BookApp {
             }
             return;
         }
+
+        let hand_stationary = self.hand_click_origin.take().is_some() && !self.hand_click_moved;
+        self.hand_click_moved = false;
+        if hand_stationary {
+            // Cancel the tiny started turn drag if user cleanly clicked an existing highlight.
+            let was_dragging = self
+                .reader
+                .as_ref()
+                .and_then(|r| r.turn.as_ref())
+                .is_some_and(|t| t.dragging);
+            if was_dragging && let Some(reader) = self.reader.as_mut() {
+                reader.turn = None;
+                reader.ink_highlights_dirty = true;
+            }
+            if self.try_open_highlight_popover_at(self.cursor_pos.0, self.cursor_pos.1) {
+                return;
+            }
+            if was_dragging
+                && let Some(reader) = self.reader.as_mut()
+                && self.cursor_pos.0 > 0.0
+            {
+                // Restore normal click-to-turn when clicking blank margin outside any highlight.
+                let nx = self
+                    .renderer
+                    .as_ref()
+                    .map(|r| (self.cursor_pos.0 / r.size().0.max(1) as f64) as f32)
+                    .unwrap_or(0.5);
+                let ny = self
+                    .renderer
+                    .as_ref()
+                    .map(|r| (self.cursor_pos.1 / r.size().1.max(1) as f64) as f32)
+                    .unwrap_or(0.5);
+                let drag_bias = (ny - 0.5) * 2.0;
+                if nx > 0.66 && reader.can_turn_forward() {
+                    reader.turn = Some(TurnState::start_key_turn(
+                        TurnDirection::Forward,
+                        reader.spread_index + 1,
+                    ));
+                    reader.ink_highlights_dirty = true;
+                } else if nx < 0.34 && reader.can_turn_backward() {
+                    reader.turn = Some(TurnState::start_key_turn(
+                        TurnDirection::Backward,
+                        reader.spread_index - 1,
+                    ));
+                    reader.ink_highlights_dirty = true;
+                } else if let Some(turn) = reader.turn.as_mut() {
+                    turn.drag_bias = drag_bias;
+                }
+                if let Some(win) = self.window.as_ref() {
+                    win.request_redraw();
+                }
+                return;
+            }
+        }
+
         if let Some(reader) = self.reader.as_mut()
             && let Some(turn) = reader.turn.as_mut()
             && turn.dragging
@@ -2459,6 +3062,14 @@ impl ApplicationHandler for BookApp {
                         self.copy_active_selection();
                         return;
                     }
+                    if ch.eq_ignore_ascii_case("z") && !self.egui_ctx.egui_wants_keyboard_input() {
+                        if self.modifiers.state().shift_key() {
+                            self.redo_highlight();
+                        } else {
+                            self.undo_highlight();
+                        }
+                        return;
+                    }
                     if ch.eq_ignore_ascii_case("f") {
                         self.hud.open_find();
                         if let Some(win) = self.window.as_ref() {
@@ -2483,8 +3094,10 @@ impl ApplicationHandler for BookApp {
                 }
 
                 // `Esc` is strictly non-destructive:
-                // 1) cancel active drag / page turn, 2) clear active text selection,
-                // 3) return from Select mode to Hand mode, 4) close open popover/input,
+                // 1) cancel active drag / page turn,
+                // 2) dismiss active highlight-edit popover or clear active text selection,
+                // 3) return from Select or Highlight mode to Hand mode,
+                // 4) close open top-bar popover/input,
                 // 5) reset zoom/pan to 100%, otherwise do nothing.
                 if event.logical_key == Key::Named(NamedKey::Escape) {
                     let has_active_turn = self.reader.as_ref().is_some_and(|r| r.turn.is_some());
@@ -2492,11 +3105,19 @@ impl ApplicationHandler for BookApp {
                         self.panning = false;
                         self.selecting = false;
                         self.selection_drag_moved = false;
+                        self.hand_click_origin = None;
+                        self.hand_click_moved = false;
                         self.gesture.reset();
                         if let Some(reader) = self.reader.as_mut() {
                             reader.turn = None;
+                            reader.ink_highlights_dirty = true;
                         }
                         self.selection_dirty = true;
+                        if let Some(win) = self.window.as_ref() {
+                            win.request_redraw();
+                        }
+                    } else if self.highlight_popover.is_some() {
+                        self.highlight_popover = None;
                         if let Some(win) = self.window.as_ref() {
                             win.request_redraw();
                         }
@@ -2505,7 +3126,7 @@ impl ApplicationHandler for BookApp {
                         if let Some(win) = self.window.as_ref() {
                             win.request_redraw();
                         }
-                    } else if self.cursor_mode == CursorMode::Select {
+                    } else if self.cursor_mode.uses_text_layer() {
                         self.set_cursor_mode(CursorMode::Hand);
                     } else if self.hud.has_any_overlay() {
                         if let Some(HudAction::SearchClose) = self.hud.close_top_overlay() {
@@ -2631,6 +3252,12 @@ impl ApplicationHandler for BookApp {
                     Key::Character(ref ch) if ch.eq_ignore_ascii_case("s") => {
                         self.set_cursor_mode(CursorMode::Select);
                     }
+                    Key::Character(ref ch) if ch.eq_ignore_ascii_case("h") => {
+                        let committed = self.commit_active_selection_as_highlight();
+                        if !committed {
+                            self.set_cursor_mode(CursorMode::Highlight);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -2648,6 +3275,7 @@ impl ApplicationHandler for BookApp {
                 self.poll_ocr_events();
                 self.flush_search_highlights();
                 self.flush_selection_highlights();
+                self.flush_ink_highlights();
 
                 if let Some(renderer) = self.renderer.as_ref() {
                     let (vw, vh) = renderer.size();
@@ -2698,10 +3326,14 @@ impl ApplicationHandler for BookApp {
                     }
                 }
                 if committed {
+                    self.highlight_popover = None;
                     self.clear_text_selection();
                     self.bump_ocr_generation();
                     self.request_current_spread();
-                    if self.cursor_mode == CursorMode::Select {
+                    if let Some(reader) = self.reader.as_mut() {
+                        reader.ink_highlights_dirty = true;
+                    }
+                    if self.cursor_mode.uses_text_layer() {
                         self.request_visible_text_layers();
                         self.maybe_start_ocr_for_visible_spread();
                     }
@@ -2733,28 +3365,39 @@ impl ApplicationHandler for BookApp {
                             is_bookmarked,
                             toc,
                             bookmarks,
+                            highlights,
                             search_match_count,
                             active_search_idx,
                             search_in_flight,
                         ) = match self.reader.as_ref() {
-                            Some(r) => (
-                                r.doc_title().to_string(),
-                                r.page_label(),
-                                r.cache.metadata().page_count,
-                                r.primary_page(),
-                                r.spread_bookmark().is_some(),
-                                r.cache.metadata().toc.clone(),
-                                r.bookmarks.clone(),
-                                r.search_matches.len(),
-                                r.active_search_idx,
-                                r.search_in_flight,
-                            ),
+                            Some(r) => {
+                                let mut sorted_hl: Vec<TextHighlight> = r
+                                    .highlights_by_page
+                                    .values()
+                                    .flat_map(|v| v.iter().cloned())
+                                    .collect();
+                                sorted_hl.sort_by_key(|h| (h.page_index, h.id));
+                                (
+                                    r.doc_title().to_string(),
+                                    r.page_label(),
+                                    r.cache.metadata().page_count,
+                                    r.primary_page(),
+                                    r.spread_bookmark().is_some(),
+                                    r.cache.metadata().toc.clone(),
+                                    r.bookmarks.clone(),
+                                    sorted_hl,
+                                    r.search_matches.len(),
+                                    r.active_search_idx,
+                                    r.search_in_flight,
+                                )
+                            }
                             None => (
                                 "Bifolia".to_string(),
                                 "—".to_string(),
                                 0,
                                 None,
                                 false,
+                                Vec::new(),
                                 Vec::new(),
                                 Vec::new(),
                                 0,
@@ -2788,6 +3431,7 @@ impl ApplicationHandler for BookApp {
                             .and_then(|p| p.file_name().and_then(|n| n.to_str()))
                             .map(str::to_string);
                         let has_document = self.reader.is_some();
+                        let active_highlight_color = self.app_config.highlight_color;
                         let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
                             actions = build_hud(
                                 ui,
@@ -2802,6 +3446,7 @@ impl ApplicationHandler for BookApp {
                                 is_bookmarked,
                                 &toc,
                                 &bookmarks,
+                                &highlights,
                                 search_match_count,
                                 active_search_idx,
                                 search_in_flight,
@@ -2810,15 +3455,17 @@ impl ApplicationHandler for BookApp {
                                 &self.recent_books,
                                 hovered_drop_label.as_deref(),
                                 cursor_mode,
+                                active_highlight_color,
                                 self.copy_pill_pos,
+                                self.highlight_popover.as_ref(),
                                 ocr_active,
                                 &mut self.ocr_lang_draft,
                                 &ocr_status_text,
                             );
-                            // Keep egui's requested cursor aligned with `Select` mode so
+                            // Keep egui's requested cursor aligned with text modes so
                             // `handle_platform_output` never flickers back to `Default`.
                             if !ui.ctx().egui_wants_pointer_input()
-                                && cursor_mode == CursorMode::Select
+                                && cursor_mode.uses_text_layer()
                                 && pointer_over_page
                                 && ui
                                     .ctx()
@@ -2840,6 +3487,9 @@ impl ApplicationHandler for BookApp {
                         let invert_changed = self.settings.invert_touchpad_swipe != prev_invert;
                         if mood_changed {
                             self.app_config.reading_mood = self.settings.mood;
+                            if let Some(reader) = self.reader.as_mut() {
+                                reader.ink_highlights_dirty = true;
+                            }
                         }
                         if invert_changed {
                             self.app_config.invert_touchpad_swipe =
@@ -2884,6 +3534,7 @@ impl ApplicationHandler for BookApp {
                     self.handle_hud_actions(hud_actions);
                     self.flush_search_highlights();
                     self.flush_selection_highlights();
+                    self.flush_ink_highlights();
                 }
 
                 let settings = self.settings;

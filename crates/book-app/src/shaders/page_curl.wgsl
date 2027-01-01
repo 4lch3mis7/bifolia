@@ -44,12 +44,55 @@ struct SelectionUniform {
     rects: array<vec4<f32>, 256>,
 };
 
+struct InkHighlightRect {
+    // (u0, v0, u1, v1) in top-left normalized page UV space.
+    uv: vec4<f32>,
+    // rgb: linear multiply tint, w: blend strength (0.0 = inactive).
+    color: vec4<f32>,
+};
+
+struct InkHighlightBuffer {
+    count: vec4<u32>,
+    rects: array<InkHighlightRect>,
+};
+
 @group(1) @binding(4)
 var front_hl_tex: texture_2d<f32>;
 @group(1) @binding(5)
 var back_hl_tex: texture_2d<f32>;
 @group(1) @binding(6)
 var<uniform> selection: SelectionUniform;
+@group(1) @binding(7)
+var<storage, read> front_ink: InkHighlightBuffer;
+@group(1) @binding(8)
+var<storage, read> back_ink: InkHighlightBuffer;
+
+// Reverse scan returns the single topmost highlight (or live drag preview appended last)
+// so overlapping rects never compound multiply darkening.
+fn sample_ink_highlight(uv: vec2<f32>, is_front: bool) -> vec4<f32> {
+    let pad_u = 0.002;
+    let pad_v = 0.002;
+    if (is_front) {
+        let n = front_ink.count.x;
+        for (var rev = 0u; rev < n; rev = rev + 1u) {
+            let i = n - 1u - rev;
+            let h = front_ink.rects[i];
+            if (uv.x >= h.uv.x - pad_u && uv.x <= h.uv.z + pad_u && uv.y >= h.uv.y - pad_v && uv.y <= h.uv.w + pad_v) {
+                return h.color;
+            }
+        }
+    } else {
+        let n = back_ink.count.x;
+        for (var rev = 0u; rev < n; rev = rev + 1u) {
+            let i = n - 1u - rev;
+            let h = back_ink.rects[i];
+            if (uv.x >= h.uv.x - pad_u && uv.x <= h.uv.z + pad_u && uv.y >= h.uv.y - pad_v && uv.y <= h.uv.w + pad_v) {
+                return h.color;
+            }
+        }
+    }
+    return vec4<f32>(1.0, 1.0, 1.0, 0.0);
+}
 
 fn selection_coverage(uv: vec2<f32>) -> f32 {
     let n = min(selection.count.x, MAX_SELECTION_RECTS);
@@ -240,15 +283,24 @@ fn fs_main(
     let edge_v = smoothstep(0.0, 0.025, in.uv.y) * smoothstep(1.0, 0.975, in.uv.y);
     let edge_shade = select(mix(0.92, 1.0, edge_u * edge_v), 1.0, is_endpaper);
 
-    // Multiply search highlights before paper lighting (keeps black PDF text 100% crisp).
-    var albedo = page.paper_tint.rgb * paper_fiber_grain * edge_shade * pdf_ink * hl_sample;
-
-    // Fine-press translucent slate-blue ink veil for active UV text selection (zero Z-fighting,
-    // follows page curvature, coexists cleanly with warm amber search highlights across moods).
+    // 1. Paper multiply archival ink highlights (committed + live preview) before PDF ink
+    //    so dark text and fine Devanagari strokes remain crisp with zero overlap compounding.
     let page_uv = select(back_uv, in.uv, is_front);
+    let paper_base = page.paper_tint.rgb * paper_fiber_grain * edge_shade;
+    var paper_rgb = paper_base;
+    if (!is_endpaper) {
+        let ink = sample_ink_highlight(page_uv, is_front);
+        if (ink.w > 0.0) {
+            paper_rgb *= mix(vec3<f32>(1.0), ink.rgb, ink.w);
+        }
+    }
+
+    // 2. Multiply PDF ink and Ctrl+F search highlights on top.
+    var albedo = paper_rgb * pdf_ink * hl_sample;
+
+    // 3. Fine-press translucent slate-blue ink veil for active UV text selection on top.
     let sel_cov = select(selection_coverage(page_uv), 0.0, is_endpaper);
     if (sel_cov > 0.5) {
-        let paper_base = page.paper_tint.rgb * paper_fiber_grain * edge_shade;
         let sel_tint = paper_base * vec3<f32>(0.50, 0.72, 1.06) + vec3<f32>(0.02, 0.08, 0.24);
         let sel_color = sel_tint * pdf_ink;
         albedo = mix(albedo, sel_color, 0.58);

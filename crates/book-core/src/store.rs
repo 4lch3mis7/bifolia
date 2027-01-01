@@ -4,7 +4,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
-use crate::text::{PageTextLayer, TextSource, TextWord};
+use crate::highlight::{HighlightColor, TextHighlight};
+use crate::text::{PageTextLayer, TextRect, TextSource, TextWord};
 
 /// Crafted visual reading moods coordinating desk lamp warmth, intensity,
 /// ambient fill, and paper stock tone.
@@ -87,6 +88,8 @@ pub struct AppConfig {
     /// Optional explicit Tesseract language string (e.g. `"eng+nep+san+hin"`).
     /// When `None`, auto-selects installed languages from `["eng", "nep", "san", "hin"]`.
     pub ocr_languages: Option<String>,
+    /// Active archival ink tint for highlighting (`Ochre` / `Sage` / `Rosewood`).
+    pub highlight_color: HighlightColor,
 }
 
 impl Default for AppConfig {
@@ -99,6 +102,7 @@ impl Default for AppConfig {
             invert_touchpad_swipe: false,
             auto_reopen_last_book: false,
             ocr_languages: None,
+            highlight_color: HighlightColor::Ochre,
         }
     }
 }
@@ -213,7 +217,18 @@ impl ReaderStore {
                      words_json TEXT NOT NULL,
                      created_at INTEGER NOT NULL,
                      PRIMARY KEY (book_hash, page_index, lang)
-                 );",
+                 );
+                 CREATE TABLE IF NOT EXISTS text_highlights (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     book_hash TEXT NOT NULL,
+                     page_index INTEGER NOT NULL,
+                     color TEXT NOT NULL,
+                     rects_json TEXT NOT NULL,
+                     quote_text TEXT NOT NULL,
+                     created_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_text_highlights_book_page
+                     ON text_highlights (book_hash, page_index);",
             )
             .map_err(|e| CoreError::Storage(e.to_string()))
     }
@@ -526,6 +541,145 @@ impl ReaderStore {
             }
         }
         Ok(layers)
+    }
+
+    /// Persist a new text highlight and return the stored record with its assigned row ID.
+    pub fn add_highlight(
+        &self,
+        book_hash: &str,
+        page_index: usize,
+        color: HighlightColor,
+        rects: &[TextRect],
+        quote_text: &str,
+    ) -> Result<TextHighlight> {
+        let rects_json =
+            serde_json::to_string(rects).map_err(|e| CoreError::Storage(e.to_string()))?;
+        let created_at = self
+            .conn
+            .query_row("SELECT CAST(strftime('%s', 'now') AS INTEGER)", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap_or(0);
+        self.conn
+            .execute(
+                "INSERT INTO text_highlights (book_hash, page_index, color, rects_json, quote_text, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    book_hash,
+                    page_index as i64,
+                    color.as_str(),
+                    rects_json,
+                    quote_text,
+                    created_at
+                ],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let id = self.conn.last_insert_rowid();
+        Ok(TextHighlight {
+            id,
+            book_hash: book_hash.to_string(),
+            page_index,
+            color,
+            rects: rects.to_vec(),
+            quote_text: quote_text.to_string(),
+            created_at,
+        })
+    }
+
+    /// List all persisted highlights for `book_hash` ordered by page and creation order.
+    pub fn list_highlights_for_book(&self, book_hash: &str) -> Result<Vec<TextHighlight>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, book_hash, page_index, color, rects_json, quote_text, created_at
+                 FROM text_highlights
+                 WHERE book_hash = ?1
+                 ORDER BY page_index ASC, id ASC",
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![book_hash], |r| {
+                let id: i64 = r.get(0)?;
+                let hash: String = r.get(1)?;
+                let page_index: i64 = r.get(2)?;
+                let color_str: String = r.get(3)?;
+                let rects_json: String = r.get(4)?;
+                let quote_text: String = r.get(5)?;
+                let created_at: i64 = r.get(6)?;
+                Ok((
+                    id,
+                    hash,
+                    page_index.max(0) as usize,
+                    color_str,
+                    rects_json,
+                    quote_text,
+                    created_at,
+                ))
+            })
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let mut highlights = Vec::new();
+        for item in rows {
+            let (id, hash, page_index, color_str, rects_json, quote_text, created_at) =
+                item.map_err(|e| CoreError::Storage(e.to_string()))?;
+            match serde_json::from_str::<Vec<TextRect>>(&rects_json) {
+                Ok(rects) => highlights.push(TextHighlight {
+                    id,
+                    book_hash: hash,
+                    page_index,
+                    color: HighlightColor::from_db_str(&color_str),
+                    rects,
+                    quote_text,
+                    created_at,
+                }),
+                Err(err) => {
+                    log::warn!("skipping corrupt highlight row {id}: {err}");
+                }
+            }
+        }
+        Ok(highlights)
+    }
+
+    /// Update the ink tint color of an existing highlight.
+    pub fn update_highlight_color(&self, id: i64, color: HighlightColor) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE text_highlights SET color = ?2 WHERE id = ?1",
+                params![id, color.as_str()],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Delete a highlight by its row ID.
+    pub fn delete_highlight(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM text_highlights WHERE id = ?1", params![id])
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Re-insert a previously deleted highlight (preserving its ID and timestamp for undo/redo).
+    pub fn restore_highlight(&self, highlight: &TextHighlight) -> Result<i64> {
+        let rects_json = serde_json::to_string(&highlight.rects)
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO text_highlights
+                     (id, book_hash, page_index, color, rects_json, quote_text, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    highlight.id,
+                    highlight.book_hash,
+                    highlight.page_index as i64,
+                    highlight.color.as_str(),
+                    rects_json,
+                    highlight.quote_text,
+                    highlight.created_at
+                ],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(highlight.id)
     }
 }
 
@@ -850,6 +1004,7 @@ mod tests {
             invert_touchpad_swipe: true,
             auto_reopen_last_book: true,
             ocr_languages: Some("eng+nep+san+hin".to_string()),
+            highlight_color: HighlightColor::Sage,
         };
         cfg.save_at(&cfg_path).unwrap();
         let loaded = AppConfig::load_at(&cfg_path);
@@ -934,5 +1089,49 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].page_index, 2);
         assert_eq!(list[0].words[0].text, "Hello");
+    }
+
+    #[test]
+    fn text_highlights_crud_restore_and_isolation() {
+        let store = ReaderStore::open_in_memory().unwrap();
+        let rects = vec![TextRect::new(0.10, 0.20, 0.45, 0.24)];
+        let h1 = store
+            .add_highlight("book_1", 3, HighlightColor::Ochre, &rects, "First quote")
+            .unwrap();
+        let h2 = store
+            .add_highlight("book_1", 1, HighlightColor::Sage, &rects, "Early quote")
+            .unwrap();
+        let _other = store
+            .add_highlight("book_2", 1, HighlightColor::Rosewood, &rects, "Other book")
+            .unwrap();
+
+        let listed = store.list_highlights_for_book("book_1").unwrap();
+        assert_eq!(listed.len(), 2);
+        // Ordered by page_index ascending, then id ascending.
+        assert_eq!(listed[0].id, h2.id);
+        assert_eq!(listed[1].id, h1.id);
+        assert_eq!(listed[1].color, HighlightColor::Ochre);
+
+        store
+            .update_highlight_color(h1.id, HighlightColor::Rosewood)
+            .unwrap();
+        let after_recolor = store.list_highlights_for_book("book_1").unwrap();
+        assert_eq!(after_recolor[1].color, HighlightColor::Rosewood);
+
+        store.delete_highlight(h1.id).unwrap();
+        let after_delete = store.list_highlights_for_book("book_1").unwrap();
+        assert_eq!(after_delete.len(), 1);
+        assert_eq!(after_delete[0].id, h2.id);
+
+        let restored_id = store.restore_highlight(&after_recolor[1]).unwrap();
+        assert_eq!(restored_id, h1.id);
+        let after_restore = store.list_highlights_for_book("book_1").unwrap();
+        assert_eq!(after_restore.len(), 2);
+        assert_eq!(after_restore[1].color, HighlightColor::Rosewood);
+        assert_eq!(after_restore[1].quote_text, "First quote");
+
+        let book2 = store.list_highlights_for_book("book_2").unwrap();
+        assert_eq!(book2.len(), 1);
+        assert_eq!(book2[0].quote_text, "Other book");
     }
 }

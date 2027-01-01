@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use book_core::{AppConfig, Bookmark, ReadingMood, RecentBook, TocEntry};
+use book_core::{
+    AppConfig, Bookmark, HighlightColor, ReadingMood, RecentBook, TextHighlight, TocEntry,
+};
 use egui::{
     Align2, Color32, Context, CornerRadius, FontId, Key, Pos2, Rect, RichText, Sense, Shape,
     Stroke, TextStyle, Ui, Vec2,
@@ -21,6 +23,23 @@ pub enum CursorMode {
     #[default]
     Hand,
     Select,
+    Highlight,
+}
+
+impl CursorMode {
+    pub fn uses_text_layer(self) -> bool {
+        matches!(self, Self::Select | Self::Highlight)
+    }
+}
+
+/// Anchored popover state for editing an existing persisted highlight.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HighlightPopover {
+    pub highlight_id: i64,
+    pub page_index: usize,
+    pub color: HighlightColor,
+    pub pos: Pos2,
+    pub quote_text: String,
 }
 
 /// Mutually exclusive floating overlays controlled from the top bar.
@@ -29,6 +48,7 @@ pub enum ActiveOverlay {
     Recent,
     Toc,
     Bookmarks,
+    Highlights,
     Find,
     Settings,
 }
@@ -52,6 +72,11 @@ pub enum HudAction {
     ResetZoom,
     SetCursorMode(CursorMode),
     CopySelection,
+    HighlightSelection,
+    SetHighlightColor(HighlightColor),
+    RecolorHighlight { id: i64, color: HighlightColor },
+    CopyHighlight(i64),
+    DeleteHighlight(i64),
     ApplyOcrLanguages(String),
 }
 
@@ -361,7 +386,122 @@ fn draw_ibeam_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     );
 }
 
-/// Draw a compact segmented icon button inside the `Hand` | `Select` toggle.
+/// Draw a crisp angled highlighter nib icon for `CursorMode::Highlight` (no glyph dependency).
+fn draw_highlighter_icon(
+    painter: &egui::Painter,
+    rect: Rect,
+    stroke_color: Color32,
+    accent_color: Color32,
+) {
+    let w = rect.width();
+    let h = rect.height();
+    let l = rect.left();
+    let t = rect.top();
+    // Angled barrel polygon (upper-right to lower-left).
+    let pts = vec![
+        Pos2::new(l + w * 0.64, t + h * 0.16),
+        Pos2::new(l + w * 0.82, t + h * 0.34),
+        Pos2::new(l + w * 0.44, t + h * 0.72),
+        Pos2::new(l + w * 0.26, t + h * 0.54),
+    ];
+    painter.add(egui::epaint::PathShape::closed_line(
+        pts,
+        Stroke::new(1.45, stroke_color),
+    ));
+    // Chisel nib tip angled toward the baseline.
+    let tip = vec![
+        Pos2::new(l + w * 0.26, t + h * 0.54),
+        Pos2::new(l + w * 0.44, t + h * 0.72),
+        Pos2::new(l + w * 0.28, t + h * 0.80),
+        Pos2::new(l + w * 0.18, t + h * 0.72),
+    ];
+    painter.add(Shape::convex_polygon(tip, accent_color, Stroke::NONE));
+    // Subtle underline ink stroke beneath the nib.
+    painter.line_segment(
+        [
+            Pos2::new(l + w * 0.18, t + h * 0.84),
+            Pos2::new(l + w * 0.80, t + h * 0.84),
+        ],
+        Stroke::new(1.8, accent_color),
+    );
+}
+
+/// Draw a minimalist vector trash-can icon for deleting highlights (no glyph dependency).
+fn draw_trash_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let w = rect.width();
+    let h = rect.height();
+    let l = rect.left();
+    let t = rect.top();
+    let stroke = Stroke::new(1.4, color);
+    // Lid and tiny handle.
+    painter.line_segment(
+        [
+            Pos2::new(l + w * 0.22, t + h * 0.28),
+            Pos2::new(l + w * 0.78, t + h * 0.28),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(l + w * 0.40, t + h * 0.20),
+            Pos2::new(l + w * 0.60, t + h * 0.20),
+        ],
+        stroke,
+    );
+    // Tapered body.
+    let body = vec![
+        Pos2::new(l + w * 0.28, t + h * 0.28),
+        Pos2::new(l + w * 0.72, t + h * 0.28),
+        Pos2::new(l + w * 0.66, t + h * 0.80),
+        Pos2::new(l + w * 0.34, t + h * 0.80),
+    ];
+    painter.add(egui::epaint::PathShape::closed_line(body, stroke));
+    // Inner slats.
+    painter.line_segment(
+        [
+            Pos2::new(l + w * 0.43, t + h * 0.41),
+            Pos2::new(l + w * 0.44, t + h * 0.69),
+        ],
+        Stroke::new(1.15, color),
+    );
+    painter.line_segment(
+        [
+            Pos2::new(l + w * 0.57, t + h * 0.41),
+            Pos2::new(l + w * 0.56, t + h * 0.69),
+        ],
+        Stroke::new(1.15, color),
+    );
+}
+
+#[inline]
+fn highlight_swatch_color32(color: HighlightColor) -> Color32 {
+    let [r, g, b] = color.srgb_u8();
+    Color32::from_rgb(r, g, b)
+}
+
+/// Compact circular archival ink-tint swatch with a subtle cream ring when selected.
+fn swatch_button(ui: &mut Ui, color: HighlightColor, selected: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(20.0, 20.0), Sense::click());
+    let center = rect.center();
+    let swatch = highlight_swatch_color32(color);
+    if selected {
+        ui.painter().circle_stroke(
+            center,
+            8.2,
+            Stroke::new(1.6, Color32::from_rgb(248, 238, 218)),
+        );
+    } else if resp.hovered() {
+        ui.painter().circle_stroke(
+            center,
+            8.0,
+            Stroke::new(1.2, Color32::from_rgba_unmultiplied(240, 228, 206, 150)),
+        );
+    }
+    ui.painter().circle_filled(center, 6.0, swatch);
+    resp.on_hover_text(color.label())
+}
+
+/// Draw a compact segmented icon button inside the `Hand` | `Select` | `Highlight` toggle.
 fn mode_segment_button(
     ui: &mut Ui,
     size: Vec2,
@@ -614,6 +754,7 @@ pub fn build_hud(
     is_bookmarked: bool,
     toc: &[TocEntry],
     bookmarks: &[Bookmark],
+    highlights: &[TextHighlight],
     search_match_count: usize,
     active_search_idx: Option<usize>,
     search_in_flight: bool,
@@ -622,7 +763,9 @@ pub fn build_hud(
     recent_books: &[RecentBook],
     hovered_drop_label: Option<&str>,
     cursor_mode: CursorMode,
+    active_highlight_color: HighlightColor,
     copy_pill_pos: Option<Pos2>,
+    highlight_popover: Option<&HighlightPopover>,
     ocr_active: bool,
     ocr_lang_draft: &mut String,
     ocr_status_text: &str,
@@ -679,7 +822,10 @@ pub fn build_hud(
     }
 
     if let Some(msg) = hud.active_status(Instant::now()) {
-        let is_positive = msg == "Copied";
+        let is_positive = matches!(
+            msg,
+            "Copied" | "Highlighted" | "Undone" | "Redone" | "Deleted"
+        );
         let (fill, stroke_col, text_col) = if is_positive {
             (
                 Color32::from_rgba_unmultiplied(24, 22, 20, 238),
@@ -727,22 +873,110 @@ pub fn build_hud(
                         Color32::from_rgba_unmultiplied(226, 194, 140, 118),
                     ))
                     .corner_radius(CornerRadius::same(14))
-                    .inner_margin(egui::Margin::symmetric(6, 4))
+                    .inner_margin(egui::Margin::symmetric(8, 4))
                     .show(ui, |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Copy")
-                                        .font(FontId::proportional(13.0))
-                                        .color(Color32::from_rgb(246, 236, 218)),
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Copy")
+                                            .font(FontId::proportional(13.0))
+                                            .color(Color32::from_rgb(246, 236, 218)),
+                                    )
+                                    .frame(false),
                                 )
-                                .frame(false),
+                                .on_hover_text(format!("Copy selected text ({MOD_KEY}+C)"))
+                                .clicked()
+                            {
+                                actions.push(HudAction::CopySelection);
+                            }
+                            ui.separator();
+                            let (dot_rect, dot_resp) =
+                                ui.allocate_exact_size(Vec2::new(12.0, 12.0), Sense::click());
+                            ui.painter().circle_filled(
+                                dot_rect.center(),
+                                4.5,
+                                highlight_swatch_color32(active_highlight_color),
+                            );
+                            let btn_resp = ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Highlight")
+                                            .font(FontId::proportional(13.0))
+                                            .color(Color32::from_rgb(246, 236, 218)),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text(format!(
+                                    "Highlight with {} (H)",
+                                    active_highlight_color.label()
+                                ));
+                            if btn_resp.clicked() || dot_resp.clicked() {
+                                actions.push(HudAction::HighlightSelection);
+                            }
+                        });
+                    });
+            });
+    }
+
+    if let Some(pop) = highlight_popover {
+        let content = ctx.content_rect();
+        let x =
+            (pop.pos.x - 125.0).clamp(content.left() + 12.0, (content.right() - 295.0).max(12.0));
+        let y = (pop.pos.y - 44.0).clamp(content.top() + 12.0, (content.bottom() - 48.0).max(12.0));
+        egui::Area::new(egui::Id::unique("highlight_edit_popover"))
+            .fixed_pos(Pos2::new(x, y))
+            .order(egui::Order::Foreground)
+            .show(&ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(22, 20, 18, 244))
+                    .stroke(Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(226, 194, 140, 118),
+                    ))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            for color in HighlightColor::ALL {
+                                if swatch_button(ui, color, pop.color == color).clicked()
+                                    && pop.color != color
+                                {
+                                    actions.push(HudAction::RecolorHighlight {
+                                        id: pop.highlight_id,
+                                        color,
+                                    });
+                                }
+                            }
+                            ui.separator();
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Copy")
+                                            .font(FontId::proportional(13.0))
+                                            .color(Color32::from_rgb(246, 236, 218)),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("Copy highlighted text")
+                                .clicked()
+                            {
+                                actions.push(HudAction::CopyHighlight(pop.highlight_id));
+                            }
+                            if icon_button(
+                                ui,
+                                Vec2::new(24.0, 24.0),
+                                true,
+                                "Delete highlight",
+                                draw_trash_icon,
                             )
-                            .on_hover_text(format!("Copy selected text ({MOD_KEY}+C)"))
                             .clicked()
-                        {
-                            actions.push(HudAction::CopySelection);
-                        }
+                            {
+                                actions.push(HudAction::DeleteHighlight(pop.highlight_id));
+                            }
+                        });
                     });
             });
     }
@@ -837,7 +1071,7 @@ pub fn build_hud(
     }
     let opacity = hud.opacity.clamp(0.0, 1.0);
 
-    // 1. Top-left compact floating pill: Open, Recent, ToC, Bookmarks, Find.
+    // 1. Top-left compact floating pill: Open, Recent, ToC, Bookmarks, Highlights, Find.
     egui::Area::new(egui::Id::unique("hud_top_left"))
         .anchor(Align2::LEFT_TOP, Vec2::new(14.0, 12.0))
         .show(&ctx, |ui| {
@@ -877,6 +1111,22 @@ pub fn build_hud(
                         .on_hover_text("Saved bookmarks")
                         .clicked()
                         && let Some(action) = hud.toggle_overlay(ActiveOverlay::Bookmarks)
+                    {
+                        actions.push(action);
+                    }
+                    let hl_btn_label = if highlights.is_empty() {
+                        "Highlights".to_string()
+                    } else {
+                        format!("Highlights ({})", highlights.len())
+                    };
+                    if ui
+                        .selectable_label(
+                            hud.is_overlay_open(ActiveOverlay::Highlights),
+                            hl_btn_label,
+                        )
+                        .on_hover_text("Saved highlights")
+                        .clicked()
+                        && let Some(action) = hud.toggle_overlay(ActiveOverlay::Highlights)
                     {
                         actions.push(action);
                     }
@@ -1091,8 +1341,33 @@ pub fn build_hud(
                                 {
                                     actions.push(HudAction::SetCursorMode(CursorMode::Select));
                                 }
+                                let hl_accent = highlight_swatch_color32(active_highlight_color);
+                                if mode_segment_button(
+                                    ui,
+                                    Vec2::new(26.0, 24.0),
+                                    cursor_mode == CursorMode::Highlight,
+                                    "Highlight text (H)",
+                                    |p, r, c| draw_highlighter_icon(p, r, c, hl_accent),
+                                )
+                                .clicked()
+                                {
+                                    actions.push(HudAction::SetCursorMode(CursorMode::Highlight));
+                                }
                             });
                         });
+
+                    if cursor_mode == CursorMode::Highlight {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for color in HighlightColor::ALL {
+                                if swatch_button(ui, color, active_highlight_color == color)
+                                    .clicked()
+                                {
+                                    actions.push(HudAction::SetHighlightColor(color));
+                                }
+                            }
+                        });
+                    }
 
                     ui.separator();
                     if ui
@@ -1326,6 +1601,48 @@ pub fn build_hud(
                     });
                 });
         }
+        Some(ActiveOverlay::Highlights) => {
+            let max_drawer_h = (ctx.content_rect().height() - 130.0).max(220.0);
+            egui::Area::new(egui::Id::unique("hud_highlights_panel"))
+                .anchor(Align2::LEFT_TOP, Vec2::new(14.0, 62.0))
+                .show(&ctx, |ui| {
+                    ui.set_opacity(opacity);
+                    glass_drawer_frame().show(ui, |ui| {
+                        ui.set_width(320.0);
+                        ui.set_max_height(max_drawer_h);
+
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Highlights")
+                                    .font(FontId::proportional(16.0))
+                                    .color(Color32::from_rgb(246, 236, 220))
+                                    .strong(),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if icon_button(
+                                        ui,
+                                        Vec2::new(24.0, 24.0),
+                                        true,
+                                        "Close (Esc)",
+                                        draw_close_icon,
+                                    )
+                                    .clicked()
+                                    {
+                                        hud.close_overlay(ActiveOverlay::Highlights);
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+
+                        draw_highlights_panel(ui, highlights, &mut actions);
+                    });
+                });
+        }
         Some(ActiveOverlay::Settings) => {
             let max_drawer_h = (ctx.content_rect().height() - 130.0).max(220.0);
             egui::Area::new(egui::Id::unique("hud_settings_popover"))
@@ -1520,6 +1837,95 @@ fn draw_bookmarks_panel(
         }
         ui.add_space(4.0);
         ui.small("Tip: double-click a bookmark to edit its label.");
+    });
+}
+
+fn draw_highlights_panel(ui: &mut Ui, highlights: &[TextHighlight], actions: &mut Vec<HudAction>) {
+    if highlights.is_empty() {
+        ui.weak("No highlights yet. Select text and press H, or switch to Highlight mode (H).");
+        return;
+    }
+
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        for hl in highlights {
+            list_card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
+                    ui.painter().circle_filled(
+                        dot_rect.center(),
+                        4.5,
+                        highlight_swatch_color32(hl.color),
+                    );
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(format!("p. {}", hl.page_index + 1))
+                                    .font(FontId::proportional(13.0))
+                                    .color(Color32::from_rgb(232, 206, 168))
+                                    .strong(),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text("Jump to highlighted page")
+                        .clicked()
+                    {
+                        actions.push(HudAction::JumpToPage(hl.page_index));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icon_button(
+                            ui,
+                            Vec2::new(22.0, 22.0),
+                            true,
+                            "Delete highlight",
+                            draw_trash_icon,
+                        )
+                        .clicked()
+                        {
+                            actions.push(HudAction::DeleteHighlight(hl.id));
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Copy")
+                                        .font(FontId::proportional(12.0))
+                                        .color(Color32::from_rgba_unmultiplied(232, 220, 202, 215)),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text("Copy highlighted text")
+                            .clicked()
+                        {
+                            actions.push(HudAction::CopyHighlight(hl.id));
+                        }
+                    });
+                });
+
+                let quote = hl.quote_text.trim();
+                if !quote.is_empty() {
+                    let preview = truncate_label(quote, 140);
+                    let resp = ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new(preview)
+                                    .font(FontId::proportional(13.0))
+                                    .color(Color32::from_rgb(242, 232, 216)),
+                            )
+                            .wrap()
+                            .sense(Sense::click()),
+                        )
+                        .on_hover_text("Jump to highlighted page");
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        actions.push(HudAction::JumpToPage(hl.page_index));
+                    }
+                }
+            });
+            ui.add_space(5.0);
+        }
     });
 }
 
@@ -1745,8 +2151,11 @@ fn draw_settings_panel(
     ui.label(RichText::new("Shortcuts").strong());
     ui.small("Left / Right / Space / Shift+Space : Turn spread");
     ui.small("Up / Down : Camera tilt");
-    ui.small("V / S : Hand / Select text mode");
+    ui.small("V / S / H : Hand / Select / Highlight mode");
     ui.small(format!("{MOD_KEY}+C : Copy selected text"));
+    ui.small(format!(
+        "{MOD_KEY}+Z / {MOD_KEY}+Shift+Z : Undo / Redo highlight"
+    ));
     ui.small(format!("{MOD_KEY}+F : Find in book"));
     ui.small(format!("{MOD_KEY}+G : Go to page"));
     ui.small("B : Toggle bookmark");

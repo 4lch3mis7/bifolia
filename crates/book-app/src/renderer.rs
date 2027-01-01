@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
-use book_core::{MipLevel, TextRect, build_mip_chain_box};
+use book_core::{
+    HighlightColor, MipLevel, ReadingMood, TextHighlight, TextRect, build_mip_chain_box,
+};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use image::RgbaImage;
@@ -95,6 +97,68 @@ impl Default for SelectionUniform {
     }
 }
 
+/// GPU storage-buffer entry matching `InkHighlightRect` in `shaders/page_curl.wgsl`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+struct InkHighlightRectGpu {
+    uv: [f32; 4],
+    color: [f32; 4],
+}
+
+/// Dynamically growing read-only GPU storage buffer for archival page ink highlights.
+struct InkHighlightBuffer {
+    buffer: wgpu::Buffer,
+    cap_rects: usize,
+    label: String,
+}
+
+impl InkHighlightBuffer {
+    const INITIAL_CAP: usize = 64;
+
+    fn new(device: &wgpu::Device, label: &str) -> Self {
+        let byte_size = 16 + Self::INITIAL_CAP * std::mem::size_of::<InkHighlightRectGpu>();
+        let zeros = vec![0u8; byte_size];
+        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: &zeros,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        Self {
+            buffer,
+            cap_rects: Self::INITIAL_CAP,
+            label: label.to_string(),
+        }
+    }
+
+    fn write(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        entries: &[InkHighlightRectGpu],
+    ) {
+        let count = entries.len();
+        if count == 0 {
+            let zero = [0u32; 4];
+            queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&zero));
+            return;
+        }
+        if count > self.cap_rects {
+            let new_cap = count.next_power_of_two().max(Self::INITIAL_CAP);
+            let byte_size = 16 + new_cap * std::mem::size_of::<InkHighlightRectGpu>();
+            let zeros = vec![0u8; byte_size];
+            self.buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(&self.label),
+                contents: &zeros,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            });
+            self.cap_rects = new_cap;
+        }
+        let header = [count as u32, 0u32, 0u32, 0u32];
+        queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&header));
+        queue.write_buffer(&self.buffer, 16, bytemuck::cast_slice(entries));
+    }
+}
+
 struct PageDrawSlot {
     uniform_buffer: wgpu::Buffer,
     selection_buffer: wgpu::Buffer,
@@ -134,6 +198,11 @@ pub struct BookRenderer {
     slot_left: PageDrawSlot,
     slot_right: PageDrawSlot,
     slot_turn: PageDrawSlot,
+    ink_left: InkHighlightBuffer,
+    ink_right: InkHighlightBuffer,
+    ink_turn_front: InkHighlightBuffer,
+    ink_turn_back: InkHighlightBuffer,
+    ink_empty: InkHighlightBuffer,
 
     post_pipeline: wgpu::RenderPipeline,
     post_bgl: wgpu::BindGroupLayout,
@@ -588,6 +657,26 @@ impl BookRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -851,6 +940,11 @@ impl BookRenderer {
         let slot_left = PageDrawSlot::new(&device, "page_slot_left");
         let slot_right = PageDrawSlot::new(&device, "page_slot_right");
         let slot_turn = PageDrawSlot::new(&device, "page_slot_turn");
+        let ink_left = InkHighlightBuffer::new(&device, "ink_left");
+        let ink_right = InkHighlightBuffer::new(&device, "ink_right");
+        let ink_turn_front = InkHighlightBuffer::new(&device, "ink_turn_front");
+        let ink_turn_back = InkHighlightBuffer::new(&device, "ink_turn_back");
+        let ink_empty = InkHighlightBuffer::new(&device, "ink_empty");
 
         let placeholder_img = RgbaImage::from_pixel(1, 1, image::Rgba([244, 239, 228, 255]));
         let placeholder_view = create_page_view(&device, &queue, &placeholder_img, "placeholder");
@@ -956,6 +1050,11 @@ impl BookRenderer {
             slot_left,
             slot_right,
             slot_turn,
+            ink_left,
+            ink_right,
+            ink_turn_front,
+            ink_turn_back,
+            ink_empty,
             post_pipeline,
             post_bgl,
             post_sampler,
@@ -1003,6 +1102,43 @@ impl BookRenderer {
         self.page_textures.clear();
         self.page_highlights.clear();
         self.set_selection_rects(&[], &[]);
+        self.clear_ink_highlights();
+    }
+
+    /// Clear all committed and preview archival ink highlight buffers.
+    pub fn clear_ink_highlights(&mut self) {
+        self.ink_left.write(&self.device, &self.queue, &[]);
+        self.ink_right.write(&self.device, &self.queue, &[]);
+        self.ink_turn_front.write(&self.device, &self.queue, &[]);
+        self.ink_turn_back.write(&self.device, &self.queue, &[]);
+    }
+
+    /// Upload committed and live-preview archival ink highlights for resting and curling pages.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_ink_highlights(
+        &mut self,
+        mood: ReadingMood,
+        left_committed: &[TextHighlight],
+        left_preview: Option<(HighlightColor, &[TextRect])>,
+        right_committed: &[TextHighlight],
+        right_preview: Option<(HighlightColor, &[TextRect])>,
+        turn_front_committed: &[TextHighlight],
+        turn_back_committed: &[TextHighlight],
+    ) {
+        let strength = match mood {
+            ReadingMood::EveningLamp => 0.55,
+            ReadingMood::WarmStudy | ReadingMood::Daylight => 0.65,
+        };
+        let left_gpu = pack_ink_entries(left_committed, left_preview, strength);
+        let right_gpu = pack_ink_entries(right_committed, right_preview, strength);
+        let turn_f_gpu = pack_ink_entries(turn_front_committed, None, strength);
+        let turn_b_gpu = pack_ink_entries(turn_back_committed, None, strength);
+        self.ink_left.write(&self.device, &self.queue, &left_gpu);
+        self.ink_right.write(&self.device, &self.queue, &right_gpu);
+        self.ink_turn_front
+            .write(&self.device, &self.queue, &turn_f_gpu);
+        self.ink_turn_back
+            .write(&self.device, &self.queue, &turn_b_gpu);
     }
 
     /// Update active UV-space text selection rectangles for the resting left and right pages.
@@ -1349,6 +1485,8 @@ impl BookRenderer {
             &self.white_overlay_view,
             left_hl,
             &self.slot_left.selection_buffer,
+            &self.ink_empty.buffer,
+            &self.ink_left.buffer,
             &self.page_sampler,
             "left_page_bg",
         );
@@ -1387,6 +1525,8 @@ impl BookRenderer {
             right_hl,
             &self.white_overlay_view,
             &self.slot_right.selection_buffer,
+            &self.ink_right.buffer,
+            &self.ink_empty.buffer,
             &self.page_sampler,
             "right_page_bg",
         );
@@ -1418,6 +1558,8 @@ impl BookRenderer {
                 f_hl,
                 b_hl,
                 &self.slot_turn.selection_buffer,
+                &self.ink_turn_front.buffer,
+                &self.ink_turn_back.buffer,
                 &self.page_sampler,
                 "turning_page_bg",
             )
@@ -1618,6 +1760,41 @@ impl PageDrawSlot {
             selection_buffer,
         }
     }
+}
+
+fn pack_ink_entries(
+    committed: &[TextHighlight],
+    preview: Option<(HighlightColor, &[TextRect])>,
+    strength: f32,
+) -> Vec<InkHighlightRectGpu> {
+    let preview_len = preview.map_or(0, |(_, r)| r.len());
+    let total = committed
+        .iter()
+        .map(|h| h.rects.len())
+        .sum::<usize>()
+        .saturating_add(preview_len);
+    let mut out = Vec::with_capacity(total);
+    for hl in committed {
+        let lin = hl.color.linear_rgb();
+        let color = [lin[0], lin[1], lin[2], strength];
+        for r in &hl.rects {
+            out.push(InkHighlightRectGpu {
+                uv: [r.u0, r.v0, r.u1, r.v1],
+                color,
+            });
+        }
+    }
+    if let Some((color_enum, rects)) = preview {
+        let lin = color_enum.linear_rgb();
+        let color = [lin[0], lin[1], lin[2], strength];
+        for r in rects {
+            out.push(InkHighlightRectGpu {
+                uv: [r.u0, r.v0, r.u1, r.v1],
+                color,
+            });
+        }
+    }
+    out
 }
 
 fn write_selection_buffer(queue: &wgpu::Queue, buffer: &wgpu::Buffer, rects: &[TextRect]) {
@@ -1833,6 +2010,8 @@ fn create_page_bind_group(
     front_hl_view: &wgpu::TextureView,
     back_hl_view: &wgpu::TextureView,
     selection_buffer: &wgpu::Buffer,
+    front_ink_buffer: &wgpu::Buffer,
+    back_ink_buffer: &wgpu::Buffer,
     sampler: &wgpu::Sampler,
     label: &str,
 ) -> wgpu::BindGroup {
@@ -1867,6 +2046,14 @@ fn create_page_bind_group(
             wgpu::BindGroupEntry {
                 binding: 6,
                 resource: selection_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: front_ink_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: back_ink_buffer.as_entire_binding(),
             },
         ],
     })
