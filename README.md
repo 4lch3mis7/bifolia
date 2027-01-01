@@ -9,13 +9,13 @@ A local-only, privacy-first 3D PDF book reader written in Rust (`wgpu` + `egui` 
 ## Features
 
 - **Tactile 3D book anatomy:** Curved resting pages, shader-driven dual-sided page curl with soft PCF shadows, beveled leather hardcover overhang, tucked headband/tailband, and Archive.org-style fanned fore-edges with proportional click-to-jump.
-- **Distraction-free auto-hiding HUD:** Top and bottom controls fade away automatically after brief inactivity while reading, with direct one-click `ToC` and `Bookmarks` popovers and a non-destructive `Esc` key.
+- **Distraction-free auto-hiding HUD:** Top and bottom controls fade away automatically after brief inactivity while reading, with direct one-click `ToC`, `Bookmarks`, `Highlights`, and `Find` popovers and a non-destructive `Esc` key.
 - **Curated lighting moods:** Cook-Torrance PBR shading over a dark walnut desk with ACES Filmic tone mapping, 4× MSAA, and three switchable `ReadingMood` presets (`WarmStudy`, `EveningLamp`, `Daylight`).
-- **Live 3D search, text selection, highlighting & navigation:** Press `Ctrl+F` (`Cmd+F`) to search across the book with match highlights rendered directly on the active 3D spread, switch between **Hand** (`V`), **Select** (`S`), and **Highlight** (`H`) modes (with multiply-blended `Ochre` / `Sage` / `Rosewood` / `Slate` / `Lavender` / `Apricot` ink tints and session undo/redo), nested Table of Contents, and persistent bookmarks (`B`).
+- **Live 3D search, text selection, highlighting & navigation:** Press `Ctrl+F` (`Cmd+F`) to search across the book (including cached OCR'd pages) with match highlights rendered directly on the active 3D spread; switch between **Hand** (`V`), **Select** (`S`), and **Highlight** (`H`) modes for cross-page curved-mesh selection, clipboard copy (`Ctrl+C`/`Cmd+C`), and multiply-blended archival ink highlights (`Ochre` / `Sage` / `Rosewood` / `Slate` / `Lavender` / `Apricot`) with a dedicated **Highlights** panel, click-to-recolor/copy/delete popover, and session undo/redo. Includes nested Table of Contents and persistent bookmarks (`B`).
 - **Optional offline OCR for scanned PDFs:** If `tesseract` is installed locally (zero FFI, zero network), Bifolia automatically falls back to open-spread OCR when using **Select** or **Highlight** on scanned/image-only pages and caches results in SQLite (`Settings → OCR Languages`).
 - **Natural touchpad & optical zoom:** Axis-locked two-finger horizontal page turns (including when zoomed in at full-width fit or at page edges), native pinch-to-zoom, and optical FOV zoom that keeps outer page edges free of parallax clipping.
 - **Botanical endpaper & Unicode / देवनागरी bookplate:** Embedded William Morris botanical endpaper paired with a beveled, customizable OpenType-shaped bookplate (`सा विद्या या विमुक्तये`, powered by `cosmic-text` and bundled `Noto Serif Devanagari`).
-- **Offline-first, zero telemetry:** Zero networking crates, no accounts, no analytics. Reading progress, recent books, and bookmarks stay strictly local in SQLite, keyed by each PDF's SHA-256 fingerprint.
+- **Offline-first, zero telemetry:** Zero networking crates, no accounts, no analytics. Reading progress, recent books, bookmarks, highlights, and cached OCR pages stay strictly local in SQLite, keyed by each PDF's SHA-256 fingerprint.
 
 ## Install
 
@@ -24,31 +24,31 @@ Prebuilt **Linux**, **Windows**, and **macOS** releases (with `libpdfium.so` / `
 ### Linux — AppImage (Universal)
 
 ```bash
-curl -LO https://github.com/4lch3mis7/bifolia/releases/download/v0.3.0/bifolia-v0.3.0-x86_64.AppImage
-chmod +x bifolia-v0.3.0-x86_64.AppImage
-./bifolia-v0.3.0-x86_64.AppImage
+curl -LO https://github.com/4lch3mis7/bifolia/releases/download/v0.4.0/bifolia-v0.4.0-x86_64.AppImage
+chmod +x bifolia-v0.4.0-x86_64.AppImage
+./bifolia-v0.4.0-x86_64.AppImage
 ```
 
 ### Linux — Debian / Ubuntu (`.deb`)
 
 ```bash
-curl -LO https://github.com/4lch3mis7/bifolia/releases/download/v0.3.0/bifolia_0.3.0-1_amd64.deb
-sudo apt install ./bifolia_0.3.0-1_amd64.deb
+curl -LO https://github.com/4lch3mis7/bifolia/releases/download/v0.4.0/bifolia_0.4.0-1_amd64.deb
+sudo apt install ./bifolia_0.4.0-1_amd64.deb
 ```
 
 ### Linux — Fedora / RHEL (`.rpm`)
 
 ```bash
-curl -LO https://github.com/4lch3mis7/bifolia/releases/download/v0.3.0/bifolia-0.3.0-1.x86_64.rpm
-sudo dnf install ./bifolia-0.3.0-1.x86_64.rpm
+curl -LO https://github.com/4lch3mis7/bifolia/releases/download/v0.4.0/bifolia-0.4.0-1.x86_64.rpm
+sudo dnf install ./bifolia-0.4.0-1.x86_64.rpm
 ```
 
 ### Linux — Portable Archive (`.tar.gz`)
 
 ```bash
-curl -LO https://github.com/4lch3mis7/bifolia/releases/download/v0.3.0/bifolia-v0.3.0-x86_64-linux.tar.gz
-tar -xzf bifolia-v0.3.0-x86_64-linux.tar.gz
-cd bifolia-v0.3.0-x86_64-linux
+curl -LO https://github.com/4lch3mis7/bifolia/releases/download/v0.4.0/bifolia-v0.4.0-x86_64-linux.tar.gz
+tar -xzf bifolia-v0.4.0-x86_64-linux.tar.gz
+cd bifolia-v0.4.0-x86_64-linux
 ./install.sh
 ```
 
@@ -60,14 +60,14 @@ xdg-mime default bifolia.desktop application/pdf
 
 ### Windows (`x86_64`)
 
-- **Installer (recommended):** Download and run `bifolia-v0.3.0-x86_64-setup.exe` for Start Menu integration and optional `.pdf` "Open with" registration (supports per-user installation without admin privileges).
-- **Portable:** Download and extract `bifolia-v0.3.0-x86_64-windows.zip`, then launch `bifolia.exe` (keep `pdfium.dll` in the same folder).
+- **Installer (recommended):** Download and run `bifolia-v0.4.0-x86_64-setup.exe` for Start Menu integration and optional `.pdf` "Open with" registration (supports per-user installation without admin privileges).
+- **Portable:** Download and extract `bifolia-v0.4.0-x86_64-windows.zip`, then launch `bifolia.exe` (keep `pdfium.dll` in the same folder).
 
 > **SmartScreen note:** Unsigned Windows releases may trigger a Defender SmartScreen warning on first launch (*More info → Run anyway*). You can verify any download against `SHA256SUMS.txt` on the Releases page.
 
 ### macOS (Universal: Apple Silicon & Intel)
 
-- Download `bifolia-v0.3.0-universal-macos.dmg`, open it, and drag **Bifolia.app** into **Applications**.
+- Download `bifolia-v0.4.0-universal-macos.dmg`, open it, and drag **Bifolia.app** into **Applications**.
 - Launch Bifolia and open a PDF via **Open PDF...** (or pressing `O`), drag-and-drop onto the window, or run `/Applications/Bifolia.app/Contents/MacOS/bifolia "/path/to/book.pdf"` from Terminal.
 
 > **Gatekeeper note:** Ad-hoc signed macOS releases are not notarized by Apple and may trigger a "damaged" or "unverified developer" prompt on first launch. After moving `Bifolia.app` to `/Applications`, clear the quarantine attribute once:
@@ -94,7 +94,7 @@ xdg-mime default bifolia.desktop application/pdf
 | Click left / right fanned fore-edge | Jump proportionally into the book |
 | `Pinch` / `Ctrl+Wheel` (`Cmd+Wheel`) / `+` / `-` / `0` | Optical FOV zoom toward cursor & reset |
 | Drag / Right or Middle drag (when zoomed) | Pan across zoomed spread |
-| `V` / `S` / `H` | Switch **Hand** / **Select** / **Highlight** mode |
+| `V` / `S` / `H` | Switch **Hand** / **Select** / **Highlight** mode (or press `H` with text selected to highlight it) |
 | `Ctrl+C` (`Cmd+C`) | Copy selected text |
 | `Ctrl+Z` / `Ctrl+Shift+Z` (`Cmd+Z` / `Cmd+Shift+Z`) | Undo / Redo highlight edit |
 | `Ctrl+F` (`Cmd+F`) (`Enter` / `Shift+Enter`) | Find text in book & step through matches |
