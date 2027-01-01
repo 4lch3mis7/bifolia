@@ -83,6 +83,14 @@ fn sanitize_unit(val: f32) -> f32 {
     }
 }
 
+/// Origin of extracted page text geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TextSource {
+    #[default]
+    Native,
+    Ocr,
+}
+
 /// Reading-order word with line/block grouping and optional per-character UV bounds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextWord {
@@ -91,7 +99,8 @@ pub struct TextWord {
     pub line_id: u32,
     pub block_id: u32,
     /// Per-character UV bounds aligned with `text.chars()` when available (native PDF text);
-    /// empty for word-level sources (e.g., future OCR fallback).
+    /// empty for word-level sources (e.g., OCR fallback).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub char_rects: Vec<TextRect>,
 }
 
@@ -124,6 +133,8 @@ impl Ord for TextPos {
 pub struct PageTextLayer {
     pub page_index: usize,
     pub words: Vec<TextWord>,
+    #[serde(default)]
+    pub source: TextSource,
 }
 
 impl PageTextLayer {
@@ -134,6 +145,7 @@ impl PageTextLayer {
         Self {
             page_index,
             words: Vec::new(),
+            source: TextSource::Native,
         }
     }
 
@@ -269,7 +281,11 @@ impl PageTextLayer {
             &mut pending_newlines,
         );
 
-        Self { page_index, words }
+        Self {
+            page_index,
+            words,
+            source: TextSource::Native,
+        }
     }
 
     /// Returns `true` when the page contains at least 10 non-whitespace characters.
@@ -839,6 +855,7 @@ mod tests {
     fn ocr_word_level_fallback_without_char_rects() {
         let layer = PageTextLayer {
             page_index: 0,
+            source: TextSource::Ocr,
             words: vec![
                 TextWord {
                     rect: TextRect::new(0.1, 0.1, 0.25, 0.14),

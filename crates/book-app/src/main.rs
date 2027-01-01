@@ -6,6 +6,7 @@
 mod gesture;
 mod hud;
 mod mesh;
+mod ocr_worker;
 mod overlay;
 mod raycast;
 mod renderer;
@@ -14,19 +15,24 @@ mod textures;
 #[cfg(target_os = "linux")]
 mod wayland_pinch;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use book_core::{
-    AppConfig, Bookmark, PageCache, PendingSwitch, ReaderStore, ReadingProgress, RecentBook,
-    SearchMatch, TextPos, TextRect, default_config_path,
+    AppConfig, Bookmark, OcrCapabilities, PageCache, PageTextLayer, PendingSwitch, ReaderStore,
+    ReadingProgress, RecentBook, SearchMatch, TextPos, TextRect, TextSource, default_config_path,
+    detect_ocr_capabilities,
 };
 use gesture::{GestureAction, SwipeDirection, TouchpadGesture};
 use glam::Vec2;
-use hud::{CursorMode, HudAction, HudState, build_hud, configure_fonts, configure_theme};
+use hud::{
+    ActiveOverlay, CursorMode, HudAction, HudState, build_hud, configure_fonts, configure_theme,
+};
+use ocr_worker::{OcrJob, OcrWorker};
 use overlay::{OverlayVertex, push_rect_quad};
 use raycast::{
     ForeEdgeHit, PageHit, PageSide, project_page_uv, raycast_book_page, raycast_fore_edge,
@@ -449,6 +455,14 @@ struct BookApp {
     applied_cursor: Option<CursorIcon>,
     force_cursor_sync: bool,
     clipboard: Option<arboard::Clipboard>,
+    ocr_caps: Option<OcrCapabilities>,
+    ocr_caps_probed: bool,
+    ocr_generation: Arc<AtomicU64>,
+    ocr_worker: OcrWorker,
+    ocr_in_flight: HashSet<usize>,
+    ocr_failed_pages: HashSet<(usize, String)>,
+    ocr_notice_shown_for: Option<String>,
+    ocr_lang_draft: String,
 }
 
 impl BookApp {
@@ -479,6 +493,9 @@ impl BookApp {
         let egui_ctx = egui::Context::default();
         configure_fonts(&egui_ctx);
         configure_theme(&egui_ctx);
+        let ocr_generation = Arc::new(AtomicU64::new(0));
+        let ocr_worker = OcrWorker::new(Arc::clone(&ocr_generation));
+        let ocr_lang_draft = app_config.ocr_languages.clone().unwrap_or_default();
 
         Self {
             initial_pdf,
@@ -522,6 +539,14 @@ impl BookApp {
             applied_cursor: None,
             force_cursor_sync: true,
             clipboard: arboard::Clipboard::new().ok(),
+            ocr_caps: None,
+            ocr_caps_probed: false,
+            ocr_generation,
+            ocr_worker,
+            ocr_in_flight: HashSet::new(),
+            ocr_failed_pages: HashSet::new(),
+            ocr_notice_shown_for: None,
+            ocr_lang_draft,
         }
     }
 
@@ -672,10 +697,13 @@ impl BookApp {
         self.hud.note_pointer_activity(Instant::now());
         reader.turn = None;
         self.reader = Some(reader);
+        self.ocr_failed_pages.clear();
+        self.bump_ocr_generation();
         self.camera.reset();
         self.request_current_spread();
         if self.cursor_mode == CursorMode::Select {
             self.request_visible_text_layers();
+            self.maybe_start_ocr_for_visible_spread();
         }
         self.persist_progress();
         self.update_title();
@@ -806,9 +834,24 @@ impl BookApp {
             && now >= deadline
         {
             self.search_debounce_deadline = None;
+            let query = self.hud.search_query.clone();
+            let mut ocr_map: HashMap<usize, Arc<PageTextLayer>> = HashMap::new();
+            if !query.trim().is_empty()
+                && let Some(sha) = self
+                    .reader
+                    .as_ref()
+                    .map(|r| r.cache.metadata().sha256.clone())
+                && let Some(lang) = self.resolve_ocr_lang_for_cache()
+                && let Some(store) = self.store.as_ref()
+                && let Ok(layers) = store.list_ocr_pages_for_book(&sha, &lang)
+            {
+                for layer in layers {
+                    ocr_map.insert(layer.page_index, Arc::new(layer));
+                }
+            }
             if let Some(reader) = self.reader.as_mut() {
-                reader.cache.request_search(&self.hud.search_query);
-                reader.search_in_flight = !self.hud.search_query.trim().is_empty();
+                reader.cache.request_search_with_ocr(&query, ocr_map);
+                reader.search_in_flight = !query.trim().is_empty();
                 if !reader.search_in_flight {
                     reader.search_matches.clear();
                     reader.active_search_idx = None;
@@ -972,11 +1015,337 @@ impl BookApp {
         if mode == CursorMode::Select {
             self.fore_edge_hover = None;
             self.request_visible_text_layers();
+            self.maybe_start_ocr_for_visible_spread();
         } else {
             self.clear_text_selection();
+            self.bump_ocr_generation();
         }
         if let Some(win) = self.window.as_ref() {
             win.request_redraw();
+        }
+    }
+
+    fn ensure_ocr_caps(&mut self) {
+        if self.ocr_caps_probed {
+            return;
+        }
+        self.ocr_caps_probed = true;
+        self.ocr_caps = detect_ocr_capabilities().cloned();
+        if self.ocr_lang_draft.trim().is_empty() {
+            self.ocr_lang_draft = self
+                .ocr_caps
+                .as_ref()
+                .map(OcrCapabilities::default_lang_string)
+                .unwrap_or_else(|| "eng".to_string());
+        }
+    }
+
+    fn ocr_status_text(&self) -> String {
+        if !self.ocr_caps_probed {
+            return "Checking Tesseract...".to_string();
+        }
+        match self.ocr_caps.as_ref() {
+            Some(caps) if caps.installed_langs.is_empty() => {
+                "Tesseract found (no language packs)".to_string()
+            }
+            Some(caps) => format!("Tesseract ready ({})", caps.installed_langs.join(", ")),
+            None => "Tesseract not found in PATH".to_string(),
+        }
+    }
+
+    fn resolve_ocr_lang_for_cache(&mut self) -> Option<String> {
+        if let Some(raw) = self.app_config.ocr_languages.as_deref() {
+            let parts: Vec<&str> = raw
+                .split('+')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !parts.is_empty() {
+                return Some(parts.join("+"));
+            }
+        }
+        self.ensure_ocr_caps();
+        self.ocr_caps.as_ref()?.resolve_lang(None).ok()
+    }
+
+    fn bump_ocr_generation(&mut self) {
+        let next = self.ocr_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(reader) = self.reader.as_ref() {
+            reader.cache.sync_ocr_generation(next);
+        }
+        self.ocr_in_flight.clear();
+    }
+
+    fn show_ocr_notice_once(&mut self, message: &str) {
+        if self.ocr_notice_shown_for.as_deref() == Some(message) {
+            return;
+        }
+        self.ocr_notice_shown_for = Some(message.to_string());
+        self.hud.set_status(message.to_string(), Instant::now());
+        if let Some(win) = self.window.as_ref() {
+            win.request_redraw();
+        }
+    }
+
+    fn apply_ocr_languages(&mut self, raw: String) {
+        let normalized = raw
+            .split('+')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("+");
+        self.app_config.ocr_languages = (!normalized.is_empty()).then_some(normalized.clone());
+        self.save_app_config();
+
+        self.ensure_ocr_caps();
+        if normalized.is_empty() {
+            self.ocr_lang_draft = self
+                .ocr_caps
+                .as_ref()
+                .map(OcrCapabilities::default_lang_string)
+                .unwrap_or_else(|| "eng".to_string());
+        } else {
+            self.ocr_lang_draft = normalized;
+        }
+
+        self.ocr_failed_pages.clear();
+        self.ocr_notice_shown_for = None;
+        self.bump_ocr_generation();
+        if let Some(reader) = self.reader.as_mut() {
+            reader.cache.invalidate_ocr_layers();
+        }
+        self.clear_text_selection();
+
+        if let Some(caps) = self.ocr_caps.as_ref() {
+            if let Err(err) = caps.resolve_lang(self.app_config.ocr_languages.as_deref()) {
+                self.show_ocr_notice_once(&err);
+            }
+        } else {
+            self.show_ocr_notice_once("Tesseract not found — OCR unavailable");
+        }
+
+        if self.cursor_mode == CursorMode::Select {
+            self.request_visible_text_layers();
+            self.maybe_start_ocr_for_visible_spread();
+        }
+        if let Some(win) = self.window.as_ref() {
+            win.request_redraw();
+        }
+    }
+
+    /// Load cached SQLite OCR layers for visible scanned pages without spawning Tesseract.
+    fn hydrate_visible_cached_ocr(&mut self) {
+        let (Some(store), Some(reader)) = (self.store.as_ref(), self.reader.as_mut()) else {
+            return;
+        };
+        let (left, right) = reader.current_pages();
+        let sha = reader.cache.metadata().sha256.clone();
+        let pages: Vec<usize> = [left, right]
+            .into_iter()
+            .flatten()
+            .filter(|&idx| {
+                reader
+                    .cache
+                    .get_text_layer(idx)
+                    .is_some_and(|l| l.source == TextSource::Native && !l.has_usable_text())
+            })
+            .collect();
+        if pages.is_empty() {
+            return;
+        }
+        let lang = if let Some(raw) = self.app_config.ocr_languages.as_deref() {
+            let parts: Vec<&str> = raw
+                .split('+')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.is_empty() {
+                self.ocr_caps
+                    .as_ref()
+                    .and_then(|c| c.resolve_lang(None).ok())
+            } else {
+                Some(parts.join("+"))
+            }
+        } else {
+            self.ocr_caps
+                .as_ref()
+                .and_then(|c| c.resolve_lang(None).ok())
+        };
+        let Some(lang) = lang else {
+            return;
+        };
+        let mut hydrated = false;
+        for page_idx in pages {
+            if let Ok(Some(layer)) = store.get_ocr_page(&sha, page_idx, &lang) {
+                reader.cache.insert_text_layer(page_idx, Arc::new(layer));
+                hydrated = true;
+            }
+        }
+        if hydrated {
+            self.selection_dirty = true;
+            if let Some(win) = self.window.as_ref() {
+                win.request_redraw();
+            }
+        }
+    }
+
+    /// Strictly open-spread OCR trigger: runs only for visible spread pages when `Select` mode
+    /// is active, native extraction finished with `< 10` non-whitespace chars, and SQLite misses.
+    fn maybe_start_ocr_for_visible_spread(&mut self) {
+        if self.cursor_mode != CursorMode::Select {
+            return;
+        }
+        let (pages, sha) = {
+            let Some(reader) = self.reader.as_mut() else {
+                return;
+            };
+            let (left, right) = reader.current_pages();
+            let sha = reader.cache.metadata().sha256.clone();
+            let needing: Vec<usize> = [left, right]
+                .into_iter()
+                .flatten()
+                .filter(|&idx| {
+                    reader
+                        .cache
+                        .get_text_layer(idx)
+                        .is_some_and(|l| l.source == TextSource::Native && !l.has_usable_text())
+                })
+                .collect();
+            (needing, sha)
+        };
+        if pages.is_empty() {
+            return;
+        }
+
+        self.ensure_ocr_caps();
+        let lang = match self.ocr_caps.as_ref() {
+            Some(caps) => match caps.resolve_lang(self.app_config.ocr_languages.as_deref()) {
+                Ok(l) => l,
+                Err(msg) => {
+                    self.show_ocr_notice_once(&msg);
+                    return;
+                }
+            },
+            None => {
+                self.show_ocr_notice_once("Tesseract not found — OCR unavailable");
+                return;
+            }
+        };
+
+        let cur_gen = self.ocr_generation.load(Ordering::Relaxed);
+        let mut hydrated_any = false;
+        for page_idx in pages {
+            if let Some(store) = self.store.as_ref()
+                && let Ok(Some(cached)) = store.get_ocr_page(&sha, page_idx, &lang)
+            {
+                if let Some(reader) = self.reader.as_mut() {
+                    reader.cache.insert_text_layer(page_idx, Arc::new(cached));
+                }
+                hydrated_any = true;
+                continue;
+            }
+            if self.ocr_in_flight.contains(&page_idx)
+                || self.ocr_failed_pages.contains(&(page_idx, lang.clone()))
+            {
+                continue;
+            }
+            if let Some(reader) = self.reader.as_mut() {
+                self.ocr_in_flight.insert(page_idx);
+                reader.cache.request_ocr_render(page_idx, cur_gen);
+            }
+        }
+        if hydrated_any {
+            self.selection_dirty = true;
+            if let Some(win) = self.window.as_ref() {
+                win.request_redraw();
+            }
+        }
+    }
+
+    fn poll_ocr_events(&mut self) {
+        let cur_gen = self.ocr_generation.load(Ordering::Relaxed);
+        let (images, book_hash) = match self.reader.as_mut() {
+            Some(r) => (r.cache.take_ocr_images(), r.cache.metadata().sha256.clone()),
+            None => return,
+        };
+
+        for img in images {
+            if img.generation != cur_gen {
+                continue;
+            }
+            match img.result {
+                Ok((png_bytes, img_w, img_h)) => {
+                    self.ensure_ocr_caps();
+                    let Some(caps) = self.ocr_caps.clone() else {
+                        self.ocr_in_flight.remove(&img.page_index);
+                        self.show_ocr_notice_once("Tesseract not found — OCR unavailable");
+                        continue;
+                    };
+                    let lang = match caps.resolve_lang(self.app_config.ocr_languages.as_deref()) {
+                        Ok(l) => l,
+                        Err(msg) => {
+                            self.ocr_in_flight.remove(&img.page_index);
+                            self.show_ocr_notice_once(&msg);
+                            continue;
+                        }
+                    };
+                    self.ocr_worker.submit(OcrJob {
+                        book_hash: book_hash.clone(),
+                        page_index: img.page_index,
+                        lang,
+                        binary_path: caps.binary_path,
+                        png_bytes,
+                        img_w,
+                        img_h,
+                        generation: img.generation,
+                    });
+                }
+                Err(err) => {
+                    self.ocr_in_flight.remove(&img.page_index);
+                    log::warn!(
+                        "failed to render grayscale OCR image for page {}: {err}",
+                        img.page_index
+                    );
+                }
+            }
+        }
+
+        let results = self.ocr_worker.drain_results();
+        for res in results {
+            if res.book_hash != book_hash || res.generation != cur_gen {
+                continue;
+            }
+            self.ocr_in_flight.remove(&res.page_index);
+            match res.result {
+                Ok(Some(layer)) => {
+                    if let Some(store) = self.store.as_ref()
+                        && let Err(err) =
+                            store.save_ocr_page(&res.book_hash, res.page_index, &res.lang, &layer)
+                    {
+                        log::warn!(
+                            "failed to save OCR page {} to SQLite cache: {err}",
+                            res.page_index
+                        );
+                    }
+                    if let Some(reader) = self.reader.as_mut() {
+                        reader
+                            .cache
+                            .insert_text_layer(res.page_index, Arc::new(layer));
+                    }
+                    self.selection_dirty = true;
+                    if let Some(win) = self.window.as_ref() {
+                        win.request_redraw();
+                    }
+                }
+                Ok(None) => {
+                    // Cancelled cleanly by generation advance.
+                }
+                Err(err) => {
+                    log::warn!("OCR failed on page {}: {err}", res.page_index);
+                    self.ocr_failed_pages.insert((res.page_index, res.lang));
+                    self.show_ocr_notice_once(&err);
+                }
+            }
         }
     }
 
@@ -1208,9 +1577,11 @@ impl BookApp {
             reader.turn = None;
             reader.spread_index = spread;
             self.clear_text_selection();
+            self.bump_ocr_generation();
             self.request_current_spread();
             if self.cursor_mode == CursorMode::Select {
                 self.request_visible_text_layers();
+                self.maybe_start_ocr_for_visible_spread();
             }
             self.persist_progress();
             self.update_title();
@@ -1304,6 +1675,10 @@ impl BookApp {
         if text_updated {
             if self.text_selection.is_some() {
                 self.selection_dirty = true;
+            }
+            self.hydrate_visible_cached_ocr();
+            if self.cursor_mode == CursorMode::Select {
+                self.maybe_start_ocr_for_visible_spread();
             }
             if let Some(win) = self.window.as_ref() {
                 win.request_redraw();
@@ -1422,6 +1797,7 @@ impl BookApp {
                 }
                 HudAction::SetCursorMode(mode) => self.set_cursor_mode(mode),
                 HudAction::CopySelection => self.copy_active_selection(),
+                HudAction::ApplyOcrLanguages(raw) => self.apply_ocr_languages(raw),
             }
         }
     }
@@ -1720,8 +2096,9 @@ impl BookApp {
                     .max(0.5);
                 let moved_px =
                     (x - self.selection_drag_origin.0).hypot(y - self.selection_drag_origin.1);
-                if moved_px >= 4.0 * scale {
+                if !self.selection_drag_moved && moved_px >= 4.0 * scale {
                     self.selection_drag_moved = true;
+                    self.selection_dirty = true;
                 }
                 if let Some(hit) = self.raycast_page_cursor(x, y)
                     && let Some(reader) = self.reader.as_mut()
@@ -1799,6 +2176,7 @@ impl BookApp {
             if !self.selection_drag_moved {
                 self.clear_text_selection();
             } else if self.extract_selected_text().is_some() {
+                self.selection_dirty = true;
                 self.copy_pill_pos = self.compute_copy_pill_pos();
             } else {
                 self.clear_text_selection();
@@ -2267,6 +2645,7 @@ impl ApplicationHandler for BookApp {
                 self.poll_bookplate_debounce(now);
                 self.poll_search_debounce(now);
                 let _uploaded = self.sync_worker_events();
+                self.poll_ocr_events();
                 self.flush_search_highlights();
                 self.flush_selection_highlights();
 
@@ -2320,13 +2699,22 @@ impl ApplicationHandler for BookApp {
                 }
                 if committed {
                     self.clear_text_selection();
+                    self.bump_ocr_generation();
                     self.request_current_spread();
                     if self.cursor_mode == CursorMode::Select {
                         self.request_visible_text_layers();
+                        self.maybe_start_ocr_for_visible_spread();
                     }
                     self.persist_progress();
                     self.update_title();
                 }
+
+                // Lazily probe Tesseract capabilities when the user opens Settings.
+                if self.hud.is_overlay_open(ActiveOverlay::Settings) && !self.ocr_caps_probed {
+                    self.ensure_ocr_caps();
+                }
+                let ocr_active = !self.ocr_in_flight.is_empty();
+                let ocr_status_text = self.ocr_status_text();
 
                 // Run `egui` overlay pass.
                 let pointer_over_page = self.pointer_over_page();
@@ -2423,6 +2811,9 @@ impl ApplicationHandler for BookApp {
                                 hovered_drop_label.as_deref(),
                                 cursor_mode,
                                 self.copy_pill_pos,
+                                ocr_active,
+                                &mut self.ocr_lang_draft,
+                                &ocr_status_text,
                             );
                             // Keep egui's requested cursor aligned with `Select` mode so
                             // `handle_platform_output` never flickers back to `Default`.
@@ -2534,6 +2925,7 @@ impl ApplicationHandler for BookApp {
         self.poll_zoom_debounce(now);
         self.poll_bookplate_debounce(now);
         self.poll_search_debounce(now);
+        self.poll_ocr_events();
 
         let gesture_action = self.gesture.poll_idle(now);
         if gesture_action != GestureAction::None {
@@ -2588,11 +2980,13 @@ impl ApplicationHandler for BookApp {
         }
 
         let loading_active = self.pending_open.is_some() || self.awaiting_first_spread.is_some();
+        let ocr_active = !self.ocr_in_flight.is_empty();
         if animating_turn
             || self.camera.is_animating()
             || has_queued_upload
             || hud_animating
             || loading_active
+            || ocr_active
         {
             event_loop.set_control_flow(ControlFlow::Poll);
             if let Some(win) = self.window.as_ref() {

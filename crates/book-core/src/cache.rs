@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -10,7 +11,9 @@ use lru::LruCache;
 
 use crate::document::{Document, PageSize, PageTextLayer, SearchMatch, SpreadLayout, TocEntry};
 use crate::error::{CoreError, Result};
+use crate::ocr::{encode_grayscale_png, ocr_render_dimensions};
 use crate::pdf::{PdfDocument, load_pdfium};
+use crate::text::TextSource;
 use pdfium_render::prelude::Pdfium;
 
 /// A single RGBA mipmap level precomputed off the render thread.
@@ -133,10 +136,16 @@ enum WorkerCommand {
     Search {
         search_id: u64,
         query: String,
+        ocr_layers: HashMap<usize, Arc<PageTextLayer>>,
     },
     ExtractTextLayer {
         page_index: usize,
         doc_epoch: u64,
+    },
+    RenderForOcr {
+        page_index: usize,
+        doc_epoch: u64,
+        generation: u64,
     },
     Shutdown,
 }
@@ -149,6 +158,19 @@ enum WorkerEvent {
         doc_epoch: u64,
         layer: Arc<PageTextLayer>,
     },
+    OcrImage {
+        page_index: usize,
+        doc_epoch: u64,
+        generation: u64,
+        result: Result<(Vec<u8>, u32, u32)>,
+    },
+}
+
+/// High-DPI grayscale PNG rendered by the PDFium worker for offline OCR.
+pub struct OcrRenderedImage {
+    pub page_index: usize,
+    pub generation: u64,
+    pub result: Result<(Vec<u8>, u32, u32)>,
 }
 
 /// Search results returned asynchronously by the background PDF worker.
@@ -199,6 +221,8 @@ pub struct PageCache {
     text_layers: LruCache<usize, Arc<PageTextLayer>>,
     text_in_flight: HashSet<usize>,
     text_layers_updated: bool,
+    ready_ocr_images: VecDeque<OcrRenderedImage>,
+    ocr_generation: Arc<AtomicU64>,
     doc_epoch: u64,
     search_generation: u64,
     search_in_flight: bool,
@@ -218,6 +242,8 @@ impl PageCache {
         let (res_tx, res_rx) = unbounded::<WorkerEvent>();
 
         let worker_path = path.clone();
+        let ocr_generation = Arc::new(AtomicU64::new(0));
+        let worker_ocr_gen = Arc::clone(&ocr_generation);
         let worker = thread::Builder::new()
             .name("pdf-rasterizer".to_string())
             .spawn(move || {
@@ -240,7 +266,7 @@ impl PageCache {
                     return;
                 }
 
-                worker_loop(&pdfium, doc, &cmd_rx, &res_tx);
+                worker_loop(&pdfium, doc, &cmd_rx, &res_tx, &worker_ocr_gen);
             })?;
 
         let metadata = init_rx
@@ -258,6 +284,8 @@ impl PageCache {
             text_layers: LruCache::new(text_cap),
             text_in_flight: HashSet::new(),
             text_layers_updated: false,
+            ready_ocr_images: VecDeque::new(),
+            ocr_generation,
             doc_epoch: 0,
             search_generation: 0,
             search_in_flight: false,
@@ -296,6 +324,7 @@ impl PageCache {
         self.text_layers.clear();
         self.text_in_flight.clear();
         self.text_layers_updated = false;
+        self.ready_ocr_images.clear();
         self.doc_epoch = self.doc_epoch.wrapping_add(1);
         self.latest_search = None;
         self.search_in_flight = false;
@@ -363,6 +392,49 @@ impl PageCache {
         {
             self.text_in_flight.insert(page_index);
         }
+    }
+
+    /// Update the worker's cancellation counter so queued stale OCR renders skip immediately.
+    pub fn sync_ocr_generation(&self, generation: u64) {
+        self.ocr_generation.store(generation, Ordering::Relaxed);
+    }
+
+    /// Insert or replace an in-memory [`PageTextLayer`] (e.g., from SQLite cache or fresh OCR).
+    pub fn insert_text_layer(&mut self, page_index: usize, layer: Arc<PageTextLayer>) {
+        self.text_in_flight.remove(&page_index);
+        self.text_layers.put(page_index, layer);
+        self.text_layers_updated = true;
+    }
+
+    /// Drop cached in-memory OCR layers so changing `ocr_languages` re-runs OCR cleanly.
+    pub fn invalidate_ocr_layers(&mut self) {
+        let to_remove: Vec<usize> = self
+            .text_layers
+            .iter()
+            .filter(|(_, layer)| layer.source == TextSource::Ocr)
+            .map(|(&idx, _)| idx)
+            .collect();
+        for idx in to_remove {
+            self.text_layers.pop(&idx);
+        }
+    }
+
+    /// Request a ~280 DPI grayscale PNG render on the PDFium worker for OCR.
+    pub fn request_ocr_render(&mut self, page_index: usize, generation: u64) {
+        if page_index >= self.metadata.page_count {
+            return;
+        }
+        self.ocr_generation.store(generation, Ordering::Relaxed);
+        let _ = self.cmd_tx.send(WorkerCommand::RenderForOcr {
+            page_index,
+            doc_epoch: self.doc_epoch,
+            generation,
+        });
+    }
+
+    /// Pop any finished grayscale PNG renders destined for the OCR worker.
+    pub fn take_ocr_images(&mut self) -> Vec<OcrRenderedImage> {
+        self.ready_ocr_images.drain(..).collect()
     }
 
     /// Returns `true` if a new [`PageTextLayer`] arrived since the last call.
@@ -476,6 +548,16 @@ impl PageCache {
     /// Start an asynchronous full-document case-insensitive search on the background worker.
     /// Returns the new monotonic `search_id`.
     pub fn request_search(&mut self, query: &str) -> u64 {
+        self.request_search_with_ocr(query, HashMap::new())
+    }
+
+    /// Start an asynchronous search combining native PDF text with cached SQLite OCR layers
+    /// for scanned pages whose native text layer is empty/unusable.
+    pub fn request_search_with_ocr(
+        &mut self,
+        query: &str,
+        ocr_layers: HashMap<usize, Arc<PageTextLayer>>,
+    ) -> u64 {
         self.search_generation = self.search_generation.wrapping_add(1);
         let search_id = self.search_generation;
         if query.trim().is_empty() {
@@ -492,6 +574,7 @@ impl PageCache {
             .send(WorkerCommand::Search {
                 search_id,
                 query: query.to_string(),
+                ocr_layers,
             })
             .is_ok()
         {
@@ -540,8 +623,33 @@ impl PageCache {
                 } => {
                     if doc_epoch == self.doc_epoch {
                         self.text_in_flight.remove(&page_index);
-                        self.text_layers.put(page_index, layer);
-                        self.text_layers_updated = true;
+                        // Don't clobber an already-loaded OCR layer with an empty native re-fetch.
+                        let keep_existing_ocr =
+                            self.text_layers.peek(&page_index).is_some_and(|existing| {
+                                existing.source == TextSource::Ocr
+                                    && layer.source == TextSource::Native
+                                    && !layer.has_usable_text()
+                            });
+                        if !keep_existing_ocr {
+                            self.text_layers.put(page_index, layer);
+                            self.text_layers_updated = true;
+                        }
+                    }
+                }
+                WorkerEvent::OcrImage {
+                    page_index,
+                    doc_epoch,
+                    generation,
+                    result,
+                } => {
+                    if doc_epoch == self.doc_epoch
+                        && generation == self.ocr_generation.load(Ordering::Relaxed)
+                    {
+                        self.ready_ocr_images.push_back(OcrRenderedImage {
+                            page_index,
+                            generation,
+                            result,
+                        });
                     }
                 }
             }
@@ -581,22 +689,31 @@ fn build_document_metadata(doc: &PdfDocument<'_>, path: PathBuf) -> DocumentMeta
     }
 }
 
+type OcrLayerMap = HashMap<usize, Arc<PageTextLayer>>;
+type PendingSearch = (u64, String, OcrLayerMap);
+
 fn worker_loop<'a>(
     pdfium: &'a Pdfium,
     mut doc: PdfDocument<'a>,
     cmd_rx: &Receiver<WorkerCommand>,
     res_tx: &Sender<WorkerEvent>,
+    ocr_generation: &AtomicU64,
 ) {
     let mut latest_gen: u64 = 0;
     let mut latest_search_id: u64 = 0;
     let mut pending_renders: Vec<(PageKey, Priority, u64)> = Vec::new();
     let mut pending_text: VecDeque<(usize, u64)> = VecDeque::new();
-    let mut pending_search: Option<(u64, String)> = None;
+    let mut pending_ocr_renders: VecDeque<(usize, u64, u64)> = VecDeque::new();
+    let mut pending_search: Option<PendingSearch> = None;
     let mut text_cache: HashMap<usize, Arc<PageTextLayer>> = HashMap::new();
 
     loop {
         // Block only when completely idle; otherwise drain immediately to coalesce latest wins.
-        if pending_renders.is_empty() && pending_text.is_empty() && pending_search.is_none() {
+        if pending_renders.is_empty()
+            && pending_text.is_empty()
+            && pending_ocr_renders.is_empty()
+            && pending_search.is_none()
+        {
             match cmd_rx.recv() {
                 Ok(cmd) => {
                     if !enqueue_worker_cmd(
@@ -608,6 +725,7 @@ fn worker_loop<'a>(
                         &mut latest_search_id,
                         &mut pending_renders,
                         &mut pending_text,
+                        &mut pending_ocr_renders,
                         &mut pending_search,
                     ) {
                         break;
@@ -627,6 +745,7 @@ fn worker_loop<'a>(
                 &mut latest_search_id,
                 &mut pending_renders,
                 &mut pending_text,
+                &mut pending_ocr_renders,
                 &mut pending_search,
             ) {
                 return;
@@ -635,9 +754,11 @@ fn worker_loop<'a>(
 
         // Drop all stale render requests from earlier generations before starting rasterization.
         pending_renders.retain(|&(_, _, g)| g == latest_gen);
+        let cur_ocr_gen = ocr_generation.load(Ordering::Relaxed);
+        pending_ocr_renders.retain(|&(_, _, g)| g == cur_ocr_gen);
 
         // Prioritize visible/prefetch page renders, then interactive text-layer extraction,
-        // before full-document search so page turns and text selection stay responsive.
+        // then open-spread OCR grayscale renders, before full-document search.
         if let Some(pos) = pending_renders
             .iter()
             .position(|&(_, p, _)| p == Priority::Visible)
@@ -680,7 +801,27 @@ fn worker_loop<'a>(
             {
                 break;
             }
-        } else if let Some((search_id, query)) = pending_search.take() {
+        } else if let Some((page_index, doc_epoch, generation)) = pending_ocr_renders.pop_front() {
+            if generation != ocr_generation.load(Ordering::Relaxed) {
+                continue;
+            }
+            let result = doc.page_size(page_index).and_then(|size| {
+                let (px_w, px_h) = ocr_render_dimensions(size.width, size.height);
+                let img = doc.render_page(page_index, px_w, px_h)?;
+                encode_grayscale_png(&img)
+            });
+            if res_tx
+                .send(WorkerEvent::OcrImage {
+                    page_index,
+                    doc_epoch,
+                    generation,
+                    result,
+                })
+                .is_err()
+            {
+                break;
+            }
+        } else if let Some((search_id, query, ocr_layers)) = pending_search.take() {
             if search_id != latest_search_id {
                 continue;
             }
@@ -700,6 +841,7 @@ fn worker_loop<'a>(
                         &mut latest_search_id,
                         &mut pending_renders,
                         &mut pending_text,
+                        &mut pending_ocr_renders,
                         &mut pending_search,
                     ) {
                         return;
@@ -708,15 +850,16 @@ fn worker_loop<'a>(
                 if search_id != latest_search_id
                     || !pending_renders.is_empty()
                     || !pending_text.is_empty()
+                    || !pending_ocr_renders.is_empty()
                 {
                     if search_id == latest_search_id && pending_search.is_none() {
-                        pending_search = Some((search_id, query.clone()));
+                        pending_search = Some((search_id, query.clone(), ocr_layers.clone()));
                     }
                     superseded = true;
                     break;
                 }
 
-                let layer = text_cache
+                let native_layer = text_cache
                     .entry(page_idx)
                     .or_insert_with(|| {
                         Arc::new(
@@ -725,7 +868,14 @@ fn worker_loop<'a>(
                         )
                     })
                     .clone();
-                for rects in layer.find_matches(&query) {
+                let effective_layer = if native_layer.has_usable_text() {
+                    native_layer
+                } else if let Some(ocr_layer) = ocr_layers.get(&page_idx) {
+                    Arc::clone(ocr_layer)
+                } else {
+                    native_layer
+                };
+                for rects in effective_layer.find_matches(&query) {
                     all_matches.push(SearchMatch {
                         page_index: page_idx,
                         rects,
@@ -758,7 +908,8 @@ fn enqueue_worker_cmd<'a>(
     latest_search_id: &mut u64,
     pending_renders: &mut Vec<(PageKey, Priority, u64)>,
     pending_text: &mut VecDeque<(usize, u64)>,
-    pending_search: &mut Option<(u64, String)>,
+    pending_ocr_renders: &mut VecDeque<(usize, u64, u64)>,
+    pending_search: &mut Option<PendingSearch>,
 ) -> bool {
     match cmd {
         WorkerCommand::Open { path, reply } => {
@@ -769,6 +920,7 @@ fn enqueue_worker_cmd<'a>(
                     text_cache.clear();
                     pending_renders.clear();
                     pending_text.clear();
+                    pending_ocr_renders.clear();
                     *pending_search = None;
                     *latest_gen = latest_gen.wrapping_add(1);
                     *latest_search_id = latest_search_id.wrapping_add(1);
@@ -802,10 +954,14 @@ fn enqueue_worker_cmd<'a>(
             }
             true
         }
-        WorkerCommand::Search { search_id, query } => {
+        WorkerCommand::Search {
+            search_id,
+            query,
+            ocr_layers,
+        } => {
             if search_id >= *latest_search_id {
                 *latest_search_id = search_id;
-                *pending_search = Some((search_id, query));
+                *pending_search = Some((search_id, query, ocr_layers));
             }
             true
         }
@@ -815,6 +971,16 @@ fn enqueue_worker_cmd<'a>(
         } => {
             if !pending_text.contains(&(page_index, doc_epoch)) {
                 pending_text.push_back((page_index, doc_epoch));
+            }
+            true
+        }
+        WorkerCommand::RenderForOcr {
+            page_index,
+            doc_epoch,
+            generation,
+        } => {
+            if !pending_ocr_renders.contains(&(page_index, doc_epoch, generation)) {
+                pending_ocr_renders.push_back((page_index, doc_epoch, generation));
             }
             true
         }

@@ -52,6 +52,7 @@ pub enum HudAction {
     ResetZoom,
     SetCursorMode(CursorMode),
     CopySelection,
+    ApplyOcrLanguages(String),
 }
 
 /// Minimal auto-hiding floating HUD state.
@@ -622,6 +623,9 @@ pub fn build_hud(
     hovered_drop_label: Option<&str>,
     cursor_mode: CursorMode,
     copy_pill_pos: Option<Pos2>,
+    ocr_active: bool,
+    ocr_lang_draft: &mut String,
+    ocr_status_text: &str,
 ) -> Vec<HudAction> {
     let mut actions = Vec::new();
     let ctx = ui.ctx().clone();
@@ -739,6 +743,44 @@ pub fn build_hud(
                         {
                             actions.push(HudAction::CopySelection);
                         }
+                    });
+            });
+    }
+
+    if ocr_active {
+        let time_s = ctx.input(|i| i.time);
+        ctx.request_repaint();
+        egui::Area::new(egui::Id::unique("hud_ocr_pill"))
+            .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -18.0))
+            .interactable(false)
+            .order(egui::Order::Foreground)
+            .show(&ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(20, 18, 16, 224))
+                    .stroke(Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(228, 192, 136, 86),
+                    ))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(egui::Margin::symmetric(11, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0;
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::new(13.0, 13.0), Sense::hover());
+                            draw_spinner(
+                                ui.painter(),
+                                rect.center(),
+                                5.5,
+                                time_s,
+                                Color32::from_rgb(220, 184, 128),
+                            );
+                            ui.label(
+                                RichText::new("OCR...")
+                                    .font(FontId::proportional(12.5))
+                                    .color(Color32::from_rgba_unmultiplied(240, 228, 206, 228)),
+                            );
+                        });
                     });
             });
     }
@@ -1294,7 +1336,15 @@ pub fn build_hud(
                         ui.set_width(300.0);
                         ui.set_max_height(max_drawer_h);
                         egui::ScrollArea::vertical().show(ui, |ui| {
-                            draw_settings_panel(ui, camera, settings, config);
+                            draw_settings_panel(
+                                ui,
+                                camera,
+                                settings,
+                                config,
+                                ocr_lang_draft,
+                                ocr_status_text,
+                                &mut actions,
+                            );
                         });
                     });
                 });
@@ -1604,6 +1654,9 @@ fn draw_settings_panel(
     camera: &mut CameraState,
     settings: &mut ReadingSettings,
     config: &mut AppConfig,
+    ocr_lang_draft: &mut String,
+    ocr_status_text: &str,
+    actions: &mut Vec<HudAction>,
 ) {
     ui.label(RichText::new("Reading Mood (L)").strong());
     ui.horizontal_wrapped(|ui| {
@@ -1660,6 +1713,32 @@ fn draw_settings_panel(
             .hint_text(RichText::new("Translation / subtitle").color(placeholder_col)),
     );
     ui.checkbox(&mut config.ex_libris_show_book_title, "Show book title");
+
+    ui.add_space(8.0);
+    ui.separator();
+    ui.label(RichText::new("OCR").strong());
+    ui.horizontal(|ui| {
+        let resp = ui.add(
+            egui::TextEdit::singleline(ocr_lang_draft)
+                .desired_width(175.0)
+                .background_color(Color32::from_rgba_unmultiplied(36, 32, 29, 242))
+                .text_color(Color32::from_rgb(245, 236, 222))
+                .hint_text(RichText::new("eng+nep+san+hin").color(placeholder_col)),
+        );
+        let commit_enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        let commit_btn = ui
+            .button("Apply")
+            .on_hover_text("Apply Tesseract language codes (e.g. eng+nep+san+hin)")
+            .clicked();
+        if commit_enter || commit_btn {
+            actions.push(HudAction::ApplyOcrLanguages(ocr_lang_draft.clone()));
+        }
+    });
+    ui.label(
+        RichText::new(ocr_status_text)
+            .small()
+            .color(Color32::from_rgba_unmultiplied(214, 198, 174, 185)),
+    );
 
     ui.add_space(8.0);
     ui.separator();

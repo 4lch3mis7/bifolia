@@ -2,7 +2,7 @@ use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
-pub use crate::text::{PageTextLayer, TextPos, TextRect, TextWord};
+pub use crate::text::{PageTextLayer, TextPos, TextRect, TextSource, TextWord};
 
 /// Normalized rectangle in `[0.0, 1.0]` page coordinates with top-left origin.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

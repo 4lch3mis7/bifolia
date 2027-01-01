@@ -4,6 +4,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
+use crate::text::{PageTextLayer, TextSource, TextWord};
 
 /// Crafted visual reading moods coordinating desk lamp warmth, intensity,
 /// ambient fill, and paper stock tone.
@@ -83,6 +84,9 @@ pub struct AppConfig {
     pub reading_mood: ReadingMood,
     pub invert_touchpad_swipe: bool,
     pub auto_reopen_last_book: bool,
+    /// Optional explicit Tesseract language string (e.g. `"eng+nep+san+hin"`).
+    /// When `None`, auto-selects installed languages from `["eng", "nep", "san", "hin"]`.
+    pub ocr_languages: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -94,6 +98,7 @@ impl Default for AppConfig {
             reading_mood: ReadingMood::WarmStudy,
             invert_touchpad_swipe: false,
             auto_reopen_last_book: false,
+            ocr_languages: None,
         }
     }
 }
@@ -200,6 +205,14 @@ impl ReaderStore {
                      page_count INTEGER NOT NULL DEFAULT 0,
                      opened_at TEXT NOT NULL DEFAULT (datetime('now')),
                      opened_seq INTEGER NOT NULL DEFAULT 0
+                 );
+                 CREATE TABLE IF NOT EXISTS ocr_pages (
+                     book_hash TEXT NOT NULL,
+                     page_index INTEGER NOT NULL,
+                     lang TEXT NOT NULL,
+                     words_json TEXT NOT NULL,
+                     created_at INTEGER NOT NULL,
+                     PRIMARY KEY (book_hash, page_index, lang)
                  );",
             )
             .map_err(|e| CoreError::Storage(e.to_string()))
@@ -420,6 +433,99 @@ impl ReaderStore {
             )
             .map_err(|e| CoreError::Storage(e.to_string()))?;
         Ok(())
+    }
+
+    /// Look up a cached OCR [`PageTextLayer`] for `(book_hash, page_index, lang)`.
+    pub fn get_ocr_page(
+        &self,
+        book_hash: &str,
+        page_index: usize,
+        lang: &str,
+    ) -> Result<Option<PageTextLayer>> {
+        let row: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT words_json FROM ocr_pages
+                 WHERE book_hash = ?1 AND page_index = ?2 AND lang = ?3",
+                params![book_hash, page_index as i64, lang],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let Some(words_json) = row else {
+            return Ok(None);
+        };
+        let words: Vec<TextWord> = serde_json::from_str(&words_json)
+            .map_err(|e| CoreError::Storage(format!("corrupt OCR cache JSON: {e}")))?;
+        Ok(Some(PageTextLayer {
+            page_index,
+            words,
+            source: TextSource::Ocr,
+        }))
+    }
+
+    /// Persist a word-level OCR [`PageTextLayer`] keyed by `(book_hash, page_index, lang)`.
+    pub fn save_ocr_page(
+        &self,
+        book_hash: &str,
+        page_index: usize,
+        lang: &str,
+        layer: &PageTextLayer,
+    ) -> Result<()> {
+        let words_json =
+            serde_json::to_string(&layer.words).map_err(|e| CoreError::Storage(e.to_string()))?;
+        self.conn
+            .execute(
+                "INSERT INTO ocr_pages (book_hash, page_index, lang, words_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, CAST(strftime('%s', 'now') AS INTEGER))
+                 ON CONFLICT(book_hash, page_index, lang) DO UPDATE SET
+                     words_json = excluded.words_json,
+                     created_at = excluded.created_at",
+                params![book_hash, page_index as i64, lang, words_json],
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// List all cached OCR layers for `book_hash` under `lang` (for `Ctrl+F` search).
+    pub fn list_ocr_pages_for_book(
+        &self,
+        book_hash: &str,
+        lang: &str,
+    ) -> Result<Vec<PageTextLayer>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT page_index, words_json FROM ocr_pages
+                 WHERE book_hash = ?1 AND lang = ?2
+                 ORDER BY page_index ASC",
+            )
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![book_hash, lang], |r| {
+                let page_index: i64 = r.get(0)?;
+                let words_json: String = r.get(1)?;
+                Ok((page_index.max(0) as usize, words_json))
+            })
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+
+        let mut layers = Vec::new();
+        for item in rows {
+            let (page_index, words_json) = item.map_err(|e| CoreError::Storage(e.to_string()))?;
+            match serde_json::from_str::<Vec<TextWord>>(&words_json) {
+                Ok(words) => layers.push(PageTextLayer {
+                    page_index,
+                    words,
+                    source: TextSource::Ocr,
+                }),
+                Err(err) => {
+                    log::warn!(
+                        "skipping corrupt OCR cache entry for page {page_index} ({lang}): {err}"
+                    );
+                }
+            }
+        }
+        Ok(layers)
     }
 }
 
@@ -743,6 +849,7 @@ mod tests {
             reading_mood: ReadingMood::EveningLamp,
             invert_touchpad_swipe: true,
             auto_reopen_last_book: true,
+            ocr_languages: Some("eng+nep+san+hin".to_string()),
         };
         cfg.save_at(&cfg_path).unwrap();
         let loaded = AppConfig::load_at(&cfg_path);
@@ -773,5 +880,59 @@ mod tests {
         let after_rm = store.list_recent_books(10).unwrap();
         assert_eq!(after_rm.len(), 9);
         assert!(after_rm.iter().all(|b| b.path != p10.to_string_lossy()));
+    }
+
+    #[test]
+    fn ocr_pages_round_trip_and_lang_isolation() {
+        use crate::text::TextRect;
+
+        let store = ReaderStore::open_in_memory().unwrap();
+        assert!(store.get_ocr_page("hash_a", 2, "eng").unwrap().is_none());
+
+        let eng_layer = PageTextLayer {
+            page_index: 2,
+            source: TextSource::Ocr,
+            words: vec![TextWord {
+                rect: TextRect::new(0.1, 0.2, 0.3, 0.25),
+                text: "Hello".to_string(),
+                line_id: 0,
+                block_id: 0,
+                char_rects: Vec::new(),
+            }],
+        };
+        let multi_layer = PageTextLayer {
+            page_index: 2,
+            source: TextSource::Ocr,
+            words: vec![TextWord {
+                rect: TextRect::new(0.1, 0.2, 0.35, 0.26),
+                text: "संगीत".to_string(),
+                line_id: 0,
+                block_id: 0,
+                char_rects: Vec::new(),
+            }],
+        };
+
+        store.save_ocr_page("hash_a", 2, "eng", &eng_layer).unwrap();
+        store
+            .save_ocr_page("hash_a", 2, "eng+nep+san+hin", &multi_layer)
+            .unwrap();
+
+        let loaded_eng = store.get_ocr_page("hash_a", 2, "eng").unwrap().unwrap();
+        assert_eq!(loaded_eng.source, TextSource::Ocr);
+        assert_eq!(loaded_eng.words[0].text, "Hello");
+        assert!(loaded_eng.words[0].char_rects.is_empty());
+
+        let loaded_multi = store
+            .get_ocr_page("hash_a", 2, "eng+nep+san+hin")
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded_multi.words[0].text, "संगीत");
+
+        // Isolated across language keys and book hashes.
+        assert!(store.get_ocr_page("hash_b", 2, "eng").unwrap().is_none());
+        let list = store.list_ocr_pages_for_book("hash_a", "eng").unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].page_index, 2);
+        assert_eq!(list[0].words[0].text, "Hello");
     }
 }
