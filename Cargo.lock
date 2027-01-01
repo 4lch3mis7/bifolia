@@ -453,6 +453,7 @@ name = "book-app"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "arboard",
  "book-core",
  "bytemuck",
  "cosmic-text",

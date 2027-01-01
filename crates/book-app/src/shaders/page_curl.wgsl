@@ -35,10 +35,38 @@ var front_tex: texture_2d<f32>;
 var back_tex: texture_2d<f32>;
 @group(1) @binding(3)
 var page_sampler: sampler;
+const MAX_SELECTION_RECTS: u32 = 256u;
+
+struct SelectionUniform {
+    // x: active rect count (<= MAX_SELECTION_RECTS), yzw: unused padding
+    count: vec4<u32>,
+    // Each entry holds (u0, v0, u1, v1) in top-left normalized page UV space.
+    rects: array<vec4<f32>, 256>,
+};
+
 @group(1) @binding(4)
 var front_hl_tex: texture_2d<f32>;
 @group(1) @binding(5)
 var back_hl_tex: texture_2d<f32>;
+@group(1) @binding(6)
+var<uniform> selection: SelectionUniform;
+
+fn selection_coverage(uv: vec2<f32>) -> f32 {
+    let n = min(selection.count.x, MAX_SELECTION_RECTS);
+    if (n == 0u) {
+        return 0.0;
+    }
+    // Slight vertical padding so adjacent line highlights feel supple and legible.
+    let pad_u = 0.002;
+    let pad_v = 0.002;
+    for (var i = 0u; i < n; i = i + 1u) {
+        let r = selection.rects[i];
+        if (uv.x >= r.x - pad_u && uv.x <= r.z + pad_u && uv.y >= r.y - pad_v && uv.y <= r.w + pad_v) {
+            return 1.0;
+        }
+    }
+    return 0.0;
+}
 
 struct VertexInput {
     @location(0) uv: vec2<f32>,
@@ -213,7 +241,18 @@ fn fs_main(
     let edge_shade = select(mix(0.92, 1.0, edge_u * edge_v), 1.0, is_endpaper);
 
     // Multiply search highlights before paper lighting (keeps black PDF text 100% crisp).
-    let albedo = page.paper_tint.rgb * paper_fiber_grain * edge_shade * pdf_ink * hl_sample;
+    var albedo = page.paper_tint.rgb * paper_fiber_grain * edge_shade * pdf_ink * hl_sample;
+
+    // Fine-press translucent slate-blue ink veil for active UV text selection (zero Z-fighting,
+    // follows page curvature, coexists cleanly with warm amber search highlights across moods).
+    let page_uv = select(back_uv, in.uv, is_front);
+    let sel_cov = select(selection_coverage(page_uv), 0.0, is_endpaper);
+    if (sel_cov > 0.5) {
+        let paper_base = page.paper_tint.rgb * paper_fiber_grain * edge_shade;
+        let sel_tint = paper_base * vec3<f32>(0.50, 0.72, 1.06) + vec3<f32>(0.02, 0.08, 0.24);
+        let sel_color = sel_tint * pdf_ink;
+        albedo = mix(albedo, sel_color, 0.58);
+    }
 
     // Grounded spine-gutter ambient occlusion combined with curved surface normals.
     let gutter_min = select(0.28, 0.44, is_endpaper);

@@ -8,14 +8,14 @@ pub mod document;
 pub mod error;
 pub mod pdf;
 pub mod store;
+pub mod text;
 
 pub use cache::{
     DocumentMetadata, MipChain, MipLevel, PageCache, PageKey, PendingSwitch, Priority,
     RenderedPage, SearchUpdate, build_mip_chain_box,
 };
 pub use document::{
-    CharBox, Document, NormalizedRect, PageSize, PageTextLayer, SearchMatch, SpreadLayout, TextBox,
-    TocEntry, WordBox,
+    CharBox, Document, NormalizedRect, PageSize, SearchMatch, SpreadLayout, TextBox, TocEntry,
 };
 pub use error::{CoreError, Result};
 pub use pdf::{PdfDocument, compute_file_sha256, load_pdfium, pdfium_candidate_paths};
@@ -24,3 +24,4 @@ pub use store::{
     default_config_path, default_data_dir, default_db_path, legacy_db_path,
     migrate_legacy_db_if_needed,
 };
+pub use text::{PageTextLayer, TextPos, TextRect, TextWord, normalize_pdf_bounds};

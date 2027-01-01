@@ -59,6 +59,7 @@ glam.workspace = true
 bytemuck.workspace = true
 rfd.workspace = true
 cosmic-text.workspace = true
+arboard.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 raw-window-handle = "0.6"

@@ -22,13 +22,15 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use book_core::{
     AppConfig, Bookmark, PageCache, PendingSwitch, ReaderStore, ReadingProgress, RecentBook,
-    SearchMatch, default_config_path,
+    SearchMatch, TextPos, TextRect, default_config_path,
 };
 use gesture::{GestureAction, SwipeDirection, TouchpadGesture};
 use glam::Vec2;
-use hud::{HudAction, HudState, build_hud, configure_fonts, configure_theme};
+use hud::{CursorMode, HudAction, HudState, build_hud, configure_fonts, configure_theme};
 use overlay::{OverlayVertex, push_rect_quad};
-use raycast::{ForeEdgeHit, raycast_fore_edge};
+use raycast::{
+    ForeEdgeHit, PageHit, PageSide, project_page_uv, raycast_book_page, raycast_fore_edge,
+};
 use renderer::{BookFrame, BookRenderer, RenderOutcome};
 use settings::{CameraState, ReadingSettings};
 use winit::application::ApplicationHandler;
@@ -36,7 +38,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Modifiers, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
-use winit::window::{Icon, Window, WindowId};
+use winit::window::{CursorIcon, Icon, Window, WindowId};
 
 const BIFOLIA_ICON_PNG: &[u8] = include_bytes!("../../../assets/bifolia-icon.png");
 
@@ -386,6 +388,18 @@ fn print_help() {
     );
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PageTextPos {
+    page_index: usize,
+    pos: TextPos,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TextSelection {
+    anchor: PageTextPos,
+    focus: PageTextPos,
+}
+
 struct PendingOpen {
     path: PathBuf,
     start_page: Option<usize>,
@@ -423,6 +437,18 @@ struct BookApp {
     fore_edge_hover: Option<ForeEdgeHit>,
     drag_start_x: f64,
     panning: bool,
+    cursor_mode: CursorMode,
+    text_selection: Option<TextSelection>,
+    selecting: bool,
+    selection_drag_moved: bool,
+    selection_drag_origin: (f64, f64),
+    selection_dirty: bool,
+    copy_pill_pos: Option<egui::Pos2>,
+    last_click: Option<(Instant, (f64, f64), u8)>,
+    has_cursor_pos: bool,
+    applied_cursor: Option<CursorIcon>,
+    force_cursor_sync: bool,
+    clipboard: Option<arboard::Clipboard>,
 }
 
 impl BookApp {
@@ -484,6 +510,18 @@ impl BookApp {
             fore_edge_hover: None,
             drag_start_x: 0.0,
             panning: false,
+            cursor_mode: CursorMode::Hand,
+            text_selection: None,
+            selecting: false,
+            selection_drag_moved: false,
+            selection_drag_origin: (0.0, 0.0),
+            selection_dirty: false,
+            copy_pill_pos: None,
+            last_click: None,
+            has_cursor_pos: false,
+            applied_cursor: None,
+            force_cursor_sync: true,
+            clipboard: arboard::Clipboard::new().ok(),
         }
     }
 
@@ -628,6 +666,7 @@ impl BookApp {
         self.bookplate_debounce_deadline = None;
         self.search_debounce_deadline = None;
         self.hovered_drop_file = None;
+        self.clear_text_selection();
         self.hud.close_find();
         self.hud.close_overlay(hud::ActiveOverlay::Recent);
         self.hud.note_pointer_activity(Instant::now());
@@ -635,6 +674,9 @@ impl BookApp {
         self.reader = Some(reader);
         self.camera.reset();
         self.request_current_spread();
+        if self.cursor_mode == CursorMode::Select {
+            self.request_visible_text_layers();
+        }
         self.persist_progress();
         self.update_title();
         if let Some(win) = self.window.as_ref() {
@@ -918,12 +960,258 @@ impl BookApp {
         }
     }
 
+    fn set_cursor_mode(&mut self, mode: CursorMode) {
+        if self.cursor_mode == mode {
+            return;
+        }
+        self.cursor_mode = mode;
+        self.selecting = false;
+        self.selection_drag_moved = false;
+        self.last_click = None;
+        self.force_cursor_sync = true;
+        if mode == CursorMode::Select {
+            self.fore_edge_hover = None;
+            self.request_visible_text_layers();
+        } else {
+            self.clear_text_selection();
+        }
+        if let Some(win) = self.window.as_ref() {
+            win.request_redraw();
+        }
+    }
+
+    fn request_visible_text_layers(&mut self) {
+        let Some(reader) = self.reader.as_mut() else {
+            return;
+        };
+        let (left, right) = reader.current_pages();
+        if let Some(l) = left {
+            reader.cache.request_text_layer(l);
+        }
+        if let Some(r) = right {
+            reader.cache.request_text_layer(r);
+        }
+    }
+
+    fn clear_text_selection(&mut self) {
+        self.text_selection = None;
+        self.selecting = false;
+        self.selection_drag_moved = false;
+        self.copy_pill_pos = None;
+        self.selection_dirty = true;
+    }
+
+    fn flush_selection_highlights(&mut self) {
+        if !self.selection_dirty {
+            return;
+        }
+        self.selection_dirty = false;
+        let Some(renderer) = self.renderer.as_ref() else {
+            return;
+        };
+
+        let mut left_rects: Vec<TextRect> = Vec::new();
+        let mut right_rects: Vec<TextRect> = Vec::new();
+
+        if !(self.selecting && !self.selection_drag_moved)
+            && let (Some(sel), Some(reader)) = (self.text_selection, self.reader.as_mut())
+        {
+            let (curr_left, curr_right) = reader.current_pages();
+            let (first, last) = if sel.anchor.page_index <= sel.focus.page_index {
+                (sel.anchor, sel.focus)
+            } else {
+                (sel.focus, sel.anchor)
+            };
+
+            if first.page_index == last.page_index {
+                if let Some(layer) = reader.cache.get_text_layer(first.page_index) {
+                    let rects = layer.range_rects(first.pos, last.pos);
+                    if curr_left == Some(first.page_index) {
+                        left_rects = rects;
+                    } else if curr_right == Some(first.page_index) {
+                        right_rects = rects;
+                    }
+                }
+            } else {
+                if let Some(l_idx) = curr_left
+                    && l_idx == first.page_index
+                    && let Some(layer) = reader.cache.get_text_layer(l_idx)
+                    && let Some(page_end) = layer.last_pos()
+                {
+                    left_rects = layer.range_rects(first.pos, page_end);
+                }
+                if let Some(r_idx) = curr_right
+                    && r_idx == last.page_index
+                    && let Some(layer) = reader.cache.get_text_layer(r_idx)
+                    && let Some(page_start) = layer.first_pos()
+                {
+                    right_rects = layer.range_rects(page_start, last.pos);
+                }
+            }
+        }
+
+        renderer.set_selection_rects(&left_rects, &right_rects);
+    }
+
+    fn extract_selected_text(&mut self) -> Option<String> {
+        let sel = self.text_selection?;
+        if self.selecting && !self.selection_drag_moved {
+            return None;
+        }
+        let reader = self.reader.as_mut()?;
+        let (first, last) = if sel.anchor.page_index <= sel.focus.page_index {
+            (sel.anchor, sel.focus)
+        } else {
+            (sel.focus, sel.anchor)
+        };
+
+        if first.page_index == last.page_index {
+            let layer = reader.cache.get_text_layer(first.page_index)?;
+            let text = layer.extract_text(first.pos, last.pos);
+            return (!text.is_empty()).then_some(text);
+        }
+
+        let mut parts = Vec::with_capacity(2);
+        if let Some(layer1) = reader.cache.get_text_layer(first.page_index)
+            && let Some(page_end) = layer1.last_pos()
+        {
+            let t1 = layer1.extract_text(first.pos, page_end);
+            if !t1.is_empty() {
+                parts.push(t1);
+            }
+        }
+        if let Some(layer2) = reader.cache.get_text_layer(last.page_index)
+            && let Some(page_start) = layer2.first_pos()
+        {
+            let t2 = layer2.extract_text(page_start, last.pos);
+            if !t2.is_empty() {
+                parts.push(t2);
+            }
+        }
+        let joined = parts.join("\n");
+        (!joined.is_empty()).then_some(joined)
+    }
+
+    fn copy_active_selection(&mut self) {
+        let Some(text) = self.extract_selected_text() else {
+            return;
+        };
+        if self.clipboard.is_none() {
+            self.clipboard = arboard::Clipboard::new().ok();
+        }
+        if let Some(cb) = self.clipboard.as_mut() {
+            if let Err(err) = cb.set_text(text) {
+                log::warn!("failed to copy selected text to clipboard: {err}");
+                self.hud
+                    .set_status("Could not access clipboard", Instant::now());
+            } else {
+                self.copy_pill_pos = None;
+                self.hud
+                    .set_status_for("Copied", Duration::from_millis(1800), Instant::now());
+            }
+        } else {
+            self.hud
+                .set_status("Could not access clipboard", Instant::now());
+        }
+        if let Some(win) = self.window.as_ref() {
+            win.request_redraw();
+        }
+    }
+
+    fn raycast_page_cursor(&self, x: f64, y: f64) -> Option<PageHit> {
+        let (renderer, reader) = (self.renderer.as_ref()?, self.reader.as_ref()?);
+        if reader.turn.is_some() {
+            return None;
+        }
+        let (vw, vh) = renderer.size();
+        let (vp, pw, ph, yl, yr, arch_h) = renderer.raycast_params();
+        let (left, right) = reader.current_pages();
+        raycast_book_page(
+            x as f32, y as f32, vw as f32, vh as f32, vp, pw, ph, yl, yr, arch_h, left, right,
+        )
+    }
+
+    fn pointer_over_page(&self) -> bool {
+        self.has_cursor_pos
+            && !self.panning
+            && self
+                .raycast_page_cursor(self.cursor_pos.0, self.cursor_pos.1)
+                .is_some()
+    }
+
+    fn resolve_desired_cursor(
+        &self,
+        egui_cursor: egui::CursorIcon,
+        pointer_over_hud: bool,
+        pointer_over_page: bool,
+    ) -> CursorIcon {
+        if egui_cursor != egui::CursorIcon::Default
+            && let Some(mapped) = translate_egui_cursor(egui_cursor)
+        {
+            return mapped;
+        }
+        if !pointer_over_hud && self.cursor_mode == CursorMode::Select && pointer_over_page {
+            CursorIcon::Text
+        } else {
+            CursorIcon::Default
+        }
+    }
+
+    fn sync_cursor_icon(&mut self, egui_cursor: egui::CursorIcon) {
+        let pointer_over_hud = self.egui_ctx.egui_wants_pointer_input();
+        let pointer_over_page = self.pointer_over_page();
+        let desired = self.resolve_desired_cursor(egui_cursor, pointer_over_hud, pointer_over_page);
+        if (self.force_cursor_sync || self.applied_cursor != Some(desired))
+            && let Some(win) = self.window.as_ref()
+        {
+            win.set_cursor(desired);
+            self.applied_cursor = Some(desired);
+            self.force_cursor_sync = false;
+        }
+    }
+
+    fn compute_copy_pill_pos(&mut self) -> Option<egui::Pos2> {
+        let sel = self.text_selection?;
+        let scale = self
+            .window
+            .as_ref()
+            .map(|w| w.scale_factor() as f32)
+            .unwrap_or(1.0)
+            .max(0.5);
+        let fallback = egui::pos2(
+            self.cursor_pos.0 as f32 / scale,
+            self.cursor_pos.1 as f32 / scale,
+        );
+        let (renderer, reader) = (self.renderer.as_ref()?, self.reader.as_mut()?);
+        let (left, right) = reader.current_pages();
+        let side = if left == Some(sel.focus.page_index) {
+            PageSide::Left
+        } else if right == Some(sel.focus.page_index) {
+            PageSide::Right
+        } else {
+            return Some(fallback);
+        };
+        let layer = reader.cache.get_text_layer(sel.focus.page_index)?;
+        let rects = layer.range_rects(sel.focus.pos, sel.focus.pos);
+        let rect = rects.first()?;
+        let (vw, vh) = renderer.size();
+        let (vp, pw, ph, yl, yr, arch_h) = renderer.raycast_params();
+        let (sx, sy) = project_page_uv(
+            vp, pw, ph, yl, yr, arch_h, side, rect.u1, rect.v0, vw as f32, vh as f32,
+        )?;
+        Some(egui::pos2(sx / scale, sy / scale))
+    }
+
     fn jump_to_page(&mut self, page_index: usize) {
         if let Some(reader) = self.reader.as_mut() {
             let spread = reader.cache.layout().spread_for_page(page_index);
             reader.turn = None;
             reader.spread_index = spread;
+            self.clear_text_selection();
             self.request_current_spread();
+            if self.cursor_mode == CursorMode::Select {
+                self.request_visible_text_layers();
+            }
             self.persist_progress();
             self.update_title();
             if let Some(win) = self.window.as_ref() {
@@ -978,12 +1266,13 @@ impl BookApp {
         let (Some(renderer), Some(reader)) = (self.renderer.as_mut(), self.reader.as_mut()) else {
             return false;
         };
-        let uploaded = if let Some((key, _img, mips)) = reader.cache.poll_one_ready() {
-            renderer.upload_page_mips(key.index, &mips, false);
-            true
-        } else {
-            false
-        };
+        let (uploaded, text_updated) =
+            if let Some((key, _img, mips)) = reader.cache.poll_one_ready() {
+                renderer.upload_page_mips(key.index, &mips, false);
+                (true, reader.cache.take_text_layer_updated())
+            } else {
+                (false, reader.cache.take_text_layer_updated())
+            };
 
         if let Some(update) = reader.cache.take_search_update() {
             reader.search_in_flight = false;
@@ -1012,6 +1301,15 @@ impl BookApp {
             }
         }
 
+        if text_updated {
+            if self.text_selection.is_some() {
+                self.selection_dirty = true;
+            }
+            if let Some(win) = self.window.as_ref() {
+                win.request_redraw();
+            }
+        }
+
         let has_in_flight = self
             .reader
             .as_ref()
@@ -1023,7 +1321,7 @@ impl BookApp {
             self.hud.loading_label = None;
         }
 
-        uploaded
+        uploaded || text_updated
     }
 
     fn update_title(&self) {
@@ -1122,6 +1420,8 @@ impl BookApp {
                     self.camera.reset();
                     self.schedule_dpi_debounce();
                 }
+                HudAction::SetCursorMode(mode) => self.set_cursor_mode(mode),
+                HudAction::CopySelection => self.copy_active_selection(),
             }
         }
     }
@@ -1231,6 +1531,10 @@ impl BookApp {
     }
 
     fn handle_mouse_down(&mut self) {
+        if self.cursor_mode == CursorMode::Select {
+            self.handle_select_mouse_down();
+            return;
+        }
         if let Some(reader) = self.reader.as_ref()
             && reader.turn.is_some()
         {
@@ -1280,10 +1584,172 @@ impl BookApp {
         }
     }
 
+    fn handle_select_mouse_down(&mut self) {
+        let now = Instant::now();
+        let scale = self
+            .window
+            .as_ref()
+            .map(|w| w.scale_factor())
+            .unwrap_or(1.0)
+            .max(0.5);
+        let max_dist = 6.0 * scale;
+        let click_count = match self.last_click {
+            Some((prev_t, (px, py), prev_count))
+                if now.duration_since(prev_t) <= Duration::from_millis(400)
+                    && ((self.cursor_pos.0 - px).hypot(self.cursor_pos.1 - py)) <= max_dist =>
+            {
+                (prev_count % 3) + 1
+            }
+            _ => 1,
+        };
+        self.last_click = Some((now, self.cursor_pos, click_count));
+
+        let Some(hit) = self.raycast_page_cursor(self.cursor_pos.0, self.cursor_pos.1) else {
+            self.clear_text_selection();
+            if let Some(win) = self.window.as_ref() {
+                win.request_redraw();
+            }
+            return;
+        };
+
+        let Some(reader) = self.reader.as_mut() else {
+            return;
+        };
+        let Some(layer) = reader.cache.get_text_layer(hit.page_index) else {
+            reader.cache.request_text_layer(hit.page_index);
+            self.clear_text_selection();
+            if let Some(win) = self.window.as_ref() {
+                win.request_redraw();
+            }
+            return;
+        };
+        let Some(pos) = layer.hit_test(hit.u, hit.v) else {
+            self.clear_text_selection();
+            if let Some(win) = self.window.as_ref() {
+                win.request_redraw();
+            }
+            return;
+        };
+
+        self.copy_pill_pos = None;
+        match click_count {
+            2 => {
+                if let Some((start, end)) = layer.word_range(pos) {
+                    self.text_selection = Some(TextSelection {
+                        anchor: PageTextPos {
+                            page_index: hit.page_index,
+                            pos: start,
+                        },
+                        focus: PageTextPos {
+                            page_index: hit.page_index,
+                            pos: end,
+                        },
+                    });
+                    self.selecting = false;
+                    self.selection_drag_moved = true;
+                    self.selection_dirty = true;
+                    self.copy_pill_pos = self.compute_copy_pill_pos();
+                }
+            }
+            3 => {
+                if let Some((start, end)) = layer.line_range(pos) {
+                    self.text_selection = Some(TextSelection {
+                        anchor: PageTextPos {
+                            page_index: hit.page_index,
+                            pos: start,
+                        },
+                        focus: PageTextPos {
+                            page_index: hit.page_index,
+                            pos: end,
+                        },
+                    });
+                    self.selecting = false;
+                    self.selection_drag_moved = true;
+                    self.selection_dirty = true;
+                    self.copy_pill_pos = self.compute_copy_pill_pos();
+                }
+            }
+            _ => {
+                let anchor = PageTextPos {
+                    page_index: hit.page_index,
+                    pos,
+                };
+                self.text_selection = Some(TextSelection {
+                    anchor,
+                    focus: anchor,
+                });
+                self.selecting = true;
+                self.selection_drag_moved = false;
+                self.selection_drag_origin = self.cursor_pos;
+                self.selection_dirty = true;
+            }
+        }
+        if let Some(win) = self.window.as_ref() {
+            win.request_redraw();
+        }
+    }
+
     fn handle_mouse_move(&mut self, x: f64, y: f64) {
         let prev = self.cursor_pos;
         self.cursor_pos = (x, y);
         self.hud.note_pointer_activity(Instant::now());
+
+        if self.cursor_mode == CursorMode::Select {
+            self.fore_edge_hover = None;
+            if self.panning {
+                let vh = self
+                    .renderer
+                    .as_ref()
+                    .map(|r| r.size().1.max(1) as f32)
+                    .unwrap_or(800.0);
+                let scale = 2.6 / (self.camera.zoom.max(0.6) * vh);
+                let dx = (x - prev.0) as f32;
+                let dy = (y - prev.1) as f32;
+                self.camera.add_pan(Vec2::new(-dx * scale, -dy * scale));
+                if let Some(win) = self.window.as_ref() {
+                    win.request_redraw();
+                }
+                return;
+            }
+            if self.selecting {
+                let scale = self
+                    .window
+                    .as_ref()
+                    .map(|w| w.scale_factor())
+                    .unwrap_or(1.0)
+                    .max(0.5);
+                let moved_px =
+                    (x - self.selection_drag_origin.0).hypot(y - self.selection_drag_origin.1);
+                if moved_px >= 4.0 * scale {
+                    self.selection_drag_moved = true;
+                }
+                if let Some(hit) = self.raycast_page_cursor(x, y)
+                    && let Some(reader) = self.reader.as_mut()
+                {
+                    if let Some(layer) = reader.cache.get_text_layer(hit.page_index) {
+                        if let Some(pos) = layer.hit_test(hit.u, hit.v)
+                            && let Some(sel) = self.text_selection.as_mut()
+                        {
+                            let next_focus = PageTextPos {
+                                page_index: hit.page_index,
+                                pos,
+                            };
+                            if sel.focus != next_focus {
+                                sel.focus = next_focus;
+                                self.selection_drag_moved = true;
+                                self.selection_dirty = true;
+                            }
+                        }
+                    } else {
+                        reader.cache.request_text_layer(hit.page_index);
+                    }
+                }
+            }
+            if let Some(win) = self.window.as_ref() {
+                win.request_redraw();
+            }
+            return;
+        }
 
         let new_fore_hover = if !self.panning && !self.egui_ctx.egui_wants_pointer_input() {
             self.raycast_fore_edge_cursor(x, y)
@@ -1328,6 +1794,20 @@ impl BookApp {
     }
 
     fn handle_mouse_up(&mut self) {
+        if self.selecting {
+            self.selecting = false;
+            if !self.selection_drag_moved {
+                self.clear_text_selection();
+            } else if self.extract_selected_text().is_some() {
+                self.copy_pill_pos = self.compute_copy_pill_pos();
+            } else {
+                self.clear_text_selection();
+            }
+            if let Some(win) = self.window.as_ref() {
+                win.request_redraw();
+            }
+            return;
+        }
         if let Some(reader) = self.reader.as_mut()
             && let Some(turn) = reader.turn.as_mut()
             && turn.dragging
@@ -1465,12 +1945,40 @@ impl ApplicationHandler for BookApp {
             WindowEvent::ModifiersChanged(mods) => {
                 self.modifiers = mods;
             }
+            WindowEvent::Focused(true) => {
+                self.applied_cursor = None;
+                self.force_cursor_sync = true;
+                if self.has_cursor_pos {
+                    self.sync_cursor_icon(egui::CursorIcon::Default);
+                }
+                if let Some(win) = self.window.as_ref() {
+                    win.request_redraw();
+                }
+            }
+            WindowEvent::CursorEntered { .. } => {
+                self.applied_cursor = None;
+                self.force_cursor_sync = true;
+                if self.has_cursor_pos {
+                    self.sync_cursor_icon(egui::CursorIcon::Default);
+                }
+                if let Some(win) = self.window.as_ref() {
+                    win.request_redraw();
+                }
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.applied_cursor = None;
+                self.force_cursor_sync = true;
+            }
             WindowEvent::CursorMoved { position, .. } => {
-                if !egui_consumed || self.panning {
+                self.has_cursor_pos = true;
+                if !egui_consumed || self.panning || self.selecting {
                     self.handle_mouse_move(position.x, position.y);
                 } else {
                     self.cursor_pos = (position.x, position.y);
                     self.hud.note_pointer_activity(Instant::now());
+                    if let Some(win) = self.window.as_ref() {
+                        win.request_redraw();
+                    }
                 }
             }
             WindowEvent::MouseWheel { delta, phase, .. } => {
@@ -1559,10 +2067,18 @@ impl ApplicationHandler for BookApp {
                 let ctrl =
                     self.modifiers.state().control_key() || self.modifiers.state().super_key();
 
-                // Global shortcuts: `Ctrl+Q` quits, `Ctrl+F` opens Find, `Ctrl+G` opens Go to page.
+                // Global shortcuts: `Ctrl+Q` quits, `Ctrl+F` opens Find, `Ctrl+G` opens Go to page,
+                // `Ctrl+C` copies active text selection when egui isn't capturing keyboard input.
                 if ctrl && let Key::Character(ref ch) = event.logical_key {
                     if ch.eq_ignore_ascii_case("q") {
                         event_loop.exit();
+                        return;
+                    }
+                    if ch.eq_ignore_ascii_case("c")
+                        && !self.egui_ctx.egui_wants_keyboard_input()
+                        && self.text_selection.is_some()
+                    {
+                        self.copy_active_selection();
                         return;
                     }
                     if ch.eq_ignore_ascii_case("f") {
@@ -1589,19 +2105,30 @@ impl ApplicationHandler for BookApp {
                 }
 
                 // `Esc` is strictly non-destructive:
-                // 1) cancel active drag/page-turn, 2) close open overlay/input,
-                // 3) reset zoom/pan to 100%, 4) otherwise do nothing.
+                // 1) cancel active drag / page turn, 2) clear active text selection,
+                // 3) return from Select mode to Hand mode, 4) close open popover/input,
+                // 5) reset zoom/pan to 100%, otherwise do nothing.
                 if event.logical_key == Key::Named(NamedKey::Escape) {
                     let has_active_turn = self.reader.as_ref().is_some_and(|r| r.turn.is_some());
-                    if self.panning || has_active_turn {
+                    if self.panning || self.selecting || has_active_turn {
                         self.panning = false;
+                        self.selecting = false;
+                        self.selection_drag_moved = false;
                         self.gesture.reset();
                         if let Some(reader) = self.reader.as_mut() {
                             reader.turn = None;
                         }
+                        self.selection_dirty = true;
                         if let Some(win) = self.window.as_ref() {
                             win.request_redraw();
                         }
+                    } else if self.text_selection.is_some() || self.copy_pill_pos.is_some() {
+                        self.clear_text_selection();
+                        if let Some(win) = self.window.as_ref() {
+                            win.request_redraw();
+                        }
+                    } else if self.cursor_mode == CursorMode::Select {
+                        self.set_cursor_mode(CursorMode::Hand);
                     } else if self.hud.has_any_overlay() {
                         if let Some(HudAction::SearchClose) = self.hud.close_top_overlay() {
                             self.clear_search();
@@ -1720,6 +2247,12 @@ impl ApplicationHandler for BookApp {
                     Key::Character(ref ch) if ch.eq_ignore_ascii_case("o") => {
                         self.pick_and_open_pdf();
                     }
+                    Key::Character(ref ch) if ch.eq_ignore_ascii_case("v") => {
+                        self.set_cursor_mode(CursorMode::Hand);
+                    }
+                    Key::Character(ref ch) if ch.eq_ignore_ascii_case("s") => {
+                        self.set_cursor_mode(CursorMode::Select);
+                    }
                     _ => {}
                 }
             }
@@ -1735,6 +2268,7 @@ impl ApplicationHandler for BookApp {
                 self.poll_search_debounce(now);
                 let _uploaded = self.sync_worker_events();
                 self.flush_search_highlights();
+                self.flush_selection_highlights();
 
                 if let Some(renderer) = self.renderer.as_ref() {
                     let (vw, vh) = renderer.size();
@@ -1785,13 +2319,19 @@ impl ApplicationHandler for BookApp {
                     }
                 }
                 if committed {
+                    self.clear_text_selection();
                     self.request_current_spread();
+                    if self.cursor_mode == CursorMode::Select {
+                        self.request_visible_text_layers();
+                    }
                     self.persist_progress();
                     self.update_title();
                 }
 
                 // Run `egui` overlay pass.
-                let (egui_jobs, mut egui_textures, ppp, hud_actions) =
+                let pointer_over_page = self.pointer_over_page();
+                let cursor_mode = self.cursor_mode;
+                let (egui_jobs, mut egui_textures, ppp, hud_actions, egui_cursor) =
                     if let (Some(win), Some(egui_state)) =
                         (self.window.as_ref(), self.egui_state.as_mut())
                     {
@@ -1881,7 +2421,20 @@ impl ApplicationHandler for BookApp {
                                 has_document,
                                 &self.recent_books,
                                 hovered_drop_label.as_deref(),
+                                cursor_mode,
+                                self.copy_pill_pos,
                             );
+                            // Keep egui's requested cursor aligned with `Select` mode so
+                            // `handle_platform_output` never flickers back to `Default`.
+                            if !ui.ctx().egui_wants_pointer_input()
+                                && cursor_mode == CursorMode::Select
+                                && pointer_over_page
+                                && ui
+                                    .ctx()
+                                    .output(|o| o.cursor_icon == egui::CursorIcon::Default)
+                            {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+                            }
                         });
                         if (self.camera.target_zoom - prev_target_zoom).abs() > 0.001 {
                             self.zoom_debounce_deadline =
@@ -1918,18 +2471,28 @@ impl ApplicationHandler for BookApp {
                             self.bookplate_debounce_deadline =
                                 Some(Instant::now() + Duration::from_millis(250));
                         }
+                        let egui_cursor = full_output.platform_output.cursor_icon;
                         egui_state
                             .handle_platform_output(win.as_ref(), full_output.platform_output);
                         let ppp = full_output.pixels_per_point;
                         let jobs = self.egui_ctx.tessellate(full_output.shapes, ppp);
-                        (jobs, full_output.textures_delta, ppp, actions)
+                        (jobs, full_output.textures_delta, ppp, actions, egui_cursor)
                     } else {
-                        (Vec::new(), egui::TexturesDelta::default(), 1.0, Vec::new())
+                        (
+                            Vec::new(),
+                            egui::TexturesDelta::default(),
+                            1.0,
+                            Vec::new(),
+                            egui::CursorIcon::Default,
+                        )
                     };
+
+                self.sync_cursor_icon(egui_cursor);
 
                 if !hud_actions.is_empty() {
                     self.handle_hud_actions(hud_actions);
                     self.flush_search_highlights();
+                    self.flush_selection_highlights();
                 }
 
                 let settings = self.settings;
@@ -2042,6 +2605,46 @@ impl ApplicationHandler for BookApp {
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }
+    }
+}
+
+fn translate_egui_cursor(cursor_icon: egui::CursorIcon) -> Option<CursorIcon> {
+    match cursor_icon {
+        egui::CursorIcon::None => None,
+        egui::CursorIcon::Alias => Some(CursorIcon::Alias),
+        egui::CursorIcon::AllScroll => Some(CursorIcon::AllScroll),
+        egui::CursorIcon::Cell => Some(CursorIcon::Cell),
+        egui::CursorIcon::ContextMenu => Some(CursorIcon::ContextMenu),
+        egui::CursorIcon::Copy => Some(CursorIcon::Copy),
+        egui::CursorIcon::Crosshair => Some(CursorIcon::Crosshair),
+        egui::CursorIcon::Default => Some(CursorIcon::Default),
+        egui::CursorIcon::Grab => Some(CursorIcon::Grab),
+        egui::CursorIcon::Grabbing => Some(CursorIcon::Grabbing),
+        egui::CursorIcon::Help => Some(CursorIcon::Help),
+        egui::CursorIcon::Move => Some(CursorIcon::Move),
+        egui::CursorIcon::NoDrop => Some(CursorIcon::NoDrop),
+        egui::CursorIcon::NotAllowed => Some(CursorIcon::NotAllowed),
+        egui::CursorIcon::PointingHand => Some(CursorIcon::Pointer),
+        egui::CursorIcon::Progress => Some(CursorIcon::Progress),
+        egui::CursorIcon::ResizeHorizontal => Some(CursorIcon::EwResize),
+        egui::CursorIcon::ResizeNeSw => Some(CursorIcon::NeswResize),
+        egui::CursorIcon::ResizeNwSe => Some(CursorIcon::NwseResize),
+        egui::CursorIcon::ResizeVertical => Some(CursorIcon::NsResize),
+        egui::CursorIcon::ResizeEast => Some(CursorIcon::EResize),
+        egui::CursorIcon::ResizeSouthEast => Some(CursorIcon::SeResize),
+        egui::CursorIcon::ResizeSouth => Some(CursorIcon::SResize),
+        egui::CursorIcon::ResizeSouthWest => Some(CursorIcon::SwResize),
+        egui::CursorIcon::ResizeWest => Some(CursorIcon::WResize),
+        egui::CursorIcon::ResizeNorthWest => Some(CursorIcon::NwResize),
+        egui::CursorIcon::ResizeNorth => Some(CursorIcon::NResize),
+        egui::CursorIcon::ResizeNorthEast => Some(CursorIcon::NeResize),
+        egui::CursorIcon::ResizeColumn => Some(CursorIcon::ColResize),
+        egui::CursorIcon::ResizeRow => Some(CursorIcon::RowResize),
+        egui::CursorIcon::Text => Some(CursorIcon::Text),
+        egui::CursorIcon::VerticalText => Some(CursorIcon::VerticalText),
+        egui::CursorIcon::Wait => Some(CursorIcon::Wait),
+        egui::CursorIcon::ZoomIn => Some(CursorIcon::ZoomIn),
+        egui::CursorIcon::ZoomOut => Some(CursorIcon::ZoomOut),
     }
 }
 

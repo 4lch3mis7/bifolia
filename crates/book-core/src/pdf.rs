@@ -13,6 +13,7 @@ use crate::document::{
     CharBox, Document, NormalizedRect, PageSize, PageTextLayer, TextBox, TocEntry,
 };
 use crate::error::{CoreError, Result};
+use crate::text::normalize_pdf_bounds;
 
 /// Compute the lowercase hex SHA-256 fingerprint of a local file.
 pub fn compute_file_sha256(path: &Path) -> Result<String> {
@@ -313,23 +314,22 @@ impl Document for PdfDocument<'_> {
                 continue;
             };
             // PDFium coordinates have bottom-left origin; flip to top-left then apply page rotation.
-            let x0 = (b.left().value / page_w).clamp(0.0, 1.0);
-            let x1 = (b.right().value / page_w).clamp(0.0, 1.0);
-            let y0 = (1.0 - b.top().value / page_h).clamp(0.0, 1.0);
-            let y1 = (1.0 - b.bottom().value / page_h).clamp(0.0, 1.0);
-            let raw_rect = NormalizedRect {
-                x0: x0.min(x1),
-                y0: y0.min(y1),
-                x1: x0.max(x1),
-                y1: y0.max(y1),
-            };
+            let raw_rect = normalize_pdf_bounds(
+                b.left().value,
+                b.bottom().value,
+                b.right().value,
+                b.top().value,
+                page_w,
+                page_h,
+            )
+            .to_normalized();
             chars.push(CharBox {
                 ch,
                 rect: rotate_rect_for_page(raw_rect, rotation),
             });
         }
 
-        Ok(PageTextLayer::from_chars(chars))
+        Ok(PageTextLayer::from_chars(index, chars))
     }
 
     fn toc(&self) -> Vec<TocEntry> {

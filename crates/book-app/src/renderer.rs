@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
-use book_core::{MipLevel, build_mip_chain_box};
+use book_core::{MipLevel, TextRect, build_mip_chain_box};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use image::RgbaImage;
@@ -77,8 +77,27 @@ struct PageTexture {
     height: u32,
 }
 
+const MAX_SELECTION_RECTS: usize = 256;
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+struct SelectionUniform {
+    count: [u32; 4],
+    rects: [[f32; 4]; MAX_SELECTION_RECTS],
+}
+
+impl Default for SelectionUniform {
+    fn default() -> Self {
+        Self {
+            count: [0; 4],
+            rects: [[0.0; 4]; MAX_SELECTION_RECTS],
+        }
+    }
+}
+
 struct PageDrawSlot {
     uniform_buffer: wgpu::Buffer,
+    selection_buffer: wgpu::Buffer,
 }
 
 /// 3D `wgpu` renderer with wooden desk, dynamic page stacks, and WGSL page-curl shader.
@@ -559,6 +578,16 @@ impl BookRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -973,6 +1002,13 @@ impl BookRenderer {
     pub fn clear_pages(&mut self) {
         self.page_textures.clear();
         self.page_highlights.clear();
+        self.set_selection_rects(&[], &[]);
+    }
+
+    /// Update active UV-space text selection rectangles for the resting left and right pages.
+    pub fn set_selection_rects(&self, left: &[TextRect], right: &[TextRect]) {
+        write_selection_buffer(&self.queue, &self.slot_left.selection_buffer, left);
+        write_selection_buffer(&self.queue, &self.slot_right.selection_buffer, right);
     }
 
     /// Clear all GPU search-match highlights across pages.
@@ -1312,6 +1348,7 @@ impl BookRenderer {
             left_tex_view,
             &self.white_overlay_view,
             left_hl,
+            &self.slot_left.selection_buffer,
             &self.page_sampler,
             "left_page_bg",
         );
@@ -1349,6 +1386,7 @@ impl BookRenderer {
             &self.blank_paper_view,
             right_hl,
             &self.white_overlay_view,
+            &self.slot_right.selection_buffer,
             &self.page_sampler,
             "right_page_bg",
         );
@@ -1379,6 +1417,7 @@ impl BookRenderer {
                 self.texture_for(back),
                 f_hl,
                 b_hl,
+                &self.slot_turn.selection_buffer,
                 &self.page_sampler,
                 "turning_page_bg",
             )
@@ -1568,8 +1607,35 @@ impl PageDrawSlot {
             contents: bytemuck::bytes_of(&init),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        Self { uniform_buffer }
+        let init_sel = SelectionUniform::default();
+        let selection_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(&format!("{label}_selection")),
+            contents: bytemuck::bytes_of(&init_sel),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        Self {
+            uniform_buffer,
+            selection_buffer,
+        }
     }
+}
+
+fn write_selection_buffer(queue: &wgpu::Queue, buffer: &wgpu::Buffer, rects: &[TextRect]) {
+    let count = rects.len().min(MAX_SELECTION_RECTS);
+    if count == 0 {
+        let zero = [0u32; 4];
+        queue.write_buffer(buffer, 0, bytemuck::bytes_of(&zero));
+        return;
+    }
+    let mut uniform = SelectionUniform {
+        count: [count as u32, 0, 0, 0],
+        rects: [[0.0; 4]; MAX_SELECTION_RECTS],
+    };
+    for (i, r) in rects.iter().take(count).enumerate() {
+        uniform.rects[i] = [r.u0, r.v0, r.u1, r.v1];
+    }
+    let byte_len = 16 + count * 16;
+    queue.write_buffer(buffer, 0, &bytemuck::bytes_of(&uniform)[..byte_len]);
 }
 
 fn create_depth_view(
@@ -1766,6 +1832,7 @@ fn create_page_bind_group(
     back_view: &wgpu::TextureView,
     front_hl_view: &wgpu::TextureView,
     back_hl_view: &wgpu::TextureView,
+    selection_buffer: &wgpu::Buffer,
     sampler: &wgpu::Sampler,
     label: &str,
 ) -> wgpu::BindGroup {
@@ -1796,6 +1863,10 @@ fn create_page_bind_group(
             wgpu::BindGroupEntry {
                 binding: 5,
                 resource: wgpu::BindingResource::TextureView(back_hl_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: selection_buffer.as_entire_binding(),
             },
         ],
     })

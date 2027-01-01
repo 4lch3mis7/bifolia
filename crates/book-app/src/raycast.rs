@@ -9,6 +9,149 @@ pub fn resting_arch(u: f32, arch_h: f32) -> f32 {
     (crest + spine_dip) * arch_h
 }
 
+/// Which resting visible page of the spread was hit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageSide {
+    Left,
+    Right,
+}
+
+/// Result of raycasting a screen pixel onto either curved resting page mesh.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PageHit {
+    pub side: PageSide,
+    pub page_index: usize,
+    /// Normalized top-left page UV `[0.0, 1.0]`.
+    pub u: f32,
+    /// Normalized top-left page UV `[0.0, 1.0]`.
+    pub v: f32,
+}
+
+/// Intersect a screen-space cursor ray against the curved resting left and right page meshes,
+/// matching `curl_position` / `resting_arch` and `back_uv` orientation in `shaders/page_curl.wgsl`.
+#[allow(clippy::too_many_arguments)]
+pub fn raycast_book_page(
+    screen_x: f32,
+    screen_y: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+    view_proj: Mat4,
+    page_w: f32,
+    page_h: f32,
+    y_left: f32,
+    y_right: f32,
+    arch_h: f32,
+    left_page: Option<usize>,
+    right_page: Option<usize>,
+) -> Option<PageHit> {
+    if viewport_w <= 0.0 || viewport_h <= 0.0 || (left_page.is_none() && right_page.is_none()) {
+        return None;
+    }
+    let ndc_x = (screen_x / viewport_w) * 2.0 - 1.0;
+    let ndc_y = 1.0 - (screen_y / viewport_h) * 2.0;
+
+    let inv = view_proj.inverse();
+    let near = unproject(inv, Vec3::new(ndc_x, ndc_y, 0.0))?;
+    let far = unproject(inv, Vec3::new(ndc_x, ndc_y, 1.0))?;
+    let dir = (far - near).normalize_or_zero();
+    if dir.length_squared() < 1e-6 {
+        return None;
+    }
+
+    const U_STEPS: usize = 24;
+    let half_h = page_h * 0.5;
+    let mut best: Option<(f32, PageHit)> = None;
+
+    for (side, page_opt, base_y, sign) in [
+        (PageSide::Left, left_page, y_left, -1.0_f32),
+        (PageSide::Right, right_page, y_right, 1.0_f32),
+    ] {
+        let Some(page_index) = page_opt else {
+            continue;
+        };
+        for i in 0..U_STEPS {
+            let mu0 = i as f32 / U_STEPS as f32;
+            let mu1 = (i + 1) as f32 / U_STEPS as f32;
+            let x0 = sign * mu0 * page_w;
+            let x1 = sign * mu1 * page_w;
+            let y0 = base_y + resting_arch(mu0, arch_h);
+            let y1 = base_y + resting_arch(mu1, arch_h);
+
+            let p00 = Vec3::new(x0, y0, -half_h);
+            let p01 = Vec3::new(x0, y0, half_h);
+            let p10 = Vec3::new(x1, y1, -half_h);
+            let p11 = Vec3::new(x1, y1, half_h);
+
+            for (v0, v1, v2, u0, vv0, u1, vv1, u2, vv2) in [
+                (p00, p01, p10, mu0, 0.0_f32, mu0, 1.0_f32, mu1, 0.0_f32),
+                (p10, p01, p11, mu1, 0.0_f32, mu0, 1.0_f32, mu1, 1.0_f32),
+            ] {
+                if let Some((t, b1, b2)) = moller_trumbore(near, dir, v0, v1, v2)
+                    && best.is_none_or(|(best_t, _)| t < best_t)
+                {
+                    let b0 = 1.0 - b1 - b2;
+                    let mesh_u = (u0 * b0 + u1 * b1 + u2 * b2).clamp(0.0, 1.0);
+                    let mesh_v = (vv0 * b0 + vv1 * b1 + vv2 * b2).clamp(0.0, 1.0);
+                    // Left resting page renders its back face sampled at `back_uv.x = 1.0 - in.uv.x`.
+                    let page_u = match side {
+                        PageSide::Left => (1.0 - mesh_u).clamp(0.0, 1.0),
+                        PageSide::Right => mesh_u,
+                    };
+                    best = Some((
+                        t,
+                        PageHit {
+                            side,
+                            page_index,
+                            u: page_u,
+                            v: mesh_v,
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
+    best.map(|(_, hit)| hit)
+}
+
+/// Project a normalized top-left page UV `(u, v)` on a resting curved page back to physical
+/// viewport pixels `(x, y)` (for anchoring the floating `Copy` pill).
+#[allow(clippy::too_many_arguments)]
+pub fn project_page_uv(
+    view_proj: Mat4,
+    page_w: f32,
+    page_h: f32,
+    y_left: f32,
+    y_right: f32,
+    arch_h: f32,
+    side: PageSide,
+    u: f32,
+    v: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> Option<(f32, f32)> {
+    let pu = u.clamp(0.0, 1.0);
+    let pv = v.clamp(0.0, 1.0);
+    let (mesh_u, sign, base_y) = match side {
+        PageSide::Left => (1.0 - pu, -1.0_f32, y_left),
+        PageSide::Right => (pu, 1.0_f32, y_right),
+    };
+    let world = Vec3::new(
+        sign * mesh_u * page_w,
+        base_y + resting_arch(mesh_u, arch_h),
+        (pv - 0.5) * page_h,
+    );
+    let clip = view_proj * world.extend(1.0);
+    if clip.w <= 1e-5 {
+        return None;
+    }
+    let ndc = clip.truncate() / clip.w;
+    Some((
+        (ndc.x * 0.5 + 0.5) * viewport_w,
+        (0.5 - ndc.y * 0.5) * viewport_h,
+    ))
+}
+
 /// Which fanned outer fore-edge stack was hovered or clicked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForeEdgeSide {
@@ -283,5 +426,56 @@ mod tests {
         assert_eq!(l_deep.side, ForeEdgeSide::Left);
         assert!(l_deep.target_page < l_shallow.target_page);
         assert!(l_shallow.target_page < 179);
+    }
+
+    #[test]
+    fn raycast_book_page_round_trips_left_and_right_curved_uv() {
+        let cam = crate::settings::CameraState::default();
+        let (eye, target) = cam.view_vectors();
+        let view = Mat4::look_at_rh(eye, target, Vec3::Y);
+        let proj = Mat4::perspective_rh(
+            crate::settings::CameraState::FOV_DEG.to_radians(),
+            16.0 / 9.0,
+            0.1,
+            40.0,
+        );
+        let vp = proj * view;
+
+        let page_w = 1.25_f32;
+        let page_h = 1.62_f32;
+        let y_left = 0.08_f32;
+        let y_right = 0.07_f32;
+        let arch_h = 0.056_f32;
+
+        for (side, page_index, u, v) in [
+            (PageSide::Left, 1, 0.15, 0.25),
+            (PageSide::Left, 1, 0.85, 0.70),
+            (PageSide::Right, 2, 0.18, 0.30),
+            (PageSide::Right, 2, 0.82, 0.80),
+        ] {
+            let (sx, sy) = project_page_uv(
+                vp, page_w, page_h, y_left, y_right, arch_h, side, u, v, 1280.0, 720.0,
+            )
+            .unwrap();
+            let hit = raycast_book_page(
+                sx,
+                sy,
+                1280.0,
+                720.0,
+                vp,
+                page_w,
+                page_h,
+                y_left,
+                y_right,
+                arch_h,
+                Some(1),
+                Some(2),
+            )
+            .unwrap();
+            assert_eq!(hit.side, side);
+            assert_eq!(hit.page_index, page_index);
+            assert!((hit.u - u).abs() < 0.015, "got u={}, expected {}", hit.u, u);
+            assert!((hit.v - v).abs() < 0.015, "got v={}, expected {}", hit.v, v);
+        }
     }
 }

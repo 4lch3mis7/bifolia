@@ -15,6 +15,14 @@ const MOD_KEY: &str = if cfg!(target_os = "macos") {
     "Ctrl"
 };
 
+/// Pointer interaction tool for the reading viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CursorMode {
+    #[default]
+    Hand,
+    Select,
+}
+
 /// Mutually exclusive floating overlays controlled from the top bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveOverlay {
@@ -42,6 +50,8 @@ pub enum HudAction {
     SearchStep(isize),
     SearchClose,
     ResetZoom,
+    SetCursorMode(CursorMode),
+    CopySelection,
 }
 
 /// Minimal auto-hiding floating HUD state.
@@ -93,7 +103,11 @@ impl HudState {
     pub const STATUS_DURATION: Duration = Duration::from_secs(4);
 
     pub fn set_status(&mut self, message: impl Into<String>, now: Instant) {
-        self.status_message = Some((message.into(), now + Self::STATUS_DURATION));
+        self.set_status_for(message, Self::STATUS_DURATION, now);
+    }
+
+    pub fn set_status_for(&mut self, message: impl Into<String>, duration: Duration, now: Instant) {
+        self.status_message = Some((message.into(), now + duration));
         self.note_pointer_activity(now);
     }
 
@@ -301,6 +315,79 @@ fn draw_chevron_icon(painter: &egui::Painter, rect: Rect, forward: bool, color: 
         ]
     };
     painter.add(egui::epaint::PathShape::line(pts, Stroke::new(1.75, color)));
+}
+
+/// Draw a crisp vector pointer icon for `CursorMode::Hand` (no font/glyph dependency).
+fn draw_hand_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let w = rect.width();
+    let h = rect.height();
+    let pts = vec![
+        Pos2::new(rect.left() + w * 0.30, rect.top() + h * 0.17),
+        Pos2::new(rect.left() + w * 0.30, rect.top() + h * 0.78),
+        Pos2::new(rect.left() + w * 0.45, rect.top() + h * 0.63),
+        Pos2::new(rect.left() + w * 0.56, rect.top() + h * 0.84),
+        Pos2::new(rect.left() + w * 0.66, rect.top() + h * 0.79),
+        Pos2::new(rect.left() + w * 0.55, rect.top() + h * 0.58),
+        Pos2::new(rect.left() + w * 0.75, rect.top() + h * 0.58),
+    ];
+    painter.add(egui::epaint::PathShape::closed_line(
+        pts,
+        Stroke::new(1.5, color),
+    ));
+}
+
+/// Draw a crisp vector I-beam icon for `CursorMode::Select` (no font/glyph dependency).
+fn draw_ibeam_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let cx = rect.center().x;
+    let top = rect.top() + rect.height() * 0.20;
+    let bot = rect.bottom() - rect.height() * 0.20;
+    let serif = rect.width() * 0.18;
+    let stroke = Stroke::new(1.6, color);
+    painter.line_segment([Pos2::new(cx, top), Pos2::new(cx, bot)], stroke);
+    painter.line_segment(
+        [Pos2::new(cx - serif, top), Pos2::new(cx + serif, top)],
+        stroke,
+    );
+    painter.line_segment(
+        [Pos2::new(cx - serif, bot), Pos2::new(cx + serif, bot)],
+        stroke,
+    );
+    let mid = (top + bot) * 0.5;
+    let tick = rect.width() * 0.11;
+    painter.line_segment(
+        [Pos2::new(cx - tick, mid), Pos2::new(cx + tick, mid)],
+        Stroke::new(1.3, color),
+    );
+}
+
+/// Draw a compact segmented icon button inside the `Hand` | `Select` toggle.
+fn mode_segment_button(
+    ui: &mut Ui,
+    size: Vec2,
+    selected: bool,
+    tooltip: &str,
+    draw_fn: impl FnOnce(&egui::Painter, Rect, Color32),
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let bg = if selected {
+        Color32::from_rgba_unmultiplied(136, 98, 60, 220)
+    } else if resp.hovered() {
+        Color32::from_rgba_unmultiplied(68, 56, 46, 210)
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
+    }
+    let color = if selected {
+        Color32::from_rgb(252, 244, 228)
+    } else if resp.hovered() {
+        Color32::from_rgb(246, 236, 220)
+    } else {
+        Color32::from_rgba_unmultiplied(220, 208, 190, 205)
+    };
+    draw_fn(ui.painter(), rect, color);
+    resp.on_hover_text(tooltip)
 }
 
 /// Draw a crisp close/delete `X` vector icon.
@@ -533,6 +620,8 @@ pub fn build_hud(
     has_document: bool,
     recent_books: &[RecentBook],
     hovered_drop_label: Option<&str>,
+    cursor_mode: CursorMode,
+    copy_pill_pos: Option<Pos2>,
 ) -> Vec<HudAction> {
     let mut actions = Vec::new();
     let ctx = ui.ctx().clone();
@@ -586,24 +675,70 @@ pub fn build_hud(
     }
 
     if let Some(msg) = hud.active_status(Instant::now()) {
+        let is_positive = msg == "Copied";
+        let (fill, stroke_col, text_col) = if is_positive {
+            (
+                Color32::from_rgba_unmultiplied(24, 22, 20, 238),
+                Color32::from_rgba_unmultiplied(224, 192, 136, 130),
+                Color32::from_rgb(246, 238, 224),
+            )
+        } else {
+            (
+                Color32::from_rgba_unmultiplied(48, 28, 24, 240),
+                Color32::from_rgba_unmultiplied(235, 168, 130, 145),
+                Color32::from_rgb(248, 232, 218),
+            )
+        };
         egui::Area::new(egui::Id::unique("hud_status_toast"))
             .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 62.0))
             .interactable(false)
             .show(&ctx, |ui| {
                 egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(48, 28, 24, 240))
-                    .stroke(Stroke::new(
-                        1.0,
-                        Color32::from_rgba_unmultiplied(235, 168, 130, 145),
-                    ))
+                    .fill(fill)
+                    .stroke(Stroke::new(1.0, stroke_col))
                     .corner_radius(CornerRadius::same(12))
                     .inner_margin(egui::Margin::symmetric(14, 7))
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new(msg)
                                 .font(FontId::proportional(13.5))
-                                .color(Color32::from_rgb(248, 232, 218)),
+                                .color(text_col),
                         );
+                    });
+            });
+    }
+
+    if let Some(raw_pos) = copy_pill_pos {
+        let content = ctx.content_rect();
+        let x = (raw_pos.x + 8.0).clamp(content.left() + 12.0, (content.right() - 78.0).max(12.0));
+        let y = (raw_pos.y - 36.0).clamp(content.top() + 12.0, (content.bottom() - 42.0).max(12.0));
+        egui::Area::new(egui::Id::unique("selection_copy_pill"))
+            .fixed_pos(Pos2::new(x, y))
+            .order(egui::Order::Foreground)
+            .show(&ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(22, 20, 18, 242))
+                    .stroke(Stroke::new(
+                        1.0,
+                        Color32::from_rgba_unmultiplied(226, 194, 140, 118),
+                    ))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(egui::Margin::symmetric(6, 4))
+                    .show(ui, |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Copy")
+                                        .font(FontId::proportional(13.0))
+                                        .color(Color32::from_rgb(246, 236, 218)),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text(format!("Copy selected text ({MOD_KEY}+C)"))
+                            .clicked()
+                        {
+                            actions.push(HudAction::CopySelection);
+                        }
                     });
             });
     }
@@ -879,6 +1014,43 @@ pub fn build_hud(
                     {
                         actions.push(HudAction::NextPage);
                     }
+
+                    ui.separator();
+                    egui::Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(32, 28, 25, 220))
+                        .stroke(Stroke::new(
+                            1.0,
+                            Color32::from_rgba_unmultiplied(255, 232, 200, 26),
+                        ))
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(egui::Margin::same(2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                if mode_segment_button(
+                                    ui,
+                                    Vec2::new(26.0, 24.0),
+                                    cursor_mode == CursorMode::Hand,
+                                    "Hand / Turn pages (V)",
+                                    draw_hand_icon,
+                                )
+                                .clicked()
+                                {
+                                    actions.push(HudAction::SetCursorMode(CursorMode::Hand));
+                                }
+                                if mode_segment_button(
+                                    ui,
+                                    Vec2::new(26.0, 24.0),
+                                    cursor_mode == CursorMode::Select,
+                                    "Select text (S)",
+                                    draw_ibeam_icon,
+                                )
+                                .clicked()
+                                {
+                                    actions.push(HudAction::SetCursorMode(CursorMode::Select));
+                                }
+                            });
+                        });
 
                     ui.separator();
                     if ui
@@ -1494,6 +1666,8 @@ fn draw_settings_panel(
     ui.label(RichText::new("Shortcuts").strong());
     ui.small("Left / Right / Space / Shift+Space : Turn spread");
     ui.small("Up / Down : Camera tilt");
+    ui.small("V / S : Hand / Select text mode");
+    ui.small(format!("{MOD_KEY}+C : Copy selected text"));
     ui.small(format!("{MOD_KEY}+F : Find in book"));
     ui.small(format!("{MOD_KEY}+G : Go to page"));
     ui.small("B : Toggle bookmark");
